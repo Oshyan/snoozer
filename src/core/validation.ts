@@ -33,6 +33,8 @@ export function validateSettings(v: unknown): asserts v is Settings {
   validateTime(v.morning);
   validateTime(v.evening);
   validateTimezone(v.timezone);
+  if (v.groupMatchingSchedules !== undefined && !bool(v.groupMatchingSchedules))
+    fail('Invalid schedule grouping preference.');
   for (const key of ['tomorrowTime', 'weekendTime', 'nextWeekTime'])
     if (v[key] !== undefined) validateTime(v[key]);
   if (

@@ -72,6 +72,7 @@ export type Settings = {
   somedayDays: number;
   timezone: string;
   theme: 'system' | 'light' | 'dark';
+  groupMatchingSchedules?: boolean;
   notifications: boolean;
   sound: boolean;
   historyLimit: number;
@@ -112,6 +113,7 @@ export const defaultSettings = (): Settings => ({
   somedayDays: 90,
   timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
   theme: 'system',
+  groupMatchingSchedules: false,
   notifications: true,
   sound: false,
   historyLimit: 300,

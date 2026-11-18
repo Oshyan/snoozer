@@ -24,6 +24,12 @@ Build 0.1.7 passed typecheck and all 164 unit tests. All nine interface browser 
 
 Light and dark screenshots were visually reviewed. This UI-focused run did not rerun service-worker interruption or fault-injection qualification.
 
+## Display-only schedule grouping
+
+Build 0.1.9 passed typecheck, all 182 unit tests, and all 12 focused interface/grouping browser cases on stable Chrome for Testing 158.0.8127.36. The grouping cases verify optional import previews, unchanged individual job records and repeat schedules, replay protection, group/individual selection, unchanged wake destinations without duplicate tabs, and pagination of a 101-tab display group. Existing windows remain independent. Expanded groups, loaded child pages, and selection survive background refreshes; a regression caught during live inspection was reproduced before the fix. Light and dark group screenshots were visually reviewed.
+
+The installed update was inspected and its before/after exports compared: saved schedules and history were unchanged; the display preference was the only settings change. Private exports remain outside the repository. This focused run did not perform the separately tracked live service-worker interruption test.
+
 ## Browser coverage
 
 - Persisted capture, source closure, duplicate request idempotency, individual wake.

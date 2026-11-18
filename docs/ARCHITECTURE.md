@@ -12,6 +12,8 @@ Status: implemented development baseline; qualification results and limits are i
 - Shortcut and context-menu capture, visual notifications and optional sound. No general bookmark, task-list, or tab-organizer features.
 - Full export/import, rotating local backups, explicit recovery preview, lossless legacy migration, unknown-field quarantine. No automatic activation of imported overdue jobs.
 
+Display grouping is an optional presentation preference shared by import previews and the scheduled list. Compatible individual tabs with exactly matching wake instants and repeat schedules can appear under one expandable count. Saved jobs, identities, import ledgers, recurrence, and restore destinations remain independent. Actual snoozed windows retain their own membership and separate-window behavior.
+
 ## Implementation and performance
 
 Strict TypeScript compiled by esbuild to ESM; native DOM/CSS, no framework/router. Browser/storage I/O dominates. Rust/Wasm would add startup and bridge cost without a demonstrated workload benefit. Pure modules for recurrence, validation, migration, state machine. Native IndexedDB transactions store the authoritative versioned state, previous committed snapshot on every transaction, five spaced recovery snapshots, and corruption quarantine. A bounded recent history avoids unbounded growth. Local export is the independent recovery artifact.

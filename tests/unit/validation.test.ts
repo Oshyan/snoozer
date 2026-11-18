@@ -130,6 +130,15 @@ describe('persisted state validation', () => {
     s.history = [{ id: 'h', at: 2, action: 'woke', job: { ...job(), wakeAt: NaN } }];
     expect(() => validateState(s)).toThrow();
   });
+  it('accepts old settings without grouping and rejects malformed grouping preferences', () => {
+    const settings = emptyState().settings;
+    expect(settings.groupMatchingSchedules).toBe(false);
+    delete settings.groupMatchingSchedules;
+    expect(() => validateSettings(settings)).not.toThrow();
+    expect(settings.groupMatchingSchedules).toBeUndefined();
+    expect(() => validateSettings({ ...settings, groupMatchingSchedules: true })).not.toThrow();
+    expect(() => validateSettings({ ...settings, groupMatchingSchedules: 'true' })).toThrow();
+  });
   it('rejects invalid settings rather than silently defaulting', () => {
     expect(() => validateSettings({ ...emptyState().settings, somedayDays: -10 })).toThrow();
     expect(() => validateSettings({ ...emptyState().settings, morning: '9am' })).toThrow();

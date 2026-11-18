@@ -11,6 +11,7 @@ import type {
 } from '../core/model';
 import { nextOccurrence, presetTime, resolveTimezone } from '../core/recurrence';
 import { formatScheduledTime, formatTimezone } from './time-format';
+import { groupMatchingSchedules } from './schedule-groups';
 
 const root = document.querySelector<HTMLDivElement>('#app')!;
 const popup = document.body.dataset.view === 'popup';
@@ -28,6 +29,19 @@ let query = '';
 let filter = 'all';
 let visibleLimit = 100;
 const selected = new Set<string>();
+// View state survives background refreshes, without becoming part of saved jobs.
+const expandedGroups = new Set<string>();
+const expandedLimits = new Map<string, number>();
+const scheduleGroupKey = (jobs: readonly Job[]): string =>
+  JSON.stringify(jobs.map((job) => job.id));
+function rememberOpenScheduleGroups(): void {
+  for (const details of root.querySelectorAll<HTMLDetailsElement>('.schedule-group-details')) {
+    const key = details.dataset.groupKey;
+    if (!key) continue;
+    if (details.open) expandedGroups.add(key);
+    else expandedGroups.delete(key);
+  }
+}
 const pendingWakeRequests = new Map<string, string>();
 const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const presets = [
@@ -642,6 +656,7 @@ async function renderPopup(): Promise<void> {
 }
 
 function renderDashboard(): void {
+  rememberOpenScheduleGroups();
   const page = node('main', '', 'page');
   const version = chrome.runtime.getManifest().version;
   page.append(
@@ -744,11 +759,25 @@ function renderPending(content: HTMLElement, recovery: boolean): void {
     filter,
   );
   filterSelect.setAttribute('aria-label', 'Filter snoozes');
+  const groupSchedules = checkbox(
+    'Group tabs with matching schedules',
+    Boolean(state.settings.groupMatchingSchedules),
+  );
+  const groupingHelp = node(
+    'span',
+    'Same wake time and repeat schedule; tabs still wake separately.',
+    'hint',
+  );
+  groupingHelp.id = 'schedule-grouping-help';
+  groupSchedules.input.setAttribute('aria-describedby', groupingHelp.id);
   const bulk = group('row bulk-controls');
+  let displayedJobs: Job[] = [];
+  const groupSelections = new Map<HTMLInputElement, readonly Job[]>();
   const list = node('div', '', 'list');
   const selectAll = checkbox('Select visible');
   content.append(
     group('toolbar', group('search', search), filterSelect),
+    group('grouping-option', groupSchedules.label, groupingHelp),
     group('selection-toolbar', selectAll.label, bulk),
     list,
   );
@@ -766,8 +795,19 @@ function renderPending(content: HTMLElement, recovery: boolean): void {
             .includes(query.toLowerCase()),
       )
       .sort((a, b) => a.wakeAt - b.wakeAt);
+  const displayGroups = (): Job[][] => {
+    const jobs = show();
+    return state.settings.groupMatchingSchedules
+      ? groupMatchingSchedules(jobs)
+      : jobs.map((job) => [job]);
+  };
   const updateBulk = (): void => {
-    const visible = show().slice(0, visibleLimit);
+    const visible = displayedJobs;
+    for (const [check, jobs] of groupSelections) {
+      const count = jobs.filter((job) => selected.has(job.id)).length;
+      check.checked = count === jobs.length;
+      check.indeterminate = count > 0 && count < jobs.length;
+    }
     const visibleSelected = visible.filter((job) => selected.has(job.id)).length;
     selectAll.input.checked = visible.length > 0 && visibleSelected === visible.length;
     selectAll.input.indeterminate = visibleSelected > 0 && visibleSelected < visible.length;
@@ -802,11 +842,171 @@ function renderPending(content: HTMLElement, recovery: boolean): void {
       ),
     );
   };
+  const wakeLabel = (job: Job): string =>
+    job.wakeOnStartup
+      ? job.startupRecurring
+        ? 'Every browser startup'
+        : 'Next browser startup'
+      : formatTime(job.wakeAt, job.recurrence?.timezone);
+  const jobRow = (job: Job): HTMLElement => {
+    const row = node('article', '', 'job');
+    row.dataset.jobId = job.id;
+    const check = input('checkbox');
+    check.checked = selected.has(job.id);
+    check.setAttribute('aria-label', `Select ${job.title}`);
+    check.addEventListener('change', () => {
+      if (check.checked) selected.add(job.id);
+      else selected.delete(job.id);
+      updateBulk();
+    });
+    const title = node('h2', '', 'job-title');
+    const member = job.members[0];
+    if (job.members.length === 1 && member) {
+      const link = node('a', job.title || member.title || member.url);
+      link.href = member.url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.title = `${member.url}\nOpen a copy; keep the snooze scheduled.`;
+      title.append(link);
+    } else {
+      title.textContent = job.title || 'Untitled snooze';
+    }
+    const heading = group('job-heading', title);
+    if (job.kind === 'window') heading.append(node('span', 'Window', 'tag'));
+    if (job.status !== 'scheduled') heading.append(node('span', job.status, `tag ${job.status}`));
+    const wake = node('span', wakeLabel(job), 'wake-time');
+    if ((job.recurrence?.timezone ?? state.settings.timezone) === 'local')
+      wake.title = 'Follows this device’s local time zone';
+    const meta = group('job-meta', wake);
+    if (job.recurrence) {
+      meta.append(node('span', recurrenceLabel(job.recurrence, false), 'repeat-label'));
+    }
+    if (job.members.length === 1 && member) {
+      if (member.pinned) meta.append(node('span', 'Pinned'));
+      if (member.group) meta.append(node('span', `Group: ${member.group.title || 'Unnamed'}`));
+    }
+    const body = group('job-body', heading, meta);
+    if (job.members.length > 1) body.append(memberList(job));
+    if (job.error) body.append(node('p', job.error, 'notice'));
+    const actions = group('row job-actions');
+    if (job.status === 'recovery') {
+      actions.append(
+        button('Review recovery', () => recoveryEditor(job, content), 'small primary'),
+      );
+    } else if (job.status === 'capturing') {
+      actions.append(
+        button(
+          'Check capture progress',
+          () => mutate({ type: 'reconcile' }, 'Capture status refreshed.'),
+          'small',
+        ),
+      );
+    } else if (job.status !== 'restoring') {
+      actions.append(
+        button(
+          'Wake now',
+          () =>
+            mutate(
+              { type: 'wake', ids: [job.id] },
+              job.recurrence ? 'Opened now. The recurring schedule remains.' : 'Snooze opened.',
+            ),
+          'small',
+        ),
+        button('Edit', () => editJob(job, content), 'small quiet'),
+        button(
+          job.status === 'paused' ? 'Activate' : 'Pause',
+          () =>
+            mutate(
+              { type: 'pause', ids: [job.id], paused: job.status !== 'paused' },
+              job.status === 'paused' ? 'Snooze activated.' : 'Snooze paused.',
+            ),
+          'small quiet',
+        ),
+        button(
+          'Delete',
+          () => mutate({ type: 'delete', ids: [job.id] }, 'Deleted. Undo is available below.'),
+          'small quiet danger',
+        ),
+      );
+    }
+    row.append(check, body, actions);
+    return row;
+  };
+  const scheduleGroup = (jobs: Job[]): HTMLElement => {
+    const first = jobs[0];
+    const key = scheduleGroupKey(jobs);
+    const row = node('article', '', 'schedule-group');
+    const check = input('checkbox');
+    const count = jobs.filter((job) => selected.has(job.id)).length;
+    check.checked = count === jobs.length;
+    check.indeterminate = count > 0 && count < jobs.length;
+    check.setAttribute('aria-label', `Select group of ${jobs.length} tabs`);
+    groupSelections.set(check, jobs);
+    check.addEventListener('change', () => {
+      for (const job of jobs) {
+        if (check.checked) selected.add(job.id);
+        else selected.delete(job.id);
+      }
+      draw();
+    });
+    const details = node('details', '', 'schedule-group-details');
+    details.dataset.groupKey = key;
+    const summary = node('summary');
+    summary.setAttribute('aria-label', `${jobs.length} tabs with matching schedules`);
+    const heading = node('span', `${jobs.length} tabs`, 'job-title group-title');
+    if (first.status !== 'scheduled')
+      heading.append(node('span', first.status, `tag ${first.status}`));
+    summary.append(
+      heading,
+      node(
+        'span',
+        `${wakeLabel(first)}${first.recurrence ? ` · ${recurrenceLabel(first.recurrence, false)}` : ''}`,
+        'job-meta',
+      ),
+    );
+    const children = group('group-jobs');
+    details.append(summary, children);
+    const renderChildren = (): void => {
+      const limit = expandedLimits.get(key) ?? 100;
+      children.replaceChildren(...jobs.slice(0, limit).map(jobRow));
+      if (jobs.length > limit)
+        children.append(
+          button(
+            `Show more tabs (${jobs.length - limit} remaining)`,
+            () => {
+              expandedLimits.set(key, limit + 100);
+              renderChildren();
+            },
+            'small',
+          ),
+        );
+    };
+    const populate = (): void => {
+      if (!children.childElementCount) renderChildren();
+    };
+    details.open = expandedGroups.has(key);
+    if (details.open) populate();
+    details.addEventListener('toggle', () => {
+      if (!details.isConnected) return;
+      if (details.open) {
+        expandedGroups.add(key);
+        populate();
+      } else expandedGroups.delete(key);
+    });
+    row.append(check, details);
+    return row;
+  };
   const draw = (): void => {
-    const jobs = show();
+    rememberOpenScheduleGroups();
+    const groups = displayGroups();
+    const currentKeys = new Set(groups.filter((jobs) => jobs.length > 1).map(scheduleGroupKey));
+    for (const key of expandedGroups) if (!currentKeys.has(key)) expandedGroups.delete(key);
+    for (const key of expandedLimits.keys()) if (!currentKeys.has(key)) expandedLimits.delete(key);
+    displayedJobs = groups.slice(0, visibleLimit).flat();
     list.replaceChildren();
+    groupSelections.clear();
     updateBulk();
-    if (!jobs.length) {
+    if (!groups.length) {
       list.append(
         group(
           'empty',
@@ -830,103 +1030,15 @@ function renderPending(content: HTMLElement, recovery: boolean): void {
       return;
     }
     const fragment = document.createDocumentFragment();
-    for (const job of jobs.slice(0, visibleLimit)) {
-      const row = node('article', '', 'job');
-      row.dataset.jobId = job.id;
-      const check = input('checkbox');
-      check.checked = selected.has(job.id);
-      check.setAttribute('aria-label', `Select ${job.title}`);
-      check.addEventListener('change', () => {
-        if (check.checked) selected.add(job.id);
-        else selected.delete(job.id);
-        updateBulk();
-      });
-      const title = node('h2', '', 'job-title');
-      const member = job.members[0];
-      if (job.members.length === 1 && member) {
-        const link = node('a', job.title || member.title || member.url);
-        link.href = member.url;
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-        link.title = `${member.url}\nOpen a copy; keep the snooze scheduled.`;
-        title.append(link);
-      } else {
-        title.textContent = job.title || 'Untitled snooze';
-      }
-      const heading = group('job-heading', title);
-      if (job.kind === 'window') heading.append(node('span', 'Window', 'tag'));
-      if (job.status !== 'scheduled') heading.append(node('span', job.status, `tag ${job.status}`));
-      const wake = node(
-        'span',
-        job.wakeOnStartup
-          ? job.startupRecurring
-            ? 'Every browser startup'
-            : 'Next browser startup'
-          : formatTime(job.wakeAt, job.recurrence?.timezone),
-        'wake-time',
-      );
-      if ((job.recurrence?.timezone ?? state.settings.timezone) === 'local')
-        wake.title = 'Follows this device’s local time zone';
-      const meta = group('job-meta', wake);
-      if (job.recurrence) {
-        meta.append(node('span', recurrenceLabel(job.recurrence, false), 'repeat-label'));
-      }
-      if (job.members.length === 1 && member) {
-        if (member.pinned) meta.append(node('span', 'Pinned'));
-        if (member.group) meta.append(node('span', `Group: ${member.group.title || 'Unnamed'}`));
-      }
-      const body = group('job-body', heading, meta);
-      if (job.members.length > 1) body.append(memberList(job));
-      if (job.error) body.append(node('p', job.error, 'notice'));
-      const actions = group('row job-actions');
-      if (job.status === 'recovery') {
-        actions.append(
-          button('Review recovery', () => recoveryEditor(job, content), 'small primary'),
-        );
-      } else if (job.status === 'capturing') {
-        actions.append(
-          button(
-            'Check capture progress',
-            () => mutate({ type: 'reconcile' }, 'Capture status refreshed.'),
-            'small',
-          ),
-        );
-      } else if (job.status !== 'restoring') {
-        actions.append(
-          button(
-            'Wake now',
-            () =>
-              mutate(
-                { type: 'wake', ids: [job.id] },
-                job.recurrence ? 'Opened now. The recurring schedule remains.' : 'Snooze opened.',
-              ),
-            'small',
-          ),
-          button('Edit', () => editJob(job, content), 'small quiet'),
-          button(
-            job.status === 'paused' ? 'Activate' : 'Pause',
-            () =>
-              mutate(
-                { type: 'pause', ids: [job.id], paused: job.status !== 'paused' },
-                job.status === 'paused' ? 'Snooze activated.' : 'Snooze paused.',
-              ),
-            'small quiet',
-          ),
-          button(
-            'Delete',
-            () => mutate({ type: 'delete', ids: [job.id] }, 'Deleted. Undo is available below.'),
-            'small quiet danger',
-          ),
-        );
-      }
-      row.append(check, body, actions);
-      fragment.append(row);
+    for (const jobs of groups.slice(0, visibleLimit)) {
+      if (jobs.length === 1) fragment.append(jobRow(jobs[0]));
+      else fragment.append(scheduleGroup(jobs));
     }
     list.append(fragment);
-    if (jobs.length > visibleLimit)
+    if (groups.length > visibleLimit)
       list.append(
         button(
-          `Show more (${jobs.length - visibleLimit} remaining)`,
+          `Show more (${groups.length - visibleLimit} remaining)`,
           () => {
             visibleLimit += 100;
             draw();
@@ -935,6 +1047,21 @@ function renderPending(content: HTMLElement, recovery: boolean): void {
         ),
       );
   };
+  groupSchedules.input.addEventListener('change', () => {
+    void run(async () => {
+      groupSchedules.input.disabled = true;
+      try {
+        await send({
+          type: 'settings',
+          patch: { groupMatchingSchedules: groupSchedules.input.checked },
+        });
+        draw();
+      } finally {
+        groupSchedules.input.checked = Boolean(state.settings.groupMatchingSchedules);
+        groupSchedules.input.disabled = false;
+      }
+    });
+  });
   search.addEventListener('input', () => {
     query = search.value;
     visibleLimit = 100;
@@ -946,7 +1073,7 @@ function renderPending(content: HTMLElement, recovery: boolean): void {
     draw();
   });
   selectAll.input.addEventListener('change', () => {
-    for (const j of show().slice(0, visibleLimit))
+    for (const j of displayedJobs)
       if (selectAll.input.checked) selected.add(j.id);
       else selected.delete(j.id);
     draw();
@@ -1312,6 +1439,22 @@ function renderData(content: HTMLElement): void {
   text.placeholder = 'Or paste an exported JSON file here';
   text.spellcheck = false;
   const previewArea = group('stack');
+  const groupImported = checkbox(
+    'Group matching schedules in the list after import',
+    Boolean(state.settings.groupMatchingSchedules),
+  );
+  const importGroupingHelp = node(
+    'p',
+    'Display only: same wake time and repeat schedule; tabs still wake separately. This also applies to existing snoozes.',
+    'hint',
+  );
+  importGroupingHelp.id = 'import-grouping-help';
+  groupImported.input.setAttribute('aria-describedby', importGroupingHelp.id);
+  let redrawPreview: (() => void) | undefined;
+  groupImported.input.addEventListener('change', () => {
+    dataDraft = true;
+    redrawPreview?.();
+  });
   let approvedText: string | undefined;
   file.addEventListener('change', () => {
     void run(async () => {
@@ -1323,14 +1466,20 @@ function renderData(content: HTMLElement): void {
       dataDraft = true;
       approvedText = undefined;
       previewArea.replaceChildren();
+      redrawPreview = undefined;
     });
   });
   text.addEventListener('input', () => {
     dataDraft = true;
     approvedText = undefined;
     previewArea.replaceChildren();
+    redrawPreview = undefined;
   });
-  form.append(label('Choose an export', file), label('Export contents', text));
+  form.append(
+    label('Choose an export', file),
+    label('Export contents', text),
+    group('stack compact', groupImported.label, importGroupingHelp),
+  );
   const preview = node('button', 'Preview import', 'primary');
   preview.type = 'submit';
   form.append(
@@ -1344,6 +1493,7 @@ function renderData(content: HTMLElement): void {
           file.value = '';
           approvedText = undefined;
           previewArea.replaceChildren();
+          redrawPreview = undefined;
           dataDraft = false;
           if (pendingRefresh) void refresh(true);
         },
@@ -1400,17 +1550,61 @@ function renderData(content: HTMLElement): void {
           ),
         );
       }
-      const list = node('ul', '', 'preview-list');
-      for (const job of data.jobs.slice(0, 10))
-        list.append(
-          node(
-            'li',
-            `${job.title} · ${job.members.length} tabs · ${formatTime(job.wakeAt, job.recurrence?.timezone)} · ${recurrenceLabel(job.recurrence)}`,
-          ),
-        );
-      previewArea.append(list);
-      if (data.jobs.length > 10)
-        previewArea.append(node('p', `Showing 10 of ${data.jobs.length} snoozes.`, 'hint'));
+      const list = node('ul', '', 'preview-list import-schedule-preview');
+      const previewCount = node('p', '', 'hint');
+      redrawPreview = (): void => {
+        const groups = groupImported.input.checked
+          ? groupMatchingSchedules(data.jobs)
+          : data.jobs.map((job) => [job]);
+        list.replaceChildren();
+        for (const jobs of groups.slice(0, 10)) {
+          const job = jobs[0];
+          const schedule = `${formatTime(job.wakeAt, job.recurrence?.timezone)}${job.recurrence ? ` · ${recurrenceLabel(job.recurrence, false)}` : ''}`;
+          const item = node('li');
+          if (jobs.length > 1) {
+            const details = node('details');
+            details.append(node('summary', `${jobs.length} tabs · ${schedule}`));
+            const titles = node('ul', '', 'preview-group-members');
+            let titleLimit = 100;
+            const renderTitles = (): void => {
+              titles.replaceChildren(
+                ...jobs
+                  .slice(0, titleLimit)
+                  .map((memberJob) => node('li', memberJob.title || 'Untitled snooze')),
+              );
+              if (jobs.length > titleLimit) {
+                const more = node('li');
+                more.append(
+                  button(
+                    `Show more titles (${jobs.length - titleLimit} remaining)`,
+                    () => {
+                      titleLimit += 100;
+                      renderTitles();
+                    },
+                    'small',
+                  ),
+                );
+                titles.append(more);
+              }
+            };
+            details.addEventListener('toggle', () => {
+              if (details.open && !titles.childElementCount) renderTitles();
+            });
+            details.append(titles);
+            item.append(details);
+          } else {
+            item.textContent = `${job.title} · ${job.members.length} ${job.members.length === 1 ? 'tab' : 'tabs'}${job.kind === 'window' ? ' · window' : ''} · ${schedule}`;
+          }
+          list.append(item);
+        }
+        previewCount.textContent = groupImported.input.checked
+          ? `${data.jobs.length} independent snoozes displayed in ${groups.length} ${groups.length === 1 ? 'row' : 'rows'}.${groups.length > 10 ? ' Showing the first 10 rows.' : ''}`
+          : groups.length > 10
+            ? `Showing 10 of ${data.jobs.length} snoozes.`
+            : '';
+      };
+      redrawPreview();
+      previewArea.append(list, previewCount);
       for (const item of data.quarantine.slice(0, 10))
         previewArea.append(node('p', `${item.source}: ${item.reason}`, 'notice'));
       previewArea.append(
@@ -1435,12 +1629,27 @@ function renderData(content: HTMLElement): void {
               'duplicate' in imported.data &&
               imported.data.duplicate,
             );
+            let groupingWarning = '';
+            if (groupImported.input.checked !== Boolean(state.settings.groupMatchingSchedules)) {
+              try {
+                await send({
+                  type: 'settings',
+                  patch: { groupMatchingSchedules: groupImported.input.checked },
+                });
+              } catch {
+                groupingWarning =
+                  ' The import is saved, but the display preference could not be saved. Set it in Scheduled tabs.';
+              }
+            }
             feedback(
-              alreadyImported
+              (alreadyImported
                 ? 'This exact file was already imported. No extra snoozes were added.'
-                : 'Imported paused. Review Scheduled tabs, then activate the snoozes you want.',
+                : 'Imported paused. Review Scheduled tabs, then activate the snoozes you want.') +
+                groupingWarning,
+              Boolean(groupingWarning),
             );
             approvedText = undefined;
+            redrawPreview = undefined;
             previewArea.replaceChildren(
               node(
                 'p',
