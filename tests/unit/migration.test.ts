@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { parseImport } from '../../src/core/migration';
 import { emptyState } from '../../src/core/model';
 const legacy = (patch = {}) => ({
@@ -389,5 +389,71 @@ describe('local file migration', () => {
     expect(p.jobs).toHaveLength(0);
     expect(p.quarantine).toHaveLength(1);
     expect(p.quarantine[0].raw).toEqual(source);
+  });
+});
+
+describe('bounded legacy window assembly', () => {
+  const records = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      url: `https://example.com/group/${i}`,
+      groupId: 'example-group',
+      index: count - i - 1,
+    }));
+  it.each(['V1', 'V2'])('assembles a full-size %s group in order with one sort', async (format) => {
+    const rows = records(5000);
+    const value =
+      format === 'V1'
+        ? { '12345': rows }
+        : {
+            items: Object.fromEntries(rows.map((row, i) => [i, { ...row, popTime: 12345 }])),
+            schedule: {},
+          };
+    const sort = vi.spyOn(Array.prototype, 'sort');
+    let preview;
+    try {
+      preview = await parse(value);
+      const groupSorts = sort.mock.contexts.filter(
+        (items) =>
+          Array.isArray(items) &&
+          items.length > 1 &&
+          items[0]?.member &&
+          typeof items[0]?.index === 'number',
+      );
+      expect(groupSorts).toHaveLength(1);
+    } finally {
+      sort.mockRestore();
+    }
+    expect(preview.jobs).toHaveLength(1);
+    expect(preview.jobs[0].members).toHaveLength(5000);
+    expect(preview.jobs[0].members[0].url).toBe('https://example.com/group/4999');
+    expect(preview.jobs[0].members[4999].url).toBe('https://example.com/group/0');
+    expect(
+      (preview.jobs[0].provenance as { entries: { index: number; raw: unknown }[] }).entries[0],
+    ).toMatchObject({ index: 0, raw: rows[4999] });
+  });
+  it('rejects an oversized window before sorting or assembling a partial result', async () => {
+    const rows = records(20000);
+    const sort = vi.spyOn(Array.prototype, 'sort');
+    try {
+      await expect(parse({ '12345': rows })).rejects.toThrow('Window group exceeds 5000 tabs.');
+      expect(
+        sort.mock.contexts.filter((items) => Array.isArray(items) && items[0]?.member),
+      ).toHaveLength(0);
+    } finally {
+      sort.mockRestore();
+    }
+  });
+  it('retains duplicate positions in quarantine without losing valid group members', async () => {
+    const rows = records(2);
+    const duplicate = { ...rows[0], url: 'https://example.com/duplicate' };
+    const preview = await parse({ '12345': [rows[0], duplicate, rows[1]] });
+    expect(preview.jobs[0].members.map((m) => m.url)).toEqual([rows[1].url, rows[0].url]);
+    expect(preview.quarantine).toEqual([
+      {
+        source: 'Record 2',
+        raw: duplicate,
+        reason: 'Window group contains duplicate tab positions.',
+      },
+    ]);
   });
 });

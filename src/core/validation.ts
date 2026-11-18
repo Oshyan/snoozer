@@ -1,6 +1,7 @@
 import { eligibleUrl } from './model';
 import type { Job, State, Settings, LastSchedule } from './model';
 import { validateRecurrence, validateTime, validateTimezone } from './recurrence';
+export const MAX_JOB_MEMBERS = 5000;
 function fail(message: string): never {
   throw new Error(message);
 }
@@ -81,7 +82,7 @@ export function validateJob(v: unknown): asserts v is Job {
   if (
     !Array.isArray(v.members) ||
     !v.members.length ||
-    v.members.length > 5000 ||
+    v.members.length > MAX_JOB_MEMBERS ||
     (v.kind === 'tab' && v.members.length !== 1)
   )
     fail('Invalid snooze members.');

@@ -36,6 +36,12 @@ Build 0.1.10 passed typecheck, all 182 unit tests, and 13 focused browser cases 
 
 Toolbar alignment and overflow were checked at desktop and narrow widths. Light and dark screenshots were visually reviewed. The installed update was verified, and its before/after exports contained identical stored state. This focused run did not perform the separately tracked live service-worker interruption test.
 
+## Bounded legacy import assembly
+
+Build 0.1.11 passed typecheck, all 186 unit tests, and seven focused browser cases on stable Chrome for Testing 158.0.8127.36. The new V1/V2 regression cases reproduced 4,999 sorts for one 5,000-member group on the prior implementation and verify a single sort after remediation. Tests also cover ordered raw provenance, duplicate-position quarantine, and whole-preview rejection of oversized groups before sorting.
+
+In disposable browser profiles, the 5,000-member preview completed with queued reconciliation in 32 ms; a 20,000-record oversized group was rejected with queued reconciliation in 28 ms. Both stayed below the test's five-second regression ceiling and left saved schedules, import ledgers, and quarantine unchanged. These observations are fixture-specific, not universal latency guarantees. Existing import/replay, display grouping, and window metadata cases also passed. A separate read-only code review found no concrete bypass or regression. See [SECURITY.md](../SECURITY.md) for scan scope and limitations. The installed update was verified and before/after exports contained identical stored state.
+
 ## Browser coverage
 
 - Persisted capture, source closure, duplicate request idempotency, individual wake.

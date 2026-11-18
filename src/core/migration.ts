@@ -1,10 +1,12 @@
 import { Temporal } from '@js-temporal/polyfill';
 import type { ImportPreview, ImportConflict, Job, Member, Recurrence, State } from './model';
 import { eligibleUrl } from './model';
-import { record, validateJob, validateState } from './validation';
+import { MAX_JOB_MEMBERS, record, validateJob, validateState } from './validation';
 import { resolveTimezone, validateRecurrence, validateTimezone } from './recurrence';
 
 const LIMIT = 16 * 1024 * 1024;
+class ImportLimitError extends Error {}
+type GroupEntry = { index: number; raw: unknown; member: Member };
 const number = (v: unknown): number => {
   if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0 || v > 8.64e15)
     throw new Error('Missing or invalid millisecond timestamp.');
@@ -256,7 +258,7 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
       });
   } else throw new Error('Unrecognized export format. No records were imported.');
   if (sources.length > 50000) throw new Error('Import contains too many records.');
-  const grouped = new Map<string, Job>();
+  const grouped = new Map<string, { job: Job; entries: Map<number, GroupEntry> }>();
   for (let index = 0; index < sources.length; index++) {
     const source = sources[index];
     const raw = source.raw;
@@ -325,34 +327,53 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
           if (!Number.isInteger(raw.index) || Number(raw.index) < 0)
             throw new Error('Window group has missing or invalid original order.');
           if (existing) {
-            const entries = (
-              existing.provenance as { entries: { index: number; raw: unknown; member: Member }[] }
-            ).entries;
-            if (entries.some((x) => x.index === raw.index))
+            if (existing.entries.has(Number(raw.index)))
               throw new Error('Window group contains duplicate tab positions.');
-            entries.push({ index: Number(raw.index), raw, member: job.members[0] });
-            entries.sort((a, b) => a.index - b.index);
-            existing.members = entries.map((x) => x.member);
+            // Reject the whole preview, never silently import a truncated window.
+            if (existing.entries.size >= MAX_JOB_MEMBERS)
+              throw new ImportLimitError(`Window group exceeds ${MAX_JOB_MEMBERS} tabs.`);
+            validateJob(job);
+            existing.entries.set(Number(raw.index), {
+              index: Number(raw.index),
+              raw,
+              member: job.members[0],
+            });
             continue;
           }
           job.kind = 'window';
-          job.provenance = {
-            source: source.format,
-            groupId: raw.groupId,
-            entries: [{ index: Number(raw.index), raw, member: job.members[0] }],
-          };
-          grouped.set(key, job);
+          validateJob(job);
+          grouped.set(key, {
+            job,
+            entries: new Map([
+              [
+                Number(raw.index),
+                {
+                  index: Number(raw.index),
+                  raw,
+                  member: job.members[0],
+                },
+              ],
+            ]),
+          });
+          job.provenance = { source: source.format, groupId: raw.groupId };
         }
       }
       validateJob(job);
       result.jobs.push(job);
     } catch (error) {
+      if (error instanceof ImportLimitError) throw error;
       result.quarantine.push({
         source: `Record ${index + 1}`,
         raw,
         reason: error instanceof Error ? error.message : 'Invalid record.',
       });
     }
+  }
+  // Assemble each bounded group once, retaining ordered raw provenance.
+  for (const { job, entries } of grouped.values()) {
+    const ordered = [...entries.values()].sort((a, b) => a.index - b.index);
+    job.members = ordered.map((entry) => entry.member);
+    job.provenance = { ...(job.provenance as object), entries: ordered };
   }
   // Final grouped records are validated after all members have been assembled.
   for (const job of result.jobs) validateJob(job);
