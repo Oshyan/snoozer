@@ -1,0 +1,3 @@
+# Snoozer engineering
+
+Read docs/ARCHITECTURE.md before changing persistence or browser effects. Runtime is deterministic and local-first. Single background writer. No personal data in tracked files, commits, fixtures or logs. Use invented example.com URLs. No existing extension code may be reused without explicit quality/license review. No UI-only writes to authoritative state. Unit tests cannot certify browser behavior. Bump package version before a build following changes; build derives manifest version from package. Use npm run check and npm run test:browser. Keep verified and unverified claims distinct. Browser tests use disposable profiles only.
