@@ -18,6 +18,12 @@ Build 0.1.6 passed typecheck, all 161 unit tests, and 11 focused browser cases o
 
 Chrome’s “Allow access to file URLs” setting is required for local-file navigation. The permission-denied test changes that setting through Chrome’s extension details in a disposable profile, with Developer mode enabled so unpacked-extension reload remains available. Browser worker-stop and failure-injection cases were not rerun for this focused change; the prior baseline above records their earlier coverage. Local file existence and later deletion cannot be guaranteed; Chrome may show its own missing-file page.
 
+## Compact list and named time zones
+
+Build 0.1.7 passed typecheck and all 164 unit tests. All nine interface browser cases passed on stable Chrome for Testing 158.0.8127.36, with the new filter case rerun after correcting its recurring test fixture. The added coverage checks compact single-tab rows, separate-window labels and member order, named time zones with date-correct daylight-saving offsets, and an unchanged list position during search, filtering, selection and empty results at three viewport widths in both themes. The interaction test also verifies saved jobs remain unchanged.
+
+Light and dark screenshots were visually reviewed. This UI-focused run did not rerun service-worker interruption or fault-injection qualification.
+
 ## Browser coverage
 
 - Persisted capture, source closure, duplicate request idempotency, individual wake.

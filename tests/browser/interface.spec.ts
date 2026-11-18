@@ -233,3 +233,100 @@ test('changed export overlap requires explicit additional-copy confirmation and 
   expect(state.jobs).toHaveLength(2);
   expect(state.jobs.every((job) => job.status === 'paused')).toBe(true);
 });
+
+test('compact rows retain URLs, named zones and window membership without single-tab disclosure', async ({
+  app,
+}) => {
+  const wakeAt = Date.parse('2040-01-15T15:00:00Z');
+  await app.command({ type: 'settings', patch: { timezone: 'America/New_York' } });
+  await app.command({
+    type: 'schedule-link',
+    url: 'https://example.com/compact-single',
+    title: 'Example reading reminder',
+    wakeAt,
+    requestId: 'compact-single',
+  });
+  const window = await app.captureWindow([
+    'https://example.com/window-one',
+    'https://example.com/window-two',
+  ]);
+  const oneTabWindow = await app.captureWindow(['https://example.com/single-window']);
+  await app.page.setViewportSize({ width: 1180, height: 850 });
+  await app.page.reload();
+  const single = app.page
+    .locator('.job')
+    .filter({ has: app.page.getByRole('heading', { name: 'Example reading reminder' }) });
+  await expect(single.locator('details')).toHaveCount(0);
+  await expect(single.getByText('One time', { exact: true })).toHaveCount(0);
+  await expect(single.getByRole('link', { name: 'Example reading reminder' })).toHaveAttribute(
+    'href',
+    'https://example.com/compact-single',
+  );
+  await expect(single.locator('.wake-time')).toContainText('Eastern Standard Time (GMT-05:00)');
+  expect((await single.boundingBox())!.height).toBeLessThan(95);
+  const multi = app.page.locator(`[data-job-id="${window.id}"]`);
+  await expect(multi.getByText('Window', { exact: true })).toBeVisible();
+  await multi.locator('summary').click();
+  await expect(multi.locator('.members li')).toHaveCount(2);
+  await expect(multi.locator('.members li').first()).toContainText(
+    'https://example.com/window-one',
+  );
+  await expect(multi.locator('.members li').nth(1)).toContainText('https://example.com/window-two');
+  const singleWindow = app.page.locator(`[data-job-id="${oneTabWindow.id}"]`);
+  await expect(singleWindow.getByText('Window', { exact: true })).toBeVisible();
+  await expect(singleWindow.locator('details')).toHaveCount(0);
+});
+
+test('search, filtering and selection keep the list in place and leave schedules unchanged', async ({
+  app,
+}) => {
+  for (const [index, title] of ['Example reading', 'Example weekly review'].entries()) {
+    await app.command({
+      type: 'schedule-link',
+      url: `https://example.com/filter-${index}`,
+      title,
+      wakeAt: Date.parse('2040-01-15T15:00:00Z'),
+      requestId: `filter-${index}`,
+    });
+  }
+  const repeating = (await app.state()).jobs.find((job) => job.title === 'Example weekly review')!;
+  await app.command({
+    type: 'edit',
+    id: repeating.id,
+    patch: { recurrence: { frequency: 'weekly', time: '09:00', weekdays: [1], timezone: 'local' } },
+  });
+  const before = (await app.state()).jobs;
+  for (const theme of ['light', 'dark'] as const) {
+    await app.command({ type: 'settings', patch: { theme } });
+    for (const width of [1180, 650, 400]) {
+      await app.page.setViewportSize({ width, height: 900 });
+      await app.page.reload();
+      const list = app.page.locator('#content > .list');
+      await expect(list.locator('.job')).toHaveCount(2);
+      const top = (await list.boundingBox())!.y;
+      const staysInPlace = async (): Promise<void> => {
+        expect((await list.boundingBox())!.y).toBeCloseTo(top, 0);
+        expect(
+          await app.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        ).toBe(true);
+      };
+      await app.page.getByLabel('Filter snoozes', { exact: true }).selectOption('recurring');
+      await expect(list.locator('.job')).toHaveCount(1);
+      await staysInPlace();
+      await app.page.getByLabel('Select visible', { exact: true }).check();
+      await expect(app.page.locator('.selection-count')).toHaveText('1 selected');
+      await staysInPlace();
+      await app.page.getByLabel('Filter snoozes', { exact: true }).selectOption('all');
+      await expect(app.page.getByLabel('Select visible', { exact: true })).not.toBeChecked();
+      await staysInPlace();
+      await app.page.getByLabel('Search snoozes', { exact: true }).fill('reading');
+      await expect(list.locator('.job')).toHaveCount(1);
+      await staysInPlace();
+      await app.page.getByLabel('Search snoozes', { exact: true }).fill('no matching fixture');
+      await expect(list.getByRole('heading', { name: 'No matching snoozes.' })).toBeVisible();
+      await staysInPlace();
+      await app.page.getByLabel('Search snoozes', { exact: true }).fill('');
+    }
+  }
+  expect((await app.state()).jobs).toEqual(before);
+});

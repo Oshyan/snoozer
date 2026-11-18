@@ -235,6 +235,10 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
               : 'unknown',
     }));
     const formats = [...new Set(sources.map((s) => s.format))];
+    if (formats.includes('continued'))
+      result.warnings.push(
+        'This export does not identify which tabs were snoozed together. Each tab keeps its schedule, but original windows cannot be reconstructed.',
+      );
     result.format =
       formats.length === 1
         ? ({

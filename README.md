@@ -22,7 +22,16 @@ Compact interface, light and dark themes. No account, telemetry, or runtime pack
 
 ## Try it
 
-Run `npm ci`, then `npm run check`. In `chrome://extensions`, enable Developer mode, choose **Load unpacked**, and select `dist/`.
+To build from source, install Node.js with npm, then run these commands in the repository folder:
+
+```sh
+npm ci
+npm run check
+```
+
+`npm ci` installs the exact development dependencies in the lockfile. `npm run check` checks TypeScript, runs the unit tests, and builds the extension into `dist/`. These are build steps, not something you need to run to use an already-built copy.
+
+In `chrome://extensions`, enable Developer mode, choose **Load unpacked**, and select `dist/`.
 
 Imports start paused. Disable the old snooze extension before activating imported schedules to avoid duplicate wake-ups. Local-file snoozes require Chrome's **Allow access to file URLs** setting.
 

@@ -10,6 +10,7 @@ import type {
   State,
 } from '../core/model';
 import { nextOccurrence, presetTime, resolveTimezone } from '../core/recurrence';
+import { formatScheduledTime, formatTimezone } from './time-format';
 
 const root = document.querySelector<HTMLDivElement>('#app')!;
 const popup = document.body.dataset.view === 'popup';
@@ -149,21 +150,7 @@ function applyTheme(): void {
     state.settings.theme === 'system' ? 'light dark' : state.settings.theme;
 }
 function formatTime(ms: number, zone = state.settings.timezone): string {
-  try {
-    return (
-      new Intl.DateTimeFormat(undefined, {
-        year: 'numeric',
-        month: 'short',
-        day: 'numeric',
-        hour: 'numeric',
-        minute: '2-digit',
-        timeZoneName: 'longOffset',
-        timeZone: resolveTimezone(zone),
-      }).format(ms) + ` · ${zone === 'local' ? 'local time' : zone}`
-    );
-  } catch {
-    return new Date(ms).toLocaleString();
-  }
+  return formatScheduledTime(ms, zone);
 }
 function localValue(ms: number, zone: string): string {
   return Temporal.Instant.fromEpochMilliseconds(ms)
@@ -177,10 +164,12 @@ function localInstant(value: string, zone: string): number {
     disambiguation: 'compatible',
   }).epochMilliseconds;
 }
-function recurrenceLabel(rule?: Recurrence): string {
+function recurrenceLabel(rule?: Recurrence, includeTimezone = true): string {
   if (!rule) return 'One time';
-  if (rule.frequency === 'hourly')
-    return `Hourly at :${rule.time.split(':')[1]} · ${rule.timezone}`;
+  const zone = includeTimezone
+    ? ` · ${formatTimezone(Date.now(), rule.timezone, undefined, true)}`
+    : '';
+  if (rule.frequency === 'hourly') return `Hourly at :${rule.time.split(':')[1]}${zone}`;
   const day =
     rule.frequency === 'weekly'
       ? (rule.weekdays ?? []).map((d) => weekdays[d]).join(', ')
@@ -190,11 +179,11 @@ function recurrenceLabel(rule?: Recurrence): string {
           ? `${rule.month}/${rule.day}`
           : rule.frequency === 'interval'
             ? `every ${rule.intervalDays} days`
-            : 'daily';
+            : 'Daily';
   const time = rule.timeSource
     ? `${rule.timeSource} (${state.settings[rule.timeSource]})`
     : rule.time;
-  return `${rule.frequency === 'daily' || rule.frequency === 'interval' ? '' : rule.frequency + ' · '}${day} at ${time} · ${rule.timezone}`;
+  return `${rule.frequency === 'daily' || rule.frequency === 'interval' ? '' : rule.frequency + ' · '}${day} at ${time}${zone}`;
 }
 async function refresh(force = false): Promise<void> {
   if (
@@ -659,7 +648,7 @@ function renderDashboard(): void {
     group(
       'header',
       group(
-        'stack compact',
+        'brand',
         node('span', 'Snoozer', 'wordmark'),
         node('p', 'A little less open. Nothing forgotten.', 'hint'),
       ),
@@ -706,7 +695,7 @@ function renderDashboard(): void {
 }
 
 function memberList(job: Job): HTMLDetailsElement {
-  const details = node('details');
+  const details = node('details', '', 'member-details');
   details.append(
     node(
       'summary',
@@ -755,12 +744,12 @@ function renderPending(content: HTMLElement, recovery: boolean): void {
     filter,
   );
   filterSelect.setAttribute('aria-label', 'Filter snoozes');
-  const bulk = group('row');
+  const bulk = group('row bulk-controls');
   const list = node('div', '', 'list');
   const selectAll = checkbox('Select visible');
   content.append(
     group('toolbar', group('search', search), filterSelect),
-    group('row split', selectAll.label, bulk),
+    group('selection-toolbar', selectAll.label, bulk),
     list,
   );
   const show = (): Job[] =>
@@ -778,9 +767,14 @@ function renderPending(content: HTMLElement, recovery: boolean): void {
       )
       .sort((a, b) => a.wakeAt - b.wakeAt);
   const updateBulk = (): void => {
-    bulk.replaceChildren(node('small', `${selected.size} selected`));
-    if (!selected.size) return;
-    bulk.append(
+    const visible = show().slice(0, visibleLimit);
+    const visibleSelected = visible.filter((job) => selected.has(job.id)).length;
+    selectAll.input.checked = visible.length > 0 && visibleSelected === visible.length;
+    selectAll.input.indeterminate = visibleSelected > 0 && visibleSelected < visible.length;
+    const actions = group('row bulk-actions');
+    actions.classList.toggle('inactive', !selected.size);
+    bulk.replaceChildren(node('small', `${selected.size} selected`, 'selection-count'), actions);
+    actions.append(
       button(
         'Wake now',
         () =>
@@ -847,27 +841,42 @@ function renderPending(content: HTMLElement, recovery: boolean): void {
         else selected.delete(job.id);
         updateBulk();
       });
-      const body = group(
-        'stack compact',
-        group(
-          'row',
-          node('h2', job.title || 'Untitled snooze', 'job-title'),
-          node('span', job.status, `tag ${job.status}`),
-        ),
-        node(
-          'p',
-          job.wakeOnStartup
-            ? 'Next browser startup'
-            : formatTime(job.wakeAt, job.recurrence?.timezone),
-          'job-meta',
-        ),
-        node(
-          'p',
-          job.startupRecurring ? 'Every browser startup' : recurrenceLabel(job.recurrence),
-          'job-meta',
-        ),
-        memberList(job),
+      const title = node('h2', '', 'job-title');
+      const member = job.members[0];
+      if (job.members.length === 1 && member) {
+        const link = node('a', job.title || member.title || member.url);
+        link.href = member.url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.title = `${member.url}\nOpen a copy; keep the snooze scheduled.`;
+        title.append(link);
+      } else {
+        title.textContent = job.title || 'Untitled snooze';
+      }
+      const heading = group('job-heading', title);
+      if (job.kind === 'window') heading.append(node('span', 'Window', 'tag'));
+      if (job.status !== 'scheduled') heading.append(node('span', job.status, `tag ${job.status}`));
+      const wake = node(
+        'span',
+        job.wakeOnStartup
+          ? job.startupRecurring
+            ? 'Every browser startup'
+            : 'Next browser startup'
+          : formatTime(job.wakeAt, job.recurrence?.timezone),
+        'wake-time',
       );
+      if ((job.recurrence?.timezone ?? state.settings.timezone) === 'local')
+        wake.title = 'Follows this device’s local time zone';
+      const meta = group('job-meta', wake);
+      if (job.recurrence) {
+        meta.append(node('span', recurrenceLabel(job.recurrence, false), 'repeat-label'));
+      }
+      if (job.members.length === 1 && member) {
+        if (member.pinned) meta.append(node('span', 'Pinned'));
+        if (member.group) meta.append(node('span', `Group: ${member.group.title || 'Unnamed'}`));
+      }
+      const body = group('job-body', heading, meta);
+      if (job.members.length > 1) body.append(memberList(job));
       if (job.error) body.append(node('p', job.error, 'notice'));
       const actions = group('row job-actions');
       if (job.status === 'recovery') {
@@ -893,7 +902,7 @@ function renderPending(content: HTMLElement, recovery: boolean): void {
               ),
             'small',
           ),
-          button('Edit', () => editJob(job, content), 'small'),
+          button('Edit', () => editJob(job, content), 'small quiet'),
           button(
             job.status === 'paused' ? 'Activate' : 'Pause',
             () =>
@@ -901,12 +910,12 @@ function renderPending(content: HTMLElement, recovery: boolean): void {
                 { type: 'pause', ids: [job.id], paused: job.status !== 'paused' },
                 job.status === 'paused' ? 'Snooze activated.' : 'Snooze paused.',
               ),
-            'small',
+            'small quiet',
           ),
           button(
             'Delete',
             () => mutate({ type: 'delete', ids: [job.id] }, 'Deleted. Undo is available below.'),
-            'small danger',
+            'small quiet danger',
           ),
         );
       }
