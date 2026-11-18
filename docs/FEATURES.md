@@ -18,6 +18,10 @@ Snoozer combines the snooze-specific capabilities observed in Snooooze, Delayo, 
 | Recovery                                         | Strict IndexedDB transactions; current, previous and spaced snapshots; capture/restore/cleanup journals; conservative cross-session reconciliation; raw corruption export.                                      |
 | Privacy and efficiency                           | No runtime network service, account or analytics; native DOM/CSS, strict TypeScript and native Temporal; no third-party runtime JavaScript library.                                                             |
 
+## Snoozing selected tabs together
+
+Select multiple tabs in Chrome, open Snoozer, choose **Selected tabs**, and enable **Wake selected tabs together in a new window** before choosing a time. This saves one bundle, shown as a **Window** entry even when **Group matching schedules** is off. It restores those tabs together in a separate window. **Auto-grouped** entries only combine independent snoozes in the display; their saved records and wake destinations remain separate.
+
 ## Deliberate boundaries
 
 - Capture supports stable HTTP(S) pages and local file URLs. Network file shares are excluded. No host permissions or content scripts are added. Local files require Chrome’s “Allow access to file URLs” setting for Snoozer; denied access leaves capture sources open or retains saved jobs in Recovery. Local files must remain at their saved path; restoring a tab does not verify that the file still exists. Private, internal, unsupported and actively navigating pages remain open. Unsupported import records are retained for review.

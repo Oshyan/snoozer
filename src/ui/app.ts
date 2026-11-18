@@ -760,24 +760,29 @@ function renderPending(content: HTMLElement, recovery: boolean): void {
   );
   filterSelect.setAttribute('aria-label', 'Filter snoozes');
   const groupSchedules = checkbox(
-    'Group tabs with matching schedules',
+    'Group matching schedules',
     Boolean(state.settings.groupMatchingSchedules),
   );
   const groupingHelp = node(
     'span',
     'Same wake time and repeat schedule; tabs still wake separately.',
-    'hint',
+    'visually-hidden',
   );
   groupingHelp.id = 'schedule-grouping-help';
   groupSchedules.input.setAttribute('aria-describedby', groupingHelp.id);
+  groupSchedules.label.classList.add('grouping-toggle');
+  groupSchedules.label.title = groupingHelp.textContent ?? '';
   const bulk = group('row bulk-controls');
   let displayedJobs: Job[] = [];
   const groupSelections = new Map<HTMLInputElement, readonly Job[]>();
   const list = node('div', '', 'list');
   const selectAll = checkbox('Select visible');
   content.append(
-    group('toolbar', group('search', search), filterSelect),
-    group('grouping-option', groupSchedules.label, groupingHelp),
+    group(
+      'toolbar list-toolbar',
+      group('search', search),
+      group('list-filters', filterSelect, groupSchedules.label, groupingHelp),
+    ),
     group('selection-toolbar', selectAll.label, bulk),
     list,
   );
@@ -872,7 +877,15 @@ function renderPending(content: HTMLElement, recovery: boolean): void {
       title.textContent = job.title || 'Untitled snooze';
     }
     const heading = group('job-heading', title);
-    if (job.kind === 'window') heading.append(node('span', 'Window', 'tag'));
+    if (job.kind === 'window') {
+      const kind = node('span', 'Window', 'tag');
+      kind.title = 'Snoozed together; restores in a separate window.';
+      heading.append(kind);
+    } else if (job.members.length > 1) {
+      const kind = node('span', 'Snoozed together', 'tag');
+      kind.title = 'These tabs share one saved snooze.';
+      heading.append(kind);
+    }
     if (job.status !== 'scheduled') heading.append(node('span', job.status, `tag ${job.status}`));
     const wake = node('span', wakeLabel(job), 'wake-time');
     if ((job.recurrence?.timezone ?? state.settings.timezone) === 'local')
@@ -954,6 +967,9 @@ function renderPending(content: HTMLElement, recovery: boolean): void {
     const summary = node('summary');
     summary.setAttribute('aria-label', `${jobs.length} tabs with matching schedules`);
     const heading = node('span', `${jobs.length} tabs`, 'job-title group-title');
+    const autoGrouped = node('span', 'Auto-grouped', 'tag auto-grouped');
+    autoGrouped.title = 'Display grouping only; tabs still wake separately.';
+    heading.append(autoGrouped);
     if (first.status !== 'scheduled')
       heading.append(node('span', first.status, `tag ${first.status}`));
     summary.append(

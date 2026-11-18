@@ -30,6 +30,12 @@ Build 0.1.9 passed typecheck, all 182 unit tests, and all 12 focused interface/g
 
 The installed update was inspected and its before/after exports compared: saved schedules and history were unchanged; the display preference was the only settings change. Private exports remain outside the repository. This focused run did not perform the separately tracked live service-worker interruption test.
 
+## Compact grouping controls and selected-tab bundles
+
+Build 0.1.10 passed typecheck, all 182 unit tests, and 13 focused browser cases on stable Chrome for Testing 158.0.8127.36. The new popup case highlights two nonadjacent tabs, saves them as one window bundle, toggles display grouping without changing saved jobs, and restores the bundle once in order in a separate window while preserving the unselected source tab. Independent matching schedules display an Auto-grouped badge; actual bundles retain their Window badge with grouping off or on.
+
+Toolbar alignment and overflow were checked at desktop and narrow widths. Light and dark screenshots were visually reviewed. The installed update was verified, and its before/after exports contained identical stored state. This focused run did not perform the separately tracked live service-worker interruption test.
+
 ## Browser coverage
 
 - Persisted capture, source closure, duplicate request idempotency, individual wake.

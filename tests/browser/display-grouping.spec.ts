@@ -39,7 +39,7 @@ test('display grouping preserves independent jobs, schedules and wake destinatio
   const before = (await app.state()).jobs;
   const oneTime = before.filter((job) => job.provenance && !job.recurrence);
   await app.page.reload();
-  const option = app.page.getByLabel('Group tabs with matching schedules', { exact: true });
+  const option = app.page.getByLabel('Group matching schedules', { exact: true });
   await expect(option).not.toBeChecked();
   await expect(app.page.locator('.schedule-group')).toHaveCount(0);
   await option.check();
@@ -143,7 +143,7 @@ test('import grouping is an optional display preference and replay adds no jobs'
   expect((await app.tabs()).some((tab) => tab.url?.startsWith('https://example.com/'))).toBe(false);
   await app.page.getByRole('button', { name: 'Scheduled', exact: true }).click();
   await expect(app.page.locator('.schedule-group')).toHaveCount(2);
-  await app.page.getByLabel('Group tabs with matching schedules', { exact: true }).uncheck();
+  await app.page.getByLabel('Group matching schedules', { exact: true }).uncheck();
   await expect(app.page.locator('.schedule-group')).toHaveCount(0);
   expect((await app.state()).jobs).toEqual(imported.jobs);
   const replay = await app.command({ type: 'import', text });
