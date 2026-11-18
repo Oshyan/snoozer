@@ -149,7 +149,9 @@ function snoozzRule(raw: Record<string, unknown>, zone: string): Recurrence | un
 }
 function member(raw: unknown, id: string): Member {
   if (!record(raw) || typeof raw.url !== 'string' || !eligibleUrl(raw.url))
-    throw new Error('Unsupported or missing URL. Only HTTP(S) tabs can be activated.');
+    throw new Error(
+      'Unsupported or missing URL. Only HTTP(S) pages and local file URLs can be activated.',
+    );
   return {
     id,
     url: raw.url,

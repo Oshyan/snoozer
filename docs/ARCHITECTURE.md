@@ -36,7 +36,7 @@ Root: schema version, revision, jobs, history, trash, settings, import/request l
 7. Advance recurrence and commit history atomically. Alarm/notification failures cannot reverse completion. Early wake does not end a series.
 8. Corruption is preserved before repair. Never silently replace invalid primary state with an empty state. Previous snapshots are offered for explicit recovery because automatic rollback can resurrect completed occurrences.
 9. No exactly-once claim across arbitrary crashes: browser effects and IndexedDB cannot participate in one transaction. Uncertain outcomes remain recoverable and require an explicit choice.
-10. Restrict capture to eligible HTTP(S) pages initially; excluded pages remain open with a count/reason. Incognito capture is rejected. Import unsupported URLs into quarantine without losing their source record.
+10. Restrict capture to HTTP(S) pages and local file URLs without a network host; excluded pages remain open with a count/reason. No host permissions or content scripts are added. Local file capture checks Chrome’s file-access setting before committing or closing sources; restoration checks again and retains the occurrence in Recovery if access is denied. Incognito capture is rejected. Import unsupported URLs into quarantine without losing their source record.
 
 ## Migration
 

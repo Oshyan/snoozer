@@ -40,7 +40,15 @@ describe('persisted state validation', () => {
     { wakeAt: -1 },
     { members: [] },
     {
-      members: [{ id: 'x', url: 'file:///example', title: 'Example', active: true, pinned: false }],
+      members: [
+        {
+          id: 'x',
+          url: 'file://server.example/share/example.html',
+          title: 'Example',
+          active: true,
+          pinned: false,
+        },
+      ],
     },
     { status: 'capturing' },
   ])('rejects invalid jobs %j', (patch) =>

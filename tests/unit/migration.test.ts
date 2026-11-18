@@ -358,3 +358,36 @@ describe('changed-export conflict detection', () => {
     ]);
   });
 });
+
+describe('local file migration', () => {
+  it('preserves a paused local file schedule and its source data', async () => {
+    const source = legacy({ url: 'file:///tmp/snoozer-example%20page.html#section' });
+    const p = await parse([source]);
+    expect(p.quarantine).toHaveLength(0);
+    expect(p.jobs).toHaveLength(1);
+    expect(p.jobs[0]).toMatchObject({
+      status: 'paused',
+      wakeAt: source.when,
+      members: [{ url: source.url }],
+      provenance: { raw: source },
+    });
+  });
+
+  it.each([
+    'file://server.example/share/example.html',
+    'file:////server.example/share/example.html',
+    'file:///%2Fserver.example/share/example.html',
+    'file:///%5C%5Cserver.example/share/example.html',
+    'file:///tmp/%00example.html',
+    'file:///tmp/%invalid.html',
+    'chrome://settings',
+    'javascript:alert(1)',
+    'data:text/html,example',
+  ])('retains unsupported URL %s for review without activating it', async (url) => {
+    const source = legacy({ url });
+    const p = await parse([source]);
+    expect(p.jobs).toHaveLength(0);
+    expect(p.quarantine).toHaveLength(1);
+    expect(p.quarantine[0].raw).toEqual(source);
+  });
+});

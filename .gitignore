@@ -9,3 +9,4 @@ coverage/
 *.local.*
 work/
 .DS_Store
+.fastembed_cache/

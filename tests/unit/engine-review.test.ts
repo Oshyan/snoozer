@@ -26,6 +26,9 @@ class BrowserFixture implements Browser {
   items = new Map<number, chrome.tabs.Tab>();
   counter = 0;
   opened = 0;
+  async fileAccessAllowed() {
+    return true;
+  }
   async session() {
     return this.sessionId;
   }

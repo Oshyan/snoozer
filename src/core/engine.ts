@@ -427,8 +427,13 @@ export class Engine {
         (!t.pendingUrl || t.pendingUrl === t.url),
     );
     if (!eligible.length)
+      throw new Error('No eligible pages. Internal, private, and unsupported pages remain open.');
+    if (
+      eligible.some((tab) => new URL(tab.url!).protocol === 'file:') &&
+      !(await this.browser.fileAccessAllowed())
+    )
       throw new Error(
-        'No eligible web pages. Internal, private, and unsupported pages remain open.',
+        'Enable “Allow access to file URLs” in Snoozer’s Chrome extension details before snoozing local files. All selected tabs were left open.',
       );
     const session = await this.browser.session();
     const members: Member[] = [];
@@ -533,6 +538,14 @@ export class Engine {
         return;
       }
       if (tab) {
+        if (new URL(source.url).protocol === 'file:' && !(await this.browser.fileAccessAllowed())) {
+          await this.recovery(
+            s,
+            j,
+            'File URL access was disabled. The original local file tab was left open. Enable access in Chrome before retrying capture.',
+          );
+          return;
+        }
         try {
           await this.browser.close(source.id);
         } catch (e) {

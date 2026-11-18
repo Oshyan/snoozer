@@ -20,7 +20,7 @@ Snoozer combines the snooze-specific capabilities observed in Snooooze, Delayo, 
 
 ## Deliberate boundaries
 
-- Capture supports stable HTTP(S) pages. Private, internal, unsupported and actively navigating pages remain open. Unsupported import records are retained for review.
+- Capture supports stable HTTP(S) pages and local file URLs. Network file shares are excluded. No host permissions or content scripts are added. Local files require Chrome’s “Allow access to file URLs” setting for Snoozer; denied access leaves capture sources open or retains saved jobs in Recovery. Local files must remain at their saved path; restoring a tab does not verify that the file still exists. Private, internal, unsupported and actively navigating pages remain open. Unsupported import records are retained for review.
 - The extension cannot wake pages while Chrome is closed. Startup reconciliation handles missed schedules when Chrome returns.
 - Unknown legacy window membership, timezone, browser groups or source IDs cannot be reconstructed. Imports do not infer grouping from equal timestamps or URLs.
 - Future recurrence follows Snoozer's disclosed calendar policy, which may differ from accidental date-overflow behavior in source extensions. The first exported wake instant is retained.

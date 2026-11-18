@@ -4,13 +4,19 @@
 
 Run `npm ci`, then `npm run typecheck` and `npm test`. Bump the package version before building changed code with `npm run build`. Install the browser with `npx playwright install chromium`, then run `npm run test:browser`.
 
-Browser tests load the actual packaged `dist` extension in a fresh temporary persistent profile for each case. Profiles are closed and removed after each case. They never load the normal user profile, real exports, credentials, browsing data, or live schedules. Fixtures use only invented example.com URLs. Response interception supplies synthetic HTML where the browser exposes the navigation to the harness. No local web server is needed.
+Browser tests load the actual packaged `dist` extension in a fresh temporary persistent profile for each case. Profiles are closed and removed after each case. They never load the normal user profile, real exports, credentials, browsing data, or live schedules. Fixtures use invented example.com URLs and local HTML files created inside each disposable profile. Response interception supplies synthetic HTML where the browser exposes the navigation to the harness. No local web server is needed.
 
 `SNOOZER_BROWSER_EXECUTABLE` optionally selects an independently installed Chrome for Testing executable. This is useful for qualifying the current stable release independently of the milestone bundled with Playwright. Keep local executable paths in the shell or an ignored local file. Each browser test attaches the actual user agent to its results.
 
 ## Verified browser baseline
 
 Build 0.1.5 passed all 32 browser tests against stable Chrome for Testing 158.0.8127.36. The run completed in 33.7 seconds. Native Temporal was present in that browser. This result covers the named automated scenarios below, not the remaining qualification dimensions. The browser bundled with Playwright is independently versioned; CI must report its own result.
+
+## Local-file migration qualification
+
+Build 0.1.6 passed typecheck, all 161 unit tests, and 11 focused browser cases on stable Chrome for Testing 158.0.8127.36: the seven interface tests, three local-file tests, and the existing inert/replayed migration test. Local-file cases verify actual file content after capture/restoration, paused legacy import and exact replay with recurring restoration, and denied file access preserving capture sources and saved recovery records. No new manifest permissions or content scripts were added.
+
+Chrome’s “Allow access to file URLs” setting is required for local-file navigation. The permission-denied test changes that setting through Chrome’s extension details in a disposable profile, with Developer mode enabled so unpacked-extension reload remains available. Browser worker-stop and failure-injection cases were not rerun for this focused change; the prior baseline above records their earlier coverage. Local file existence and later deletion cannot be guaranteed; Chrome may show its own missing-file page.
 
 ## Browser coverage
 

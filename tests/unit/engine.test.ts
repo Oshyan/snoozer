@@ -23,6 +23,7 @@ class Memory implements Store {
 }
 class FakeBrowser implements Browser {
   sessionId = 'session-one';
+  allowFiles = true;
   items = new Map<number, chrome.tabs.Tab>();
   counter = 10;
   windows = 0;
@@ -33,6 +34,9 @@ class FakeBrowser implements Browser {
   createFail = false;
   closeFails = false;
   afterCreate?: () => void;
+  async fileAccessAllowed() {
+    return this.allowFiles;
+  }
   async session() {
     return this.sessionId;
   }
@@ -175,6 +179,22 @@ describe('durable engine invariants', () => {
     store.fail = 1;
     expect((await engine.dispatch(capture(tab))).ok).toBe(false);
     expect(browser.closed).toHaveLength(0);
+    expect(store.state.jobs).toHaveLength(0);
+  });
+  it('leaves all selected tabs open when local file access is denied', async () => {
+    const { store, browser, engine } = setup();
+    browser.allowFiles = false;
+    const tab = browser.add('file:///tmp/snoozer-example.html');
+    browser.add('https://example.com/selected');
+    const command = capture(tab);
+    command.request.scope = 'window';
+    const result = await engine.dispatch(command);
+    expect(result).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('Allow access to file URLs'),
+    });
+    expect(browser.closed).toHaveLength(0);
+    expect(browser.items.size).toBe(2);
     expect(store.state.jobs).toHaveLength(0);
   });
   it('persists before every close and capture replay is idempotent', async () => {

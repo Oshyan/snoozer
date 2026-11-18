@@ -138,7 +138,12 @@ export const emptyState = (): State => ({
 });
 export const eligibleUrl = (url: string): boolean => {
   try {
-    return ['http:', 'https:'].includes(new URL(url).protocol);
+    const parsed = new URL(url);
+    if (['http:', 'https:'].includes(parsed.protocol)) return true;
+    if (parsed.protocol !== 'file:' || parsed.hostname || url.includes('\\')) return false;
+    // A local navigation only: reject network shares, including encoded prefixes and backslashes.
+    const path = decodeURIComponent(parsed.pathname);
+    return path.startsWith('/') && !path.startsWith('//') && !/[\\\x00]/.test(path);
   } catch {
     return false;
   }

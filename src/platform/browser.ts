@@ -1,6 +1,7 @@
 import type { Job, Member } from '../core/model';
 export interface Browser {
   session(): Promise<string>;
+  fileAccessAllowed(): Promise<boolean>;
   tabs(windowId?: number): Promise<chrome.tabs.Tab[]>;
   tab(id: number): Promise<chrome.tabs.Tab | undefined>;
   window(id: number): Promise<chrome.windows.Window>;
@@ -21,6 +22,9 @@ export interface Browser {
   marker(token: string): string;
 }
 export class ChromeBrowser implements Browser {
+  fileAccessAllowed() {
+    return chrome.extension.isAllowedFileSchemeAccess();
+  }
   async session() {
     const existing = await chrome.storage.session.get('session');
     if (typeof existing.session === 'string') return existing.session;
@@ -82,6 +86,10 @@ export class ChromeBrowser implements Browser {
     return tab.id;
   }
   async navigate(id: number, member: Member) {
+    if (new URL(member.url).protocol === 'file:' && !(await this.fileAccessAllowed()))
+      throw new Error(
+        'Enable “Allow access to file URLs” in Snoozer’s Chrome extension details, then resume recovery.',
+      );
     await chrome.tabs.update(id, { url: member.url, pinned: member.pinned });
   }
   async find(url: string) {
