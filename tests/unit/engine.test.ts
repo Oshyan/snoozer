@@ -1,0 +1,525 @@
+import { describe, it, expect } from 'vitest';
+import { Engine } from '../../src/core/engine';
+import { emptyState, type State, type Job, type Member } from '../../src/core/model';
+import type { Store } from '../../src/platform/store';
+import type { Browser } from '../../src/platform/browser';
+class Memory implements Store {
+  state = emptyState();
+  writes = 0;
+  fail = Infinity;
+  async load() {
+    return structuredClone(this.state);
+  }
+  async save(s: State) {
+    if (++this.writes === this.fail) throw new Error('injected storage failure');
+    this.state = structuredClone(s);
+  }
+  async backups() {
+    return [];
+  }
+  async restore() {
+    return this.load();
+  }
+}
+class FakeBrowser implements Browser {
+  sessionId = 'session-one';
+  items = new Map<number, chrome.tabs.Tab>();
+  counter = 10;
+  windows = 0;
+  opens = 0;
+  closed: number[] = [];
+  alarmAt?: number;
+  notifyFails = false;
+  createFail = false;
+  closeFails = false;
+  afterCreate?: () => void;
+  async session() {
+    return this.sessionId;
+  }
+  async tabs(windowId?: number) {
+    return structuredClone(
+      [...this.items.values()].filter((t) => windowId === undefined || t.windowId === windowId),
+    );
+  }
+  async tab(n: number) {
+    return structuredClone(this.items.get(n));
+  }
+  async window(n: number) {
+    return {
+      id: n,
+      type: 'normal',
+      incognito: false,
+      width: 1000,
+      height: 800,
+    } as chrome.windows.Window;
+  }
+  async group() {
+    return {
+      id: 1,
+      title: 'Example group',
+      color: 'green',
+      collapsed: false,
+    } as chrome.tabGroups.TabGroup;
+  }
+  async close(n: number) {
+    if (this.closeFails) throw new Error('close failed');
+    this.closed.push(n);
+    this.items.delete(n);
+  }
+  add(url: string, windowId = 1) {
+    const id = ++this.counter;
+    this.items.set(id, {
+      id,
+      url,
+      windowId,
+      index: this.items.size,
+      active: false,
+      pinned: false,
+      highlighted: true,
+      incognito: false,
+    } as chrome.tabs.Tab);
+    return id;
+  }
+  async createAnchor(kind: Job['kind'], url: string) {
+    if (this.createFail) throw new Error('create rejected');
+    const windowId = kind === 'window' ? 100 + ++this.windows : 1;
+    const tabId = this.add(url, windowId);
+    this.afterCreate?.();
+    return { windowId, tabId };
+  }
+  async createTab(windowId: number, url: string) {
+    const n = this.add(url, windowId);
+    this.afterCreate?.();
+    return n;
+  }
+  async navigate(n: number, m: Member) {
+    this.opens++;
+    Object.assign(this.items.get(n)!, { url: m.url, pinned: m.pinned });
+  }
+  async find(url: string) {
+    return (await this.tabs()).filter((t) => t.url === url);
+  }
+  async finish() {}
+  async notify() {
+    if (this.notifyFails) throw new Error('notify failed');
+  }
+  async alarm(when?: number) {
+    this.alarmAt = when;
+  }
+  marker(token: string) {
+    return 'chrome-extension://example/marker.html#' + encodeURIComponent(token);
+  }
+}
+const now = Date.UTC(2026, 0, 15, 12);
+function job(n = 0, patch: Partial<Job> = {}): Job {
+  return {
+    id: 'job' + n,
+    revision: 0,
+    title: 'Example',
+    kind: 'tab',
+    members: [
+      {
+        id: 'member' + n,
+        url: 'https://example.com/' + n,
+        title: 'Example',
+        pinned: false,
+        active: true,
+      },
+    ],
+    wakeAt: now - 1000,
+    createdAt: now - 10000,
+    updatedAt: now - 10000,
+    status: 'scheduled',
+    ...patch,
+  };
+}
+function setup(jobs: Job[] = []) {
+  const store = new Memory(),
+    browser = new FakeBrowser();
+  store.state.jobs = jobs;
+  store.state.settings.notifications = false;
+  const engine = new Engine(store, browser, () => now);
+  return { store, browser, engine };
+}
+const capture = (tabId: number, scope: 'tab' | 'window' = 'tab') => ({
+  type: 'capture' as const,
+  request: { scope, windowId: 1, tabId, wakeAt: now + 10000, requestId: 'capture-one' },
+});
+describe('durable engine invariants', () => {
+  it('requires explicit overlap review for changed exports while exact replay stays inert', async () => {
+    const { engine, store } = setup();
+    const text = JSON.stringify([
+      {
+        url: 'https://example.com/import',
+        title: 'Example',
+        when: now + 60000,
+        sleepStart: now - 1000,
+        type: 'custom',
+      },
+    ]);
+    expect((await engine.dispatch({ type: 'import', text })).ok).toBe(true);
+    const changed = text + ' ';
+    expect((await engine.dispatch({ type: 'import', text: changed })).ok).toBe(false);
+    expect(store.state.jobs).toHaveLength(1);
+    const preview = await engine.dispatch({ type: 'preview-import', text: changed });
+    expect(preview.ok && (preview.data as { conflicts: unknown[] }).conflicts).toHaveLength(1);
+    expect(
+      (await engine.dispatch({ type: 'import', text: changed, allowDuplicates: true })).ok,
+    ).toBe(true);
+    await engine.dispatch({ type: 'import', text: changed });
+    expect(store.state.jobs).toHaveLength(2);
+  });
+  it('never closes a tab if the initial save rejects', async () => {
+    const { store, browser, engine } = setup();
+    const tab = browser.add('https://example.com/one');
+    store.fail = 1;
+    expect((await engine.dispatch(capture(tab))).ok).toBe(false);
+    expect(browser.closed).toHaveLength(0);
+    expect(store.state.jobs).toHaveLength(0);
+  });
+  it('persists before every close and capture replay is idempotent', async () => {
+    const { store, browser, engine } = setup();
+    const tab = browser.add('https://example.com/one');
+    const close = browser.close.bind(browser);
+    browser.close = async (n) => {
+      expect(store.state.jobs[0].capture?.sources[0].url).toBe('https://example.com/one');
+      await close(n);
+    };
+    expect((await engine.dispatch(capture(tab))).ok).toBe(true);
+    await engine.dispatch(capture(tab));
+    expect(store.state.jobs).toHaveLength(1);
+    expect(browser.closed).toEqual([tab]);
+  });
+  it('rejects inherited request IDs rather than skipping capture', async () => {
+    const { store, browser, engine } = setup();
+    const tab = browser.add('https://example.com/one');
+    const c = capture(tab);
+    c.request.requestId = 'toString';
+    expect((await engine.dispatch(c)).ok).toBe(true);
+    expect(store.state.jobs).toHaveLength(1);
+  });
+  it('retains capture intent when close fails', async () => {
+    const { store, browser, engine } = setup();
+    const tab = browser.add('https://example.com/one');
+    browser.closeFails = true;
+    await engine.dispatch(capture(tab));
+    expect(store.state.jobs[0].status).toBe('recovery');
+    expect(browser.items.has(tab)).toBe(true);
+  });
+  it('resumes capture after closure acknowledgement was not persisted', async () => {
+    const { store, browser, engine } = setup();
+    const tab = browser.add('https://example.com/one');
+    store.fail = 2;
+    await engine.dispatch(capture(tab));
+    expect(store.state.jobs[0].status).toBe('capturing');
+    expect(browser.items.has(tab)).toBe(false);
+    await new Engine(store, browser, () => now).dispatch({ type: 'reconcile' });
+    expect(store.state.jobs[0].status).toBe('scheduled');
+    expect(browser.closed).toEqual([tab]);
+  });
+  it('does not close stale source IDs after a browser restart', async () => {
+    const { store, browser, engine } = setup();
+    const tab = browser.add('https://example.com/one');
+    store.fail = 2;
+    await engine.dispatch(capture(tab));
+    browser.sessionId = 'session-two';
+    browser.items.set(tab, {
+      id: tab,
+      url: 'https://example.com/unrelated',
+      windowId: 1,
+    } as chrome.tabs.Tab);
+    await new Engine(store, browser, () => now).dispatch({ type: 'reconcile' });
+    expect(store.state.jobs[0].status).toBe('recovery');
+    expect(browser.items.has(tab)).toBe(true);
+  });
+  it('restores a job once under overlapping wake and reconciliation', async () => {
+    const { store, browser, engine } = setup([job()]);
+    await Promise.all([
+      engine.dispatch({ type: 'reconcile' }),
+      engine.dispatch({ type: 'wake', ids: ['job0'] }),
+    ]);
+    expect(browser.opens).toBe(1);
+    expect(store.state.jobs).toHaveLength(0);
+  });
+  it('coalesces manual wake queued behind automatic recurring wake', async () => {
+    const { store, browser, engine } = setup([
+      job(0, { recurrence: { frequency: 'daily', time: '09:00', timezone: 'UTC' } }),
+    ]);
+    await Promise.all([
+      engine.dispatch({ type: 'reconcile' }),
+      engine.dispatch({ type: 'wake', ids: ['job0'] }),
+    ]);
+    expect(browser.opens).toBe(1);
+    expect(store.state.jobs[0].wakeAt).toBeGreaterThan(now);
+  });
+  it('manual wake of due recurrence consumes the due occurrence', async () => {
+    const { store, browser, engine } = setup([
+      job(0, { recurrence: { frequency: 'daily', time: '09:00', timezone: 'UTC' } }),
+    ]);
+    await Promise.all([
+      engine.dispatch({ type: 'wake', ids: ['job0'] }),
+      engine.dispatch({ type: 'reconcile' }),
+    ]);
+    expect(browser.opens).toBe(1);
+    expect(store.state.jobs[0].wakeAt).toBeGreaterThan(now);
+  });
+  it('early recurring wake keeps the next occurrence', async () => {
+    const due = now + 999999;
+    const { store, browser, engine } = setup([
+      job(0, { wakeAt: due, recurrence: { frequency: 'daily', time: '09:00', timezone: 'UTC' } }),
+    ]);
+    await engine.dispatch({ type: 'wake', ids: ['job0'] });
+    expect(browser.opens).toBe(1);
+    expect(store.state.jobs[0].wakeAt).toBe(due);
+  });
+  it('notifications cannot reverse completion', async () => {
+    const { store, browser, engine } = setup([job()]);
+    store.state.settings.notifications = true;
+    browser.notifyFails = true;
+    await engine.dispatch({ type: 'reconcile' });
+    await engine.dispatch({ type: 'reconcile' });
+    expect(browser.opens).toBe(1);
+    expect(store.state.jobs).toHaveLength(0);
+  });
+  it('alarm rejection cannot reverse completion', async () => {
+    const { store, browser, engine } = setup([job()]);
+    browser.alarm = async () => {
+      throw new Error('alarms failed');
+    };
+    expect((await engine.dispatch({ type: 'reconcile' })).ok).toBe(true);
+    expect(store.state.jobs).toHaveLength(0);
+    expect(browser.opens).toBe(1);
+  });
+  it('resumes an acknowledged marker window after lost persistence', async () => {
+    const { store, browser, engine } = setup([job(0, { kind: 'window' })]);
+    store.fail = 2;
+    expect((await engine.dispatch({ type: 'reconcile' })).ok).toBe(false);
+    expect(browser.windows).toBe(1);
+    await new Engine(store, browser, () => now).dispatch({ type: 'reconcile' });
+    expect(browser.windows).toBe(1);
+    expect(browser.opens).toBe(1);
+    expect(store.state.jobs).toHaveLength(0);
+  });
+  it('uncertain creation never causes automatic replay', async () => {
+    const { store, browser, engine } = setup([job()]);
+    browser.createFail = true;
+    await engine.dispatch({ type: 'reconcile' });
+    browser.createFail = false;
+    await engine.dispatch({ type: 'reconcile' });
+    expect(store.state.jobs[0].status).toBe('recovery');
+    expect(browser.opens).toBe(0);
+  });
+  it('recovery after navigation commit failure recognizes same-session output', async () => {
+    const { store, browser, engine } = setup([job()]);
+    const navigate = browser.navigate.bind(browser);
+    browser.navigate = async (n, m) => {
+      await navigate(n, m);
+      store.fail = store.writes + 1;
+    };
+    await engine.dispatch({ type: 'reconcile' });
+    expect(browser.opens).toBe(1);
+    store.fail = Infinity;
+    await new Engine(store, browser, () => now).dispatch({ type: 'reconcile' });
+    expect(browser.opens).toBe(1);
+    expect(store.state.jobs).toHaveLength(0);
+  });
+  it('cross-session uncertainty preserves opened records instead of replaying', async () => {
+    const { store, browser, engine } = setup([job()]);
+    const navigate = browser.navigate.bind(browser);
+    browser.navigate = async (n, m) => {
+      await navigate(n, m);
+      store.fail = store.writes + 1;
+    };
+    await engine.dispatch({ type: 'reconcile' });
+    browser.sessionId = 'other-session';
+    store.fail = Infinity;
+    await new Engine(store, browser, () => now).dispatch({ type: 'reconcile' });
+    expect(browser.opens).toBe(1);
+    expect(store.state.jobs[0].status).toBe('recovery');
+  });
+  it('cleans committed anchor markers on later activation', async () => {
+    const { store, browser, engine } = setup([job()]);
+    const close = browser.close.bind(browser);
+    browser.close = async () => {
+      throw new Error('cleanup interruption');
+    };
+    await engine.dispatch({ type: 'reconcile' });
+    expect(store.state.jobs).toHaveLength(0);
+    expect((await browser.tabs()).some((t) => t.url?.includes('marker.html'))).toBe(true);
+    browser.close = close;
+    await engine.dispatch({ type: 'reconcile' });
+    expect((await browser.tabs()).some((t) => t.url?.includes('marker.html'))).toBe(false);
+  });
+  it('restores windows without merging, preserving duplicate members', async () => {
+    const one = job(0, { kind: 'window' });
+    one.members.push({ ...one.members[0], id: 'another' });
+    const { store, browser, engine } = setup([one, job(1, { kind: 'window' })]);
+    await engine.dispatch({ type: 'reconcile' });
+    expect(browser.windows).toBe(2);
+    expect(browser.opens).toBe(3);
+    expect(store.state.jobs).toHaveLength(0);
+    expect((await browser.tabs()).some((t) => t.url?.includes('marker.html'))).toBe(false);
+  });
+  it('processes sixty due recurring jobs without replay', async () => {
+    const { store, browser, engine } = setup(
+      Array.from({ length: 60 }, (_, i) =>
+        job(i, { recurrence: { frequency: 'daily', time: '09:00', timezone: 'UTC' } }),
+      ),
+    );
+    await Promise.all([1, 2, 3, 4].map(() => engine.dispatch({ type: 'reconcile' })));
+    expect(browser.opens).toBe(60);
+    expect(store.state.jobs).toHaveLength(60);
+    expect(store.state.jobs.every((j) => j.wakeAt > now)).toBe(true);
+  });
+  it('delete/undo preserves data and requires explicit reactivation', async () => {
+    const { store, engine } = setup([job()]);
+    await engine.dispatch({ type: 'delete', ids: ['job0'] });
+    await engine.dispatch({ type: 'undo', ids: ['job0'] });
+    expect(store.state.jobs[0].status).toBe('paused');
+  });
+  it('invalid edits and settings never reach durable state', async () => {
+    const { store, engine } = setup([job()]);
+    expect((await engine.dispatch({ type: 'edit', id: 'job0', patch: { wakeAt: NaN } })).ok).toBe(
+      false,
+    );
+    expect(store.writes).toBe(0);
+    expect((await engine.dispatch({ type: 'settings', patch: { historyLimit: -1 } })).ok).toBe(
+      false,
+    );
+    expect(store.writes).toBe(0);
+  });
+  it('startup snoozes do not wake on worker activation and repeat only across sessions', async () => {
+    const { store, browser, engine } = setup([
+      job(0, { wakeOnStartup: true, startupRecurring: true, startupSession: 'session-one' }),
+    ]);
+    await engine.dispatch({ type: 'reconcile' });
+    expect(browser.opens).toBe(0);
+    browser.sessionId = 'session-two';
+    await engine.dispatch({ type: 'reconcile' });
+    expect(browser.opens).toBe(1);
+    expect(store.state.jobs[0].startupSession).toBe('session-two');
+    await engine.dispatch({ type: 'reconcile' });
+    expect(browser.opens).toBe(1);
+    browser.sessionId = 'session-three';
+    await engine.dispatch({ type: 'reconcile' });
+    expect(browser.opens).toBe(2);
+  });
+  it('leaves excluded URLs untouched during window capture', async () => {
+    const { store, browser, engine } = setup();
+    browser.add('chrome://settings');
+    const tab = browser.add('https://example.com/one');
+    await engine.dispatch(capture(tab, 'window'));
+    expect(store.state.jobs[0].members).toHaveLength(1);
+    expect((await browser.tabs())[0].url).toBe('chrome://settings');
+  });
+});
+describe('durable command identities and repeat-last schedules', () => {
+  it('replaying a manual wake request after engine restart does not reopen a recurring occurrence', async () => {
+    const { store, browser, engine } = setup([
+      job(0, {
+        wakeAt: now + 86400000,
+        recurrence: { frequency: 'daily', time: '09:00', timezone: 'UTC' },
+      }),
+    ]);
+    const command = { type: 'wake' as const, ids: ['job0'], requestId: 'wake-once' };
+    expect((await engine.dispatch(command)).ok).toBe(true);
+    expect((await new Engine(store, browser, () => now).dispatch(command)).ok).toBe(true);
+    expect(browser.opens).toBe(1);
+    expect(store.state.jobs).toHaveLength(1);
+    expect(store.state.jobs[0].wakeAt).toBe(now + 86400000);
+  });
+  it('distinct deliberate early-wake request IDs remain independent actions', async () => {
+    const { store, browser, engine } = setup([
+      job(0, {
+        wakeAt: now + 86400000,
+        recurrence: { frequency: 'daily', time: '09:00', timezone: 'UTC' },
+      }),
+    ]);
+    expect(
+      (await engine.dispatch({ type: 'wake', ids: ['job0'], requestId: 'first-open' })).ok,
+    ).toBe(true);
+    expect(
+      (
+        await new Engine(store, browser, () => now).dispatch({
+          type: 'wake',
+          ids: ['job0'],
+          requestId: 'second-open',
+        })
+      ).ok,
+    ).toBe(true);
+    expect(browser.opens).toBe(2);
+    expect(store.state.jobs[0].wakeAt).toBe(now + 86400000);
+  });
+  it('a request whose initial claim never committed can be retried once', async () => {
+    const { store, browser, engine } = setup([
+      job(0, {
+        wakeAt: now + 86400000,
+        recurrence: { frequency: 'daily', time: '09:00', timezone: 'UTC' },
+      }),
+    ]);
+    const command = { type: 'wake' as const, ids: ['job0'], requestId: 'retry-uncommitted' };
+    store.fail = 1;
+    expect((await engine.dispatch(command)).ok).toBe(false);
+    expect(browser.opens).toBe(0);
+    expect(Object.keys(store.state.requests)).toHaveLength(0);
+    store.fail = Infinity;
+    const fresh = new Engine(store, browser, () => now);
+    expect((await fresh.dispatch(command)).ok).toBe(true);
+    expect((await fresh.dispatch(command)).ok).toBe(true);
+    expect(browser.opens).toBe(1);
+  });
+  it('repeat-last recomputes tomorrow from the new clock and capture replay stays idempotent', async () => {
+    const { store, browser } = setup();
+    store.state.settings.timezone = 'UTC';
+    store.state.settings.tomorrowTime = '09:00';
+    let clock = now;
+    const engine = new Engine(store, browser, () => clock);
+    const first = browser.add('https://example.com/first');
+    expect(
+      (
+        await engine.dispatch({
+          type: 'capture',
+          request: {
+            scope: 'tab',
+            windowId: 1,
+            tabId: first,
+            wakeAt: Date.UTC(2026, 0, 16, 9),
+            preset: 'tomorrow',
+            requestId: 'first-capture',
+          },
+        })
+      ).ok,
+    ).toBe(true);
+    clock = Date.UTC(2026, 0, 20, 12);
+    const second = browser.add('https://example.com/second');
+    const command = {
+      type: 'repeat-last' as const,
+      scope: 'tab' as const,
+      windowId: 1,
+      tabId: second,
+      requestId: 'repeat-capture',
+    };
+    expect((await engine.dispatch(command)).ok).toBe(true);
+    clock += 3600000;
+    expect((await new Engine(store, browser, () => clock).dispatch(command)).ok).toBe(true);
+    expect(store.state.jobs).toHaveLength(2);
+    expect(store.state.jobs[1].wakeAt).toBe(Date.UTC(2026, 0, 21, 9));
+    expect(browser.closed).toEqual([first, second]);
+  });
+  it('cleanup remains durable when history retention is disabled', async () => {
+    const { store, browser, engine } = setup([job()]);
+    store.state.settings.historyLimit = 0;
+    browser.closeFails = true;
+    expect((await engine.dispatch({ type: 'reconcile' })).ok).toBe(true);
+    expect(store.state.history).toHaveLength(0);
+    expect(store.state.jobs).toHaveLength(0);
+    expect(store.state.cleanup).toHaveLength(1);
+    browser.closeFails = false;
+    expect((await new Engine(store, browser, () => now).dispatch({ type: 'reconcile' })).ok).toBe(
+      true,
+    );
+    expect(store.state.cleanup).toEqual([]);
+    expect((await browser.tabs()).some((t) => t.url?.includes('marker.html'))).toBe(false);
+    expect(browser.opens).toBe(1);
+  });
+});

@@ -1,0 +1,235 @@
+import { test, expect } from './harness';
+
+test('popup preset captures the originally active page through the real interface', async ({
+  app,
+}) => {
+  console.log(
+    'Browser capability:',
+    await app.page.evaluate(() => ({
+      userAgent: navigator.userAgent,
+      nativeTemporal: typeof (globalThis as unknown as { Temporal?: unknown }).Temporal,
+    })),
+  );
+  const popup = await app.context.newPage();
+  await popup.goto(`chrome-extension://${app.id}/popup.html`);
+  const source = await popup.evaluate(async () => {
+    const window = await chrome.windows.getCurrent();
+    return chrome.tabs.create({
+      windowId: window.id,
+      url: 'https://example.com/popup-flow',
+      active: true,
+    });
+  });
+  // Reload in the background so the popup captures the actual active web tab.
+  await popup.reload();
+  await expect(popup.getByRole('heading', { name: 'Come back to this later.' })).toBeVisible();
+  await popup.getByRole('button', { name: 'Tomorrow', exact: true }).click();
+  await expect(popup.getByRole('status')).toContainText('Saved for');
+  const job = (await app.state()).jobs.find((item) =>
+    item.members.some((member) => member.url === 'https://example.com/popup-flow'),
+  );
+  expect(job).toBeTruthy();
+  expect(job!.wakeAt).toBeGreaterThan(Date.now());
+  expect((await app.tabs()).some((tab) => tab.id === source.id)).toBe(false);
+});
+
+test('dashboard renders literal source text, readable controls and both themes', async ({
+  app,
+}) => {
+  const job = await app.captureWindow(['https://example.com/interface']);
+  await app.command({
+    type: 'edit',
+    id: job.id,
+    patch: { title: '<img src=x onerror=alert(1)> Example' },
+  });
+  await app.page.reload();
+  await expect(app.page.getByRole('heading', { name: 'Scheduled tabs' })).toBeVisible();
+  await expect(
+    app.page.getByText('<img src=x onerror=alert(1)> Example', { exact: true }),
+  ).toBeVisible();
+  expect(await app.page.locator('img[src="x"]').count()).toBe(0);
+  for (const theme of ['light', 'dark'] as const) {
+    await app.command({ type: 'settings', patch: { theme } });
+    await app.page.reload();
+    await expect
+      .poll(async () => app.page.evaluate(() => document.documentElement.style.colorScheme))
+      .toBe(theme);
+    await app.page.setViewportSize({ width: 650, height: 760 });
+    expect(await app.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
+      true,
+    );
+  }
+  const unlabeled = await app.page
+    .locator('button')
+    .evaluateAll(
+      (buttons) =>
+        buttons.filter(
+          (button) => !button.textContent?.trim() && !button.getAttribute('aria-label'),
+        ).length,
+    );
+  expect(unlabeled).toBe(0);
+});
+
+test('editing through the dashboard can end recurrence without losing the snooze', async ({
+  app,
+}) => {
+  const job = await app.captureWindow(['https://example.com/edit-recurrence'], true);
+  await app.page.reload();
+  await app.page.getByRole('button', { name: 'Edit', exact: true }).click();
+  await app.page.getByLabel('Repeat this snooze', { exact: true }).uncheck();
+  await app.page.getByLabel('Title', { exact: true }).fill('Example one-time reminder');
+  await app.page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect(app.page.getByRole('status')).toContainText('Snooze updated');
+  const updated = (await app.state()).jobs.find((item) => item.id === job.id)!;
+  expect(updated.recurrence).toBeUndefined();
+  expect(updated.title).toBe('Example one-time reminder');
+  expect(updated.wakeAt).toBe(job.wakeAt);
+});
+
+test('import interface previews first and saves inactive schedules', async ({ app }) => {
+  await app.page.getByRole('button', { name: 'Import & backups', exact: true }).click();
+  await app.page.getByLabel('Export contents').fill(
+    JSON.stringify([
+      {
+        url: 'https://example.com/import-interface',
+        title: 'Example imported reminder',
+        when: Date.now() - 60_000,
+        sleepStart: Date.now() - 3_600_000,
+        type: 'custom',
+      },
+    ]),
+  );
+  await app.page.getByRole('button', { name: 'Preview import', exact: true }).click();
+  await expect(
+    app.page.getByRole('heading', { name: '1 snoozes · 0 records preserved for review' }),
+  ).toBeVisible();
+  expect((await app.state()).jobs).toHaveLength(0);
+  await app.page.getByRole('button', { name: 'Import paused', exact: true }).click();
+  await expect(app.page.getByRole('status')).toContainText('Imported paused');
+  expect((await app.state()).jobs[0].status).toBe('paused');
+  expect(
+    (await app.tabs()).filter((tab) => tab.url === 'https://example.com/import-interface'),
+  ).toHaveLength(0);
+});
+
+test('representative popup and dashboard visual captures', async ({ app }, testInfo) => {
+  const window = await app.captureWindow([
+    'https://example.com/reading/one',
+    'https://example.com/reading/two',
+    'https://example.com/reading/three',
+  ]);
+  await app.command({ type: 'edit', id: window.id, patch: { title: 'Read over the weekend' } });
+  const repeating = await app.captureWindow(['https://example.com/weekly-review'], true);
+  await app.command({ type: 'edit', id: repeating.id, patch: { title: 'Weekly reading review' } });
+  await app.page.setViewportSize({ width: 1180, height: 850 });
+  for (const theme of ['light', 'dark'] as const) {
+    await app.command({ type: 'settings', patch: { theme } });
+    await app.page.reload();
+    await expect(app.page.getByRole('heading', { name: 'Scheduled tabs' })).toBeVisible();
+    await app.page.screenshot({
+      path: testInfo.outputPath(`dashboard-${theme}.png`),
+      fullPage: true,
+    });
+  }
+  await app.command({ type: 'settings', patch: { theme: 'light' } });
+  const popup = await app.context.newPage();
+  await popup.setViewportSize({ width: 440, height: 760 });
+  await popup.goto(`chrome-extension://${app.id}/popup.html`);
+  await expect(popup.getByRole('heading', { name: 'Come back to this later.' })).toBeVisible();
+  await popup.screenshot({ path: testInfo.outputPath('popup.png'), fullPage: true });
+});
+
+test('unsaved import and settings drafts survive unrelated background changes', async ({ app }) => {
+  await app.page.getByRole('button', { name: 'Import & backups', exact: true }).click();
+  const draft = '[{"url":"https://example.com/unfinished-draft"';
+  await app.page.getByLabel('Export contents').fill(draft);
+  await app.page.getByRole('heading', { name: 'Import & backups', exact: true }).click();
+  await app.command({
+    type: 'schedule-link',
+    url: 'https://example.com/background-change-one',
+    title: 'Example background change',
+    wakeAt: Date.now() + 3_600_000,
+    requestId: 'draft-change-one',
+  });
+  await app.page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
+  await expect(app.page.getByLabel('Export contents')).toHaveValue(draft);
+  await app.page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await app.page.getByLabel('Morning', { exact: true }).fill('08:25');
+  await app.page.getByRole('heading', { name: 'Settings', exact: true }).click();
+  await app.command({
+    type: 'schedule-link',
+    url: 'https://example.com/background-change-two',
+    title: 'Another example change',
+    wakeAt: Date.now() + 3_600_000,
+    requestId: 'draft-change-two',
+  });
+  await app.page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
+  await expect(app.page.getByLabel('Morning', { exact: true })).toHaveValue('08:25');
+  expect((await app.state()).settings.morning).not.toBe('08:25');
+});
+
+test('changed export overlap requires explicit additional-copy confirmation and exact replay stays idempotent', async ({
+  app,
+}) => {
+  const records = [
+    {
+      url: 'https://example.com/overlap-review',
+      title: 'Example overlap review',
+      when: Date.now() + 3_600_000,
+      sleepStart: Date.now() - 3_600_000,
+      type: 'custom',
+    },
+  ];
+  const original = JSON.stringify(records);
+  const formatted = JSON.stringify(records, null, 2);
+  await app.page.getByRole('button', { name: 'Import & backups', exact: true }).click();
+  const upload = async (name: string, contents: string): Promise<void> => {
+    await app.page
+      .getByLabel('Choose an export', { exact: true })
+      .setInputFiles({ name, mimeType: 'application/json', buffer: Buffer.from(contents) });
+    await expect(app.page.getByLabel('Export contents')).toHaveValue(contents);
+    await app.page.getByRole('button', { name: 'Preview import', exact: true }).click();
+    await expect(
+      app.page.getByRole('heading', { name: '1 snoozes · 0 records preserved for review' }),
+    ).toBeVisible();
+  };
+  await upload('sample-export.json', original);
+  await app.page.getByRole('button', { name: 'Import paused', exact: true }).click();
+  await expect(app.page.getByRole('status')).toContainText('Imported paused');
+  expect((await app.state()).jobs).toHaveLength(1);
+
+  await upload('sample-export-formatted.json', formatted);
+  await expect(
+    app.page.getByRole('heading', { name: '1 incoming snoozes match existing records' }),
+  ).toBeVisible();
+  const confirmation = app.page.getByLabel(
+    'Import these as additional snoozes; keep existing records',
+    { exact: true },
+  );
+  await expect(confirmation).not.toBeChecked();
+  await app.page.getByRole('button', { name: 'Import paused', exact: true }).click();
+  await expect(app.page.getByRole('status')).toContainText('explicitly confirm additional copies');
+  expect((await app.state()).jobs).toHaveLength(1);
+  await confirmation.check();
+  await app.page.getByRole('button', { name: 'Import paused', exact: true }).click();
+  await expect(app.page.getByRole('status')).toContainText('Imported paused');
+  expect((await app.state()).jobs).toHaveLength(2);
+
+  await upload('sample-export-formatted.json', formatted);
+  await expect(confirmation).toHaveCount(0);
+  await app.page.getByRole('button', { name: 'Import paused', exact: true }).click();
+  await expect(app.page.getByRole('status')).toContainText('This exact file was already imported');
+  const state = await app.state();
+  expect(state.jobs).toHaveLength(2);
+  expect(state.jobs.every((job) => job.status === 'paused')).toBe(true);
+});

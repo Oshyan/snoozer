@@ -1,0 +1,27 @@
+{
+  "name": "snoozer",
+  "version": "0.1.5",
+  "private": true,
+  "type": "module",
+  "description": "Local-first reliable tab and window snoozing",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:browser": "playwright test",
+    "check": "npm run typecheck && npm test && npm run build",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "@js-temporal/polyfill": "0.5.1",
+    "@playwright/test": "1.65.1",
+    "@types/chrome": "0.3.7",
+    "@types/node": "26.6.6",
+    "esbuild": "0.28.2",
+    "fake-indexeddb": "6.2.8",
+    "prettier": "3.10.1",
+    "typescript": "7.0.2",
+    "vitest": "5.1.1"
+  }
+}

@@ -1,0 +1,1841 @@
+import { Temporal } from '@js-temporal/polyfill';
+import type {
+  Command,
+  ImportPreview,
+  Job,
+  Member,
+  Recurrence,
+  Response,
+  Settings,
+  State,
+} from '../core/model';
+import { nextOccurrence, presetTime, resolveTimezone } from '../core/recurrence';
+
+const root = document.querySelector<HTMLDivElement>('#app')!;
+const popup = document.body.dataset.view === 'popup';
+const status = document.createElement('div');
+status.className = 'status';
+status.setAttribute('role', 'status');
+status.setAttribute('aria-live', 'polite');
+let state: State;
+let section = location.hash.slice(1) || 'pending';
+let editorOpen = false;
+let settingsDirty = false;
+let dataDraft = false;
+let pendingRefresh = false;
+let query = '';
+let filter = 'all';
+let visibleLimit = 100;
+const selected = new Set<string>();
+const pendingWakeRequests = new Map<string, string>();
+const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const presets = [
+  ['later', 'Later today'],
+  ['tonight', 'Tonight'],
+  ['tomorrow', 'Tomorrow'],
+  ['weekend', 'This weekend'],
+  ['next-week', 'Next week'],
+  ['next-month', 'Next month'],
+  ['someday', 'Someday'],
+] as const;
+
+function node<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  text = '',
+  className = '',
+): HTMLElementTagNameMap[K] {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  element.className = className;
+  return element;
+}
+function group(className: string, ...children: Node[]): HTMLDivElement {
+  const e = node('div', '', className);
+  e.append(...children);
+  return e;
+}
+function button(
+  text: string,
+  action: (button: HTMLButtonElement) => void | Promise<void>,
+  className = '',
+): HTMLButtonElement {
+  const b = node('button', text, className);
+  b.type = 'button';
+  b.addEventListener('click', () => {
+    void run(() => action(b), b);
+  });
+  return b;
+}
+function input(type: string, value = ''): HTMLInputElement {
+  const e = node('input');
+  e.type = type;
+  e.value = value;
+  return e;
+}
+function label(text: string, control: HTMLElement): HTMLLabelElement {
+  const e = node('label', text);
+  e.append(control);
+  return e;
+}
+function checkbox(
+  text: string,
+  checked = false,
+): { label: HTMLLabelElement; input: HTMLInputElement } {
+  const c = input('checkbox');
+  c.checked = checked;
+  const l = node('label', '', 'check');
+  l.append(c, document.createTextNode(text));
+  return { label: l, input: c };
+}
+function select(options: [string, string][], value: string): HTMLSelectElement {
+  const e = node('select');
+  for (const [id, title] of options) {
+    const o = node('option', title);
+    o.value = id;
+    e.append(o);
+  }
+  e.value = value;
+  return e;
+}
+function feedback(message: string, error = false): void {
+  status.textContent = message;
+  status.classList.toggle('error', error);
+}
+async function run(action: () => void | Promise<void>, b?: HTMLButtonElement): Promise<void> {
+  if (b) b.disabled = true;
+  try {
+    await action();
+  } catch (error) {
+    feedback(error instanceof Error ? error.message : String(error), true);
+  } finally {
+    if (b?.isConnected) b.disabled = false;
+  }
+}
+async function send(command: Command): Promise<Extract<Response, { ok: true }>> {
+  let outgoing = command;
+  let wakeKey: string | undefined;
+  if (command.type === 'wake') {
+    wakeKey = JSON.stringify({
+      type: 'wake',
+      ids: [...command.ids].sort(),
+      consume: command.consume ?? false,
+    });
+    const requestId = pendingWakeRequests.get(wakeKey) ?? crypto.randomUUID();
+    pendingWakeRequests.set(wakeKey, requestId);
+    outgoing = { ...command, requestId };
+  }
+  let response: Response | undefined;
+  try {
+    response = (await chrome.runtime.sendMessage(outgoing)) as Response | undefined;
+  } catch {
+    throw new Error(
+      'Snoozer could not confirm the outcome. Check Scheduled tabs and Recovery before retrying; the operation may already have been saved.',
+    );
+  }
+  if (!response)
+    throw new Error(
+      'Snoozer did not confirm the outcome. Check Scheduled tabs and Recovery before retrying; the operation may already have been saved.',
+    );
+  if (!response.ok) throw new Error(response.error);
+  if (wakeKey) pendingWakeRequests.delete(wakeKey);
+  if (response.state) {
+    state = response.state;
+    applyTheme();
+  }
+  return response;
+}
+function applyTheme(): void {
+  document.documentElement.style.colorScheme =
+    state.settings.theme === 'system' ? 'light dark' : state.settings.theme;
+}
+function formatTime(ms: number, zone = state.settings.timezone): string {
+  try {
+    return (
+      new Intl.DateTimeFormat(undefined, {
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+        timeZoneName: 'longOffset',
+        timeZone: resolveTimezone(zone),
+      }).format(ms) + ` · ${zone === 'local' ? 'local time' : zone}`
+    );
+  } catch {
+    return new Date(ms).toLocaleString();
+  }
+}
+function localValue(ms: number, zone: string): string {
+  return Temporal.Instant.fromEpochMilliseconds(ms)
+    .toZonedDateTimeISO(resolveTimezone(zone))
+    .toPlainDateTime()
+    .toString()
+    .slice(0, 16);
+}
+function localInstant(value: string, zone: string): number {
+  return Temporal.PlainDateTime.from(value).toZonedDateTime(resolveTimezone(zone), {
+    disambiguation: 'compatible',
+  }).epochMilliseconds;
+}
+function recurrenceLabel(rule?: Recurrence): string {
+  if (!rule) return 'One time';
+  if (rule.frequency === 'hourly')
+    return `Hourly at :${rule.time.split(':')[1]} · ${rule.timezone}`;
+  const day =
+    rule.frequency === 'weekly'
+      ? (rule.weekdays ?? []).map((d) => weekdays[d]).join(', ')
+      : rule.frequency === 'monthly'
+        ? `days ${(rule.days ?? [rule.day]).join(', ')}`
+        : rule.frequency === 'yearly'
+          ? `${rule.month}/${rule.day}`
+          : rule.frequency === 'interval'
+            ? `every ${rule.intervalDays} days`
+            : 'daily';
+  const time = rule.timeSource
+    ? `${rule.timeSource} (${state.settings[rule.timeSource]})`
+    : rule.time;
+  return `${rule.frequency === 'daily' || rule.frequency === 'interval' ? '' : rule.frequency + ' · '}${day} at ${time} · ${rule.timezone}`;
+}
+async function refresh(force = false): Promise<void> {
+  if (
+    settingsDirty ||
+    dataDraft ||
+    (!force && (editorOpen || document.activeElement?.matches('input,select,textarea')))
+  ) {
+    pendingRefresh = true;
+    return;
+  }
+  await send({ type: 'state' });
+  pendingRefresh = false;
+  if (!popup) renderDashboard();
+}
+async function mutate(command: Command, message: string): Promise<void> {
+  const result = await send(command);
+  await refresh(true);
+  if (
+    command.type === 'wake' &&
+    state.jobs.some(
+      (j) => command.ids.includes(j.id) && ['recovery', 'capturing'].includes(j.status),
+    )
+  ) {
+    feedback('Some tabs need recovery. Their saved records remain available in Recovery.', true);
+    return;
+  }
+  const warning =
+    result.data && typeof result.data === 'object' && 'warning' in result.data
+      ? String(result.data.warning)
+      : '';
+  feedback(message + (warning ? ` ${warning}` : ''));
+}
+
+function scheduleForm(initial?: Job): {
+  element: HTMLDivElement;
+  read: () => {
+    wakeAt: number;
+    recurrence?: Recurrence;
+    wakeOnStartup: boolean;
+    startupRecurring: boolean;
+  };
+} {
+  const trigger = select(
+    [
+      ['calendar', 'At a scheduled time'],
+      ['startup', 'Next browser startup'],
+      ['startup-recurring', 'Every browser startup'],
+    ],
+    initial?.wakeOnStartup
+      ? initial.startupRecurring
+        ? 'startup-recurring'
+        : 'startup'
+      : 'calendar',
+  );
+  const zone = input('text', initial?.recurrence?.timezone ?? state.settings.timezone);
+  zone.required = true;
+  zone.setAttribute('list', 'timezones');
+  zone.autocomplete = 'off';
+  const when = input(
+    'datetime-local',
+    localValue(initial?.wakeAt ?? presetTime('tomorrow', state.settings), zone.value),
+  );
+  when.required = true;
+  const originalWhen = when.value,
+    originalZone = zone.value;
+  const repeat = checkbox('Repeat this snooze', Boolean(initial?.recurrence));
+  const frequency = select(
+    [
+      ['hourly', 'Hourly'],
+      ['daily', 'Daily'],
+      ['weekly', 'Selected weekdays / weekly'],
+      ['monthly', 'Monthly'],
+      ['yearly', 'Yearly'],
+      ['interval', 'Every number of days'],
+    ],
+    initial?.recurrence?.frequency ?? 'daily',
+  );
+  const time = input('time', initial?.recurrence?.time ?? state.settings.morning);
+  time.required = true;
+  const timeSource = select(
+    [
+      ['custom', 'Use this exact time'],
+      ['morning', 'Follow morning default'],
+      ['evening', 'Follow evening default'],
+    ],
+    initial?.recurrence?.timeSource ?? 'custom',
+  );
+  const timeSourceField = label('Recurring time', timeSource);
+  const minute = input(
+    'number',
+    String(Number((initial?.recurrence?.time ?? '00:00').split(':')[1])),
+  );
+  minute.min = '0';
+  minute.max = '59';
+  const day = input('number', String(initial?.recurrence?.day ?? 1));
+  day.min = '1';
+  day.max = '31';
+  const dates = input(
+    'text',
+    (initial?.recurrence?.days ?? [initial?.recurrence?.day ?? 1]).join(', '),
+  );
+  dates.placeholder = '1, 15, 31';
+  const month = select(
+    Array.from(
+      { length: 12 },
+      (_, i) =>
+        [
+          String(i + 1),
+          new Intl.DateTimeFormat(undefined, { month: 'long' }).format(new Date(2024, i, 1)),
+        ] as [string, string],
+    ),
+    String(initial?.recurrence?.month ?? 1),
+  );
+  const interval = input('number', String(initial?.recurrence?.intervalDays ?? 2));
+  interval.min = '1';
+  interval.max = '3650';
+  const anchor = input(
+    'date',
+    initial?.recurrence?.anchorDate ??
+      Temporal.Now.plainDateISO(resolveTimezone(zone.value)).toString(),
+  );
+  const until = input('date', initial?.recurrence?.until ?? '');
+  const importedCutoff = initial?.recurrence?.untilInstant;
+  const keepCutoff = checkbox('Keep imported exact cutoff', true);
+  const days = weekdays.map((name, index) =>
+    checkbox(name, initial?.recurrence?.weekdays?.includes(index) ?? (index >= 1 && index <= 5)),
+  );
+  const daySet = node('fieldset');
+  daySet.append(
+    node('legend', 'On these days'),
+    group('weekday-grid', ...days.map((d) => d.label)),
+  );
+  const monthly = label('Day of month', day),
+    monthlyDates = label('Days of month (comma-separated)', dates),
+    yearly = label('Month', month),
+    every = label('Days between occurrences', interval),
+    anchored = label('Starting date', anchor),
+    minuteField = label('Minute past the hour', minute),
+    timeField = label('Time', time);
+  const fields = group(
+    'recurrence-fields',
+    timeSourceField,
+    group('grid2', label('Pattern', frequency), timeField, minuteField),
+    daySet,
+    monthlyDates,
+    group('grid2', monthly, yearly),
+    group('grid2', every, anchored),
+    label('Last date (optional, inclusive)', until),
+    node(
+      'p',
+      'Month-end dates clamp to the last day. A missing daylight-saving time shifts forward; repeated times use the earlier occurrence.',
+      'hint',
+    ),
+  );
+  const preview = node('p', '', 'date-preview');
+  if (importedCutoff !== undefined)
+    fields.append(
+      group(
+        'notice stack compact',
+        keepCutoff.label,
+        node(
+          'p',
+          `This imported series cannot continue past ${formatTime(importedCutoff, zone.value)}. Uncheck only if you intend to remove that original limit.`,
+          'hint',
+        ),
+      ),
+    );
+  const readRule = (): Recurrence | undefined => {
+    if (!repeat.input.checked || trigger.value !== 'calendar') return undefined;
+    const r: Recurrence = {
+      frequency: frequency.value as Recurrence['frequency'],
+      time: time.value,
+      timezone: zone.value.trim(),
+    };
+    if (r.frequency !== 'hourly' && timeSource.value !== 'custom') {
+      r.timeSource = timeSource.value as 'morning' | 'evening';
+      r.time = state.settings[r.timeSource];
+    }
+    if (r.frequency === 'weekly') r.weekdays = days.flatMap((d, i) => (d.input.checked ? [i] : []));
+    if (r.frequency === 'hourly') r.time = `00:${String(Number(minute.value)).padStart(2, '0')}`;
+    if (r.frequency === 'monthly') r.days = dates.value.split(',').map((d) => Number(d.trim()));
+    if (r.frequency === 'yearly') r.day = Number(day.value);
+    if (r.frequency === 'yearly') r.month = Number(month.value);
+    if (r.frequency === 'interval') {
+      r.intervalDays = Number(interval.value);
+      r.anchorDate = anchor.value;
+    }
+    if (until.value) r.until = until.value;
+    if (importedCutoff !== undefined && keepCutoff.input.checked) r.untilInstant = importedCutoff;
+    return r;
+  };
+  const update = (): void => {
+    fields.hidden = !repeat.input.checked || trigger.value !== 'calendar';
+    calendar.hidden = repeat.label.hidden = trigger.value !== 'calendar';
+    when.disabled = trigger.value !== 'calendar';
+    daySet.hidden = frequency.value !== 'weekly';
+    monthly.hidden = yearly.hidden = frequency.value !== 'yearly';
+    monthlyDates.hidden = frequency.value !== 'monthly';
+    minuteField.hidden = frequency.value !== 'hourly';
+    timeField.hidden = frequency.value === 'hourly';
+    timeSourceField.hidden = frequency.value === 'hourly';
+    time.disabled = frequency.value !== 'hourly' && timeSource.value !== 'custom';
+    if (time.disabled) time.value = state.settings[timeSource.value as 'morning' | 'evening'];
+    every.hidden = anchored.hidden = frequency.value !== 'interval';
+    if (trigger.value !== 'calendar') {
+      preview.textContent =
+        trigger.value === 'startup'
+          ? 'Opens once after the next full browser restart.'
+          : 'Opens after each full browser restart. Worker restarts do not count.';
+      return;
+    }
+    try {
+      const r = readRule();
+      const next = initial
+        ? when.value === originalWhen && zone.value.trim() === originalZone
+          ? initial.wakeAt
+          : localInstant(when.value, zone.value)
+        : r
+          ? nextOccurrence(r, Date.now(), state.settings)
+          : localInstant(when.value, zone.value);
+      preview.textContent =
+        next === null
+          ? 'No future occurrence within this rule.'
+          : `Next: ${formatTime(next, zone.value)}`;
+      if (r && next !== null) {
+        const following = nextOccurrence(r, Math.max(next, Date.now()), state.settings);
+        preview.textContent +=
+          following === null
+            ? ' · No later occurrence.'
+            : ` · Following: ${formatTime(following, zone.value)}`;
+      }
+    } catch {
+      preview.textContent = 'Enter a valid date, time, and timezone to preview.';
+    }
+  };
+  const calendar = group(
+    'grid2',
+    label(initial ? 'Next wake' : 'Wake at', when),
+    label('Timezone', zone),
+  );
+  const element = group(
+    'stack',
+    label('Wake trigger', trigger),
+    calendar,
+    node(
+      'p',
+      'Use an IANA timezone, or “local” to follow the device timezone for future recurring occurrences.',
+      'hint',
+    ),
+    repeat.label,
+    fields,
+    preview,
+  );
+  if (!initial) {
+    element.append(
+      node(
+        'p',
+        'For a repeating snooze, the first wake follows the recurrence preview above.',
+        'hint',
+      ),
+    );
+  }
+  element.addEventListener('input', update);
+  update();
+  return {
+    element,
+    read: () => {
+      if (trigger.value !== 'calendar')
+        return {
+          wakeAt: Date.now() + 60000,
+          recurrence: undefined,
+          wakeOnStartup: true,
+          startupRecurring: trigger.value === 'startup-recurring',
+        };
+      const recurrence = readRule();
+      const wakeAt =
+        recurrence && !initial
+          ? nextOccurrence(recurrence, Date.now(), state.settings)
+          : initial && when.value === originalWhen && zone.value.trim() === originalZone
+            ? initial.wakeAt
+            : localInstant(when.value, zone.value.trim());
+      if (wakeAt === null)
+        throw new Error('This recurrence has no future occurrence. Adjust its days or last date.');
+      if (!Number.isFinite(wakeAt)) throw new Error('Enter a valid wake time.');
+      return { wakeAt, recurrence, wakeOnStartup: false, startupRecurring: false };
+    },
+  };
+}
+
+async function renderPopup(): Promise<void> {
+  const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const windowId = active?.windowId ?? (await chrome.windows.getCurrent()).id;
+  if (windowId === undefined) throw new Error('Open Snoozer in a normal browser window.');
+  let scope: 'tab' | 'selected' | 'window' = 'tab';
+  const bundle = checkbox('Wake selected tabs together in a new window');
+  bundle.label.hidden = true;
+  const main = node('main', '', 'popup');
+  const manage = node('a', 'Scheduled tabs', 'button small');
+  manage.href = chrome.runtime.getURL('dashboard.html');
+  manage.target = '_blank';
+  manage.rel = 'noopener';
+  main.append(group('header', node('span', 'Snoozer', 'wordmark'), manage));
+  const heading = node('h1', 'Come back to this later.');
+  const context = node('p', active?.title || 'Choose the tabs to snooze', 'hint');
+  let repeatLastButton: HTMLButtonElement | undefined;
+  const controls = group('scope');
+  for (const [value, title] of [
+    ['tab', 'This tab'],
+    ['selected', 'Selected tabs'],
+    ['window', 'Whole window'],
+  ] as const) {
+    const b = button(title, () => {
+      scope = value;
+      for (const child of controls.children)
+        child.setAttribute('aria-pressed', String(child === b));
+      bundle.label.hidden = value !== 'selected';
+      if (repeatLastButton) repeatLastButton.disabled = value === 'selected';
+    });
+    b.setAttribute('aria-pressed', String(value === scope));
+    controls.append(b);
+  }
+  main.append(heading, context, controls, bundle.label);
+  const captureRequests = new Map<string, string>();
+  const capture = async (
+    wakeAt: number,
+    recurrence?: Recurrence,
+    wakeOnStartup = false,
+    startupRecurring = false,
+    preset?: string,
+  ): Promise<void> => {
+    if (wakeAt <= Date.now()) throw new Error('Choose a wake time in the future.');
+    const request = {
+      scope,
+      windowId,
+      tabId: active?.id,
+      bundle: scope === 'selected' && bundle.input.checked,
+      wakeAt,
+      recurrence,
+      wakeOnStartup,
+      startupRecurring,
+      ...(preset ? { preset } : {}),
+    };
+    const key = JSON.stringify(request);
+    const requestId = captureRequests.get(key) ?? crypto.randomUUID();
+    captureRequests.set(key, requestId);
+    const result = await send({ type: 'capture', request: { ...request, requestId } });
+    const data =
+      result.data && typeof result.data === 'object'
+        ? (result.data as Record<string, unknown>)
+        : {};
+    const capturedIds = Array.isArray(data.ids) ? data.ids : [];
+    if (state.jobs.some((j) => capturedIds.includes(j.id) && j.status === 'recovery'))
+      feedback(
+        'Saved, but some original tabs could not be closed safely. Open Recovery to review this capture.',
+        true,
+      );
+    else
+      feedback(
+        `Saved for ${wakeOnStartup ? 'the next browser startup' : formatTime(wakeAt)}.${typeof data.excluded === 'number' && data.excluded ? ` ${data.excluded} ineligible tabs were left open.` : ''}${typeof data.warning === 'string' ? ` ${data.warning}` : ''}`,
+      );
+    main.querySelectorAll<HTMLButtonElement>('.preset, .capture-submit').forEach((b) => {
+      b.disabled = true;
+    });
+  };
+  if (state.lastSnooze) {
+    const repeatRequestIds = new Map<string, string>();
+    repeatLastButton = button(
+      'Repeat last schedule',
+      async () => {
+        if (scope === 'selected')
+          throw new Error('Choose This tab or Whole window to repeat the last schedule.');
+        const requestId = repeatRequestIds.get(scope) ?? crypto.randomUUID();
+        repeatRequestIds.set(scope, requestId);
+        const result = await send({
+          type: 'repeat-last',
+          scope,
+          windowId,
+          tabId: active?.id,
+          requestId,
+        });
+        const data =
+          result.data && typeof result.data === 'object'
+            ? (result.data as Record<string, unknown>)
+            : {};
+        const ids = Array.isArray(data.ids) ? data.ids : [];
+        const jobs = state.jobs.filter((j) => ids.includes(j.id));
+        if (jobs.some((j) => j.status === 'recovery'))
+          feedback('Saved, but the capture needs review in Recovery.', true);
+        else
+          feedback(
+            `Last schedule applied.${typeof data.excluded === 'number' && data.excluded ? ` ${data.excluded} ineligible tabs were left open.` : ''}${typeof data.warning === 'string' ? ` ${data.warning}` : ''}`,
+          );
+        main.querySelectorAll<HTMLButtonElement>('.preset,.capture-submit').forEach((b) => {
+          b.disabled = true;
+        });
+      },
+      'primary capture-submit',
+    );
+    const last = state.lastSnooze;
+    repeatLastButton.title = last.preset
+      ? (presets.find((p) => p[0] === last.preset)?.[1] ?? last.preset)
+      : last.wakeOnStartup
+        ? 'Next browser startup'
+        : last.recurrence
+          ? recurrenceLabel(last.recurrence)
+          : `About ${Math.round(last.delayMs / 60000)} minutes from now`;
+    main.append(repeatLastButton);
+  }
+  const choices = group('presets');
+  for (const [key, title] of presets) {
+    let scheduledAt: number | undefined;
+    const b = button(
+      title,
+      async () => {
+        if (scheduledAt === undefined) throw new Error('This preset is unavailable.');
+        await capture(scheduledAt, undefined, false, false, key);
+      },
+      'preset',
+    );
+    try {
+      scheduledAt = presetTime(key, state.settings);
+      b.title = formatTime(scheduledAt);
+    } catch {
+      b.disabled = true;
+    }
+    choices.append(b);
+  }
+  main.append(node('p', 'One-time snooze', 'schedule-title'), choices);
+  const custom = node('details');
+  custom.append(node('summary', 'Custom date or recurring snooze'));
+  const form = node('form', '', 'stack');
+  const schedule = scheduleForm();
+  form.append(schedule.element);
+  const submit = node('button', 'Snooze with this schedule', 'primary capture-submit');
+  submit.type = 'submit';
+  form.append(submit);
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    void run(async () => {
+      const value = schedule.read();
+      await capture(value.wakeAt, value.recurrence, value.wakeOnStartup, value.startupRecurring);
+    }, submit);
+  });
+  custom.append(form);
+  main.append(custom);
+  const recovery = state.jobs.filter((j) => j.status === 'recovery').length;
+  main.append(
+    group(
+      'popup-footer',
+      node('span', `${state.jobs.length} saved snoozes`),
+      node('span', recovery ? `${recovery} need recovery` : 'Stored on this device'),
+    ),
+  );
+  main.append(status);
+  root.replaceChildren(main);
+}
+
+function renderDashboard(): void {
+  const page = node('main', '', 'page');
+  const version = chrome.runtime.getManifest().version;
+  page.append(
+    group(
+      'header',
+      group(
+        'stack compact',
+        node('span', 'Snoozer', 'wordmark'),
+        node('p', 'A little less open. Nothing forgotten.', 'hint'),
+      ),
+      group(
+        'row',
+        node('small', `v${version}`),
+        button('Refresh', () => refresh(true), 'small'),
+      ),
+    ),
+  );
+  const nav = node('nav', '', 'nav');
+  nav.setAttribute('aria-label', 'Snoozer sections');
+  const recoveries = state.jobs.filter(
+    (j) => j.status === 'recovery' || j.status === 'capturing',
+  ).length;
+  for (const [id, title] of [
+    ['pending', 'Scheduled'],
+    ['history', 'History'],
+    ['recovery', `Recovery${recoveries ? ` (${recoveries})` : ''}`],
+    ['data', 'Import & backups'],
+    ['settings', 'Settings'],
+  ]) {
+    const b = button(title, () => {
+      section = id;
+      location.hash = id;
+      editorOpen = false;
+      settingsDirty = false;
+      dataDraft = false;
+      selected.clear();
+      renderDashboard();
+    });
+    b.setAttribute('aria-pressed', String(section === id));
+    nav.append(b);
+  }
+  page.append(nav);
+  const content = node('section', '', 'section');
+  content.id = 'content';
+  if (section === 'settings') renderSettings(content);
+  else if (section === 'data') renderData(content);
+  else if (section === 'history') renderHistory(content);
+  else renderPending(content, section === 'recovery');
+  page.append(content, status);
+  root.replaceChildren(page);
+}
+
+function memberList(job: Job): HTMLDetailsElement {
+  const details = node('details');
+  details.append(
+    node(
+      'summary',
+      `${job.members.length} ${job.members.length === 1 ? 'tab' : 'tabs'}${job.kind === 'window' ? ' · separate window' : ''}`,
+    ),
+  );
+  const list = node('ol', '', 'members');
+  for (const member of job.members) {
+    const li = node('li', `${member.pinned ? 'Pinned · ' : ''}${member.title || member.url}`);
+    li.append(node('span', member.url));
+    if (member.group) li.append(node('span', `Group: ${member.group.title || 'Unnamed'}`));
+    list.append(li);
+  }
+  details.append(list);
+  return details;
+}
+
+function renderPending(content: HTMLElement, recovery: boolean): void {
+  content.append(
+    group(
+      'section-header',
+      group(
+        'stack compact',
+        node('h1', recovery ? 'Recovery' : 'Scheduled tabs'),
+        node(
+          'p',
+          recovery
+            ? 'Review uncertain outcomes before opening anything again.'
+            : 'Tabs and windows, ready when you are.',
+          'hint',
+        ),
+      ),
+    ),
+  );
+  const search = input('search', query);
+  search.placeholder = 'Search titles and URLs';
+  search.setAttribute('aria-label', 'Search snoozes');
+  const filterSelect = select(
+    [
+      ['all', 'All snoozes'],
+      ['scheduled', 'Scheduled'],
+      ['recurring', 'Recurring'],
+      ['paused', 'Paused'],
+      ['window', 'Windows'],
+    ],
+    filter,
+  );
+  filterSelect.setAttribute('aria-label', 'Filter snoozes');
+  const bulk = group('row');
+  const list = node('div', '', 'list');
+  const selectAll = checkbox('Select visible');
+  content.append(
+    group('toolbar', group('search', search), filterSelect),
+    group('row split', selectAll.label, bulk),
+    list,
+  );
+  const show = (): Job[] =>
+    state.jobs
+      .filter(
+        (j) =>
+          (!recovery || ['recovery', 'capturing'].includes(j.status)) &&
+          (filter === 'all' ||
+            (filter === 'recurring' && Boolean(j.recurrence || j.startupRecurring)) ||
+            (filter === 'window' && j.kind === 'window') ||
+            j.status === filter) &&
+          `${j.title} ${j.members.map((m) => m.title + ' ' + m.url).join(' ')}`
+            .toLowerCase()
+            .includes(query.toLowerCase()),
+      )
+      .sort((a, b) => a.wakeAt - b.wakeAt);
+  const updateBulk = (): void => {
+    bulk.replaceChildren(node('small', `${selected.size} selected`));
+    if (!selected.size) return;
+    bulk.append(
+      button(
+        'Wake now',
+        () =>
+          mutate(
+            { type: 'wake', ids: [...selected] },
+            'Selected snoozes opened; recurring schedules remain.',
+          ),
+        'small',
+      ),
+      button(
+        'Activate',
+        () => mutate({ type: 'activate', ids: [...selected] }, 'Selected snoozes activated.'),
+        'small',
+      ),
+      button(
+        'Pause',
+        () =>
+          mutate({ type: 'pause', ids: [...selected], paused: true }, 'Selected snoozes paused.'),
+        'small',
+      ),
+      button(
+        'Delete',
+        () => mutate({ type: 'delete', ids: [...selected] }, 'Deleted. Undo is available below.'),
+        'small danger',
+      ),
+    );
+  };
+  const draw = (): void => {
+    const jobs = show();
+    list.replaceChildren();
+    updateBulk();
+    if (!jobs.length) {
+      list.append(
+        group(
+          'empty',
+          node(
+            'h2',
+            recovery
+              ? 'Nothing needs recovery.'
+              : query || filter !== 'all'
+                ? 'No matching snoozes.'
+                : 'Your next snooze starts in the toolbar.',
+          ),
+          node(
+            'p',
+            recovery
+              ? 'Uncertain or interrupted operations will appear here with the original tabs preserved.'
+              : 'Open the Snoozer extension on a page to save a tab, selected tabs, or an entire window.',
+            'hint',
+          ),
+        ),
+      );
+      return;
+    }
+    const fragment = document.createDocumentFragment();
+    for (const job of jobs.slice(0, visibleLimit)) {
+      const row = node('article', '', 'job');
+      row.dataset.jobId = job.id;
+      const check = input('checkbox');
+      check.checked = selected.has(job.id);
+      check.setAttribute('aria-label', `Select ${job.title}`);
+      check.addEventListener('change', () => {
+        if (check.checked) selected.add(job.id);
+        else selected.delete(job.id);
+        updateBulk();
+      });
+      const body = group(
+        'stack compact',
+        group(
+          'row',
+          node('h2', job.title || 'Untitled snooze', 'job-title'),
+          node('span', job.status, `tag ${job.status}`),
+        ),
+        node(
+          'p',
+          job.wakeOnStartup
+            ? 'Next browser startup'
+            : formatTime(job.wakeAt, job.recurrence?.timezone),
+          'job-meta',
+        ),
+        node(
+          'p',
+          job.startupRecurring ? 'Every browser startup' : recurrenceLabel(job.recurrence),
+          'job-meta',
+        ),
+        memberList(job),
+      );
+      if (job.error) body.append(node('p', job.error, 'notice'));
+      const actions = group('row job-actions');
+      if (job.status === 'recovery') {
+        actions.append(
+          button('Review recovery', () => recoveryEditor(job, content), 'small primary'),
+        );
+      } else if (job.status === 'capturing') {
+        actions.append(
+          button(
+            'Check capture progress',
+            () => mutate({ type: 'reconcile' }, 'Capture status refreshed.'),
+            'small',
+          ),
+        );
+      } else if (job.status !== 'restoring') {
+        actions.append(
+          button(
+            'Wake now',
+            () =>
+              mutate(
+                { type: 'wake', ids: [job.id] },
+                job.recurrence ? 'Opened now. The recurring schedule remains.' : 'Snooze opened.',
+              ),
+            'small',
+          ),
+          button('Edit', () => editJob(job, content), 'small'),
+          button(
+            job.status === 'paused' ? 'Activate' : 'Pause',
+            () =>
+              mutate(
+                { type: 'pause', ids: [job.id], paused: job.status !== 'paused' },
+                job.status === 'paused' ? 'Snooze activated.' : 'Snooze paused.',
+              ),
+            'small',
+          ),
+          button(
+            'Delete',
+            () => mutate({ type: 'delete', ids: [job.id] }, 'Deleted. Undo is available below.'),
+            'small danger',
+          ),
+        );
+      }
+      row.append(check, body, actions);
+      fragment.append(row);
+    }
+    list.append(fragment);
+    if (jobs.length > visibleLimit)
+      list.append(
+        button(
+          `Show more (${jobs.length - visibleLimit} remaining)`,
+          () => {
+            visibleLimit += 100;
+            draw();
+          },
+          'small',
+        ),
+      );
+  };
+  search.addEventListener('input', () => {
+    query = search.value;
+    visibleLimit = 100;
+    draw();
+  });
+  filterSelect.addEventListener('change', () => {
+    filter = filterSelect.value;
+    selected.clear();
+    draw();
+  });
+  selectAll.input.addEventListener('change', () => {
+    for (const j of show().slice(0, visibleLimit))
+      if (selectAll.input.checked) selected.add(j.id);
+      else selected.delete(j.id);
+    draw();
+  });
+  draw();
+  const trash = state.trash.filter((t) => t.expiresAt > Date.now());
+  if (trash.length)
+    content.append(
+      group(
+        'notice row split',
+        node('span', `${trash.length} recently deleted snoozes can be restored.`),
+        button(
+          'Undo deletion',
+          () =>
+            mutate({ type: 'undo', ids: trash.map((t) => t.job.id) }, 'Deleted snoozes restored.'),
+          'small',
+        ),
+      ),
+    );
+}
+
+function openEditor(content: HTMLElement, title: string): HTMLFormElement {
+  content.querySelector('.editor')?.remove();
+  editorOpen = true;
+  const form = node('form', '', 'editor');
+  form.append(
+    group(
+      'row split',
+      node('h2', title),
+      button(
+        'Cancel',
+        () => {
+          form.remove();
+          editorOpen = false;
+          if (pendingRefresh) void refresh(true);
+        },
+        'small quiet',
+      ),
+    ),
+  );
+  content.prepend(form);
+  form.scrollIntoView({ behavior: 'auto', block: 'start' });
+  return form;
+}
+
+function editJob(job: Job, content: HTMLElement): void {
+  const form = openEditor(content, 'Edit snooze');
+  const title = input('text', job.title);
+  title.required = true;
+  title.maxLength = 500;
+  const schedule = scheduleForm(job);
+  const members = job.members.map((member) => {
+    const memberTitle = input('text', member.title);
+    const url = input('url', member.url);
+    url.required = true;
+    const pin = checkbox('Pinned', member.pinned);
+    return { member, memberTitle, url, pin };
+  });
+  form.append(label('Title', title), schedule.element);
+  const template = node('details');
+  template.append(
+    node('summary', `Edit ${members.length} saved ${members.length === 1 ? 'tab' : 'tabs'}`),
+  );
+  const memberFields = group('member-scroll');
+  for (const m of members)
+    memberFields.append(
+      group('member-editor', label('Tab title', m.memberTitle), label('URL', m.url), m.pin.label),
+    );
+  template.append(memberFields);
+  form.append(template);
+  if (job.recurrence)
+    form.append(
+      node('p', 'Changes update the saved template. Already-open windows are not changed.', 'hint'),
+    );
+  const save = node('button', 'Save changes', 'primary');
+  save.type = 'submit';
+  form.append(
+    group(
+      'row',
+      save,
+      ...(job.recurrence
+        ? [
+            button('Open and consume next occurrence', async () => {
+              await mutate(
+                { type: 'wake', ids: [job.id], consume: true },
+                'Opened and advanced to the following occurrence.',
+              );
+              editorOpen = false;
+            }),
+          ]
+        : []),
+    ),
+  );
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    void run(async () => {
+      const value = schedule.read();
+      const savedMembers: Member[] = members.map((m) => ({
+        ...m.member,
+        title: m.memberTitle.value.trim(),
+        url: m.url.value.trim(),
+        pinned: m.pin.input.checked,
+      }));
+      // Chrome places pinned tabs first. Keep stable order inside each partition.
+      savedMembers.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+      await send({
+        type: 'edit',
+        id: job.id,
+        patch: {
+          title: title.value.trim(),
+          wakeAt: value.wakeAt,
+          recurrence: value.recurrence ?? null,
+          wakeOnStartup: value.wakeOnStartup,
+          startupRecurring: value.startupRecurring,
+          members: savedMembers,
+        },
+      });
+      editorOpen = false;
+      renderDashboard();
+      feedback('Snooze updated.');
+    }, save);
+  });
+  title.focus();
+}
+
+function recoveryEditor(job: Job, content: HTMLElement): void {
+  const form = openEditor(content, 'Review interrupted snooze');
+  form.append(
+    node('h3', job.title),
+    node(
+      'p',
+      job.error || 'This snooze stopped before Snoozer could confirm the outcome.',
+      'notice',
+    ),
+    memberList(job),
+  );
+  const choices = select(
+    [
+      ['resume', 'Continue known progress'],
+      ['complete', 'These tabs are already open'],
+      ['retry', 'Start a new restoration'],
+    ],
+    'resume',
+  );
+  const explanation = node('p', '', 'hint');
+  const ack = checkbox('I checked the browser windows and understand this choice.');
+  const explain = (): void => {
+    explanation.textContent =
+      choices.value === 'resume'
+        ? 'Continue using recorded progress. If the destination cannot be identified safely, Snoozer will keep this job in recovery.'
+        : choices.value === 'complete'
+          ? 'Mark this occurrence as complete without opening any tabs. Only choose this after checking that all tabs are already open.'
+          : 'Open the saved template again. This can duplicate tabs that were already restored. Use this only when a fresh copy is intended.';
+  };
+  choices.addEventListener('change', explain);
+  explain();
+  form.append(label('Recovery action', choices), explanation, ack.label);
+  const submit = node('button', 'Apply recovery choice', 'primary');
+  submit.type = 'submit';
+  form.append(submit);
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    void run(async () => {
+      if (!ack.input.checked)
+        throw new Error('Check the acknowledgement before applying a recovery choice.');
+      await send({
+        type: 'recover',
+        id: job.id,
+        action: choices.value as 'resume' | 'complete' | 'retry',
+      });
+      editorOpen = false;
+      renderDashboard();
+      feedback('Recovery choice saved. Check the job status for its outcome.');
+    }, submit);
+  });
+}
+
+function renderHistory(content: HTMLElement): void {
+  content.append(
+    node('h1', 'Snooze history'),
+    node('p', 'Revisit a completed snooze or schedule its saved template again.', 'hint'),
+  );
+  const list = node('div', '', 'list');
+  for (const entry of state.history.slice(0, 300)) {
+    const row = node('article', '', 'job');
+    row.append(
+      node('span', entry.action === 'woke' ? '✓' : '−', 'muted'),
+      group(
+        'stack compact',
+        node('h2', entry.job.title, 'job-title'),
+        node(
+          'p',
+          `${entry.action === 'woke' ? 'Opened' : 'Deleted'} ${formatTime(entry.at)}`,
+          'job-meta',
+        ),
+        memberList(entry.job),
+      ),
+    );
+    row.append(
+      button(
+        'Snooze again',
+        () => {
+          const form = openEditor(content, 'Snooze this template again');
+          const when = input(
+            'datetime-local',
+            localValue(presetTime('tomorrow', state.settings), state.settings.timezone),
+          );
+          when.required = true;
+          form.append(
+            node('p', entry.job.title),
+            label(`Wake at (${state.settings.timezone})`, when),
+            node(
+              'p',
+              'This creates a new snooze. Existing recurring schedules are not changed.',
+              'hint',
+            ),
+          );
+          const save = node('button', 'Create snooze', 'primary');
+          save.type = 'submit';
+          form.append(save);
+          form.addEventListener('submit', (e) => {
+            e.preventDefault();
+            void run(async () => {
+              await send({
+                type: 'resnooze',
+                id: entry.id,
+                wakeAt: localInstant(when.value, state.settings.timezone),
+              });
+              editorOpen = false;
+              section = 'pending';
+              location.hash = 'pending';
+              renderDashboard();
+              feedback('New snooze created.');
+            }, save);
+          });
+        },
+        'small',
+      ),
+    );
+    list.append(row);
+  }
+  if (!state.history.length)
+    list.append(
+      group(
+        'empty',
+        node('h2', 'Nothing has woken yet.'),
+        node(
+          'p',
+          'Completed snoozes appear here so you can revisit their saved templates.',
+          'hint',
+        ),
+      ),
+    );
+  content.append(list);
+}
+
+function download(data: unknown, name: string): void {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = node('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function renderData(content: HTMLElement): void {
+  content.append(
+    node('h1', 'Import & backups'),
+    node(
+      'p',
+      'Keep an independent copy of your snoozes. Imports stay paused until you explicitly activate them.',
+      'hint',
+    ),
+  );
+  content.append(
+    group(
+      'row',
+      button(
+        'Export everything',
+        async () => {
+          const r = await send({ type: 'export' });
+          download(r.data, `snoozer-${new Date().toLocaleDateString('en-CA')}.json`);
+          feedback('Export prepared. Keep it somewhere separate from this browser profile.');
+        },
+        'primary',
+      ),
+      button('Show local backups', async () => {
+        const r = await send({ type: 'backups' });
+        const entries = Array.isArray(r.data) ? r.data : [];
+        backupList.replaceChildren(
+          node('h2', 'Local recovery snapshots'),
+          node(
+            'p',
+            'A previous snapshot can bring back snoozes that have already opened or were deleted. Export the current state first. Restored jobs remain paused for review.',
+            'notice',
+          ),
+        );
+        if (!entries.length)
+          backupList.append(node('p', 'No recovery snapshots are available yet.', 'hint'));
+        entries.forEach((raw: unknown, i: number) => {
+          const v = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+          const index = typeof v.index === 'number' ? v.index : i;
+          const count = Array.isArray(v.jobs)
+            ? v.jobs.length
+            : typeof v.jobs === 'number'
+              ? v.jobs
+              : 'unknown';
+          const summary = `Snapshot ${index + 1} · ${count} jobs${typeof v.revision === 'number' ? ` · revision ${v.revision}` : ''}${typeof v.at === 'number' ? ` · ${formatTime(v.at)}` : ''}`;
+          backupList.append(
+            group(
+              'backup-row',
+              node('span', summary),
+              button(
+                'Review restore',
+                () => {
+                  const confirm = group(
+                    'notice stack',
+                    node(
+                      'p',
+                      `Restore ${summary.toLowerCase()}? Current schedules may differ. The current state is retained as a recovery snapshot.`,
+                    ),
+                  );
+                  const ack = checkbox(
+                    'I exported my current state and want to restore this snapshot.',
+                  );
+                  confirm.append(
+                    ack.label,
+                    button(
+                      'Restore paused',
+                      async () => {
+                        if (!ack.input.checked)
+                          throw new Error('Confirm that you exported the current state first.');
+                        await send({
+                          type: 'restore-backup',
+                          index,
+                          token: typeof v.token === 'string' ? v.token : undefined,
+                        });
+                        dataDraft = false;
+                        renderDashboard();
+                        feedback('Snapshot restored. Review paused snoozes before activating.');
+                      },
+                      'danger',
+                    ),
+                  );
+                  backupList.append(confirm);
+                },
+                'small',
+              ),
+            ),
+          );
+        });
+      }),
+    ),
+  );
+  const backupList = group('stack');
+  content.append(backupList);
+  const form = node('form', '', 'editor');
+  form.append(node('h2', 'Import snoozes'));
+  const file = input('file');
+  file.accept = '.json,application/json';
+  const text = node('textarea');
+  text.placeholder = 'Or paste an exported JSON file here';
+  text.spellcheck = false;
+  const previewArea = group('stack');
+  let approvedText: string | undefined;
+  file.addEventListener('change', () => {
+    void run(async () => {
+      const chosen = file.files?.[0];
+      if (!chosen) return;
+      if (chosen.size > 10 * 1024 * 1024)
+        throw new Error('This file is larger than 10 MB. Split or inspect it before importing.');
+      text.value = await chosen.text();
+      dataDraft = true;
+      approvedText = undefined;
+      previewArea.replaceChildren();
+    });
+  });
+  text.addEventListener('input', () => {
+    dataDraft = true;
+    approvedText = undefined;
+    previewArea.replaceChildren();
+  });
+  form.append(label('Choose an export', file), label('Export contents', text));
+  const preview = node('button', 'Preview import', 'primary');
+  preview.type = 'submit';
+  form.append(
+    group(
+      'row',
+      preview,
+      button(
+        'Clear draft',
+        () => {
+          text.value = '';
+          file.value = '';
+          approvedText = undefined;
+          previewArea.replaceChildren();
+          dataDraft = false;
+          if (pendingRefresh) void refresh(true);
+        },
+        'quiet',
+      ),
+    ),
+    previewArea,
+  );
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    void run(async () => {
+      dataDraft = true;
+      const r = await send({ type: 'preview-import', text: text.value });
+      const data = r.data as ImportPreview;
+      if (!data || !Array.isArray(data.jobs) || !Array.isArray(data.quarantine))
+        throw new Error('The import preview was invalid. Nothing was imported.');
+      approvedText = text.value;
+      previewArea.replaceChildren(
+        node(
+          'h3',
+          `${data.jobs.length} snoozes · ${data.quarantine.length} records preserved for review`,
+        ),
+        node('p', `Detected format: ${data.format}`, 'hint'),
+      );
+      for (const warning of data.warnings) previewArea.append(node('p', warning, 'notice'));
+      if (data.jobs.some((job) => job.recurrence))
+        previewArea.append(
+          node(
+            'p',
+            'First imported wake times are preserved. Future monthly and leap-day occurrences clamp to the last valid day. Daylight-saving gaps move forward; repeated times use the earlier occurrence.',
+            'notice',
+          ),
+        );
+      const conflicts = state.imports.includes(data.batchId) ? [] : (data.conflicts ?? []);
+      const allowDuplicates = checkbox('Import these as additional snoozes; keep existing records');
+      if (conflicts.length) {
+        const conflictList = node('ul', '', 'preview-list');
+        for (const conflict of conflicts.slice(0, 10))
+          conflictList.append(node('li', conflict.title || 'Untitled snooze'));
+        previewArea.append(
+          group(
+            'notice stack compact',
+            node('h3', `${conflicts.length} incoming snoozes match existing records`),
+            node(
+              'p',
+              'This appears to overlap a previous import or saved schedule. Existing records will not be replaced or merged. Confirm only if additional copies are intended.',
+              'hint',
+            ),
+            conflictList,
+            ...(conflicts.length > 10
+              ? [node('p', `Showing 10 of ${conflicts.length} matches.`, 'hint')]
+              : []),
+            allowDuplicates.label,
+          ),
+        );
+      }
+      const list = node('ul', '', 'preview-list');
+      for (const job of data.jobs.slice(0, 10))
+        list.append(
+          node(
+            'li',
+            `${job.title} · ${job.members.length} tabs · ${formatTime(job.wakeAt, job.recurrence?.timezone)} · ${recurrenceLabel(job.recurrence)}`,
+          ),
+        );
+      previewArea.append(list);
+      if (data.jobs.length > 10)
+        previewArea.append(node('p', `Showing 10 of ${data.jobs.length} snoozes.`, 'hint'));
+      for (const item of data.quarantine.slice(0, 10))
+        previewArea.append(node('p', `${item.source}: ${item.reason}`, 'notice'));
+      previewArea.append(
+        node(
+          'p',
+          'Before activating imported snoozes, disable the old extension so both schedulers cannot open the same tabs. Re-importing an identical file does not add duplicates.',
+          'hint',
+        ),
+        button(
+          'Import paused',
+          async () => {
+            if (approvedText !== text.value)
+              throw new Error('The import changed. Preview it again first.');
+            const imported = await send({
+              type: 'import',
+              text: approvedText,
+              allowDuplicates: conflicts.length > 0 && allowDuplicates.input.checked,
+            });
+            const alreadyImported = Boolean(
+              imported.data &&
+              typeof imported.data === 'object' &&
+              'duplicate' in imported.data &&
+              imported.data.duplicate,
+            );
+            feedback(
+              alreadyImported
+                ? 'This exact file was already imported. No extra snoozes were added.'
+                : 'Imported paused. Review Scheduled tabs, then activate the snoozes you want.',
+            );
+            approvedText = undefined;
+            previewArea.replaceChildren(
+              node(
+                'p',
+                alreadyImported
+                  ? 'The existing import is unchanged.'
+                  : 'Import saved. Your original data is retained in the next full export.',
+                'notice',
+              ),
+            );
+          },
+          'primary',
+        ),
+      );
+      if (data.format === 'Snoozer') {
+        const restore = node('details');
+        restore.append(node('summary', 'Replace everything from this Snoozer archive'));
+        const ack = checkbox(
+          'I exported my current data and want to replace it with this archive.',
+        );
+        restore.append(
+          group(
+            'stack notice',
+            node(
+              'p',
+              'Full restore replaces current schedules, settings, history, and saved recovery data with the archive. All restored schedules remain paused. Use Import paused above to add snoozes without replacing current data.',
+            ),
+            ack.label,
+            button(
+              'Replace from archive',
+              async () => {
+                if (approvedText !== text.value)
+                  throw new Error('The archive changed. Preview it again first.');
+                if (!ack.input.checked)
+                  throw new Error('Export the current data and confirm replacement first.');
+                await send({ type: 'restore-archive', text: approvedText });
+                dataDraft = false;
+                section = 'pending';
+                location.hash = 'pending';
+                renderDashboard();
+                feedback('Archive restored. Review paused schedules before activating them.');
+              },
+              'danger',
+            ),
+          ),
+        );
+        previewArea.append(restore);
+      }
+    }, preview);
+  });
+  content.append(form);
+  if (state.quarantine.length) {
+    const details = node('details');
+    details.append(node('summary', `${state.quarantine.length} preserved records need review`));
+    const list = node('ul', '', 'preview-list');
+    for (const item of state.quarantine.slice(0, 100))
+      list.append(node('li', `${item.source}: ${item.reason}`));
+    details.append(
+      list,
+      node(
+        'p',
+        'The complete raw records are included in Export everything. They are never silently discarded.',
+        'hint',
+      ),
+    );
+    content.append(details);
+  }
+}
+
+function renderSettings(content: HTMLElement): void {
+  content.append(
+    node('h1', 'Settings'),
+    node(
+      'p',
+      'Presets affect new snoozes. Recurring schedules linked to morning or evening follow those defaults for future occurrences.',
+      'hint',
+    ),
+  );
+  const form = node('form', '', 'settings-grid');
+  const s = state.settings;
+  const morning = input('time', s.morning),
+    evening = input('time', s.evening),
+    tomorrowTime = input('time', s.tomorrowTime ?? s.morning),
+    weekendTime = input('time', s.weekendTime ?? s.morning),
+    nextWeekTime = input('time', s.nextWeekTime ?? s.morning),
+    later = input('number', String(s.laterHours)),
+    someday = input('number', String(s.somedayDays)),
+    somedayMax = input('number', String(s.somedayMaxDays ?? s.somedayDays)),
+    zone = input('text', s.timezone),
+    history = input('number', String(s.historyLimit));
+  morning.required =
+    evening.required =
+    zone.required =
+    tomorrowTime.required =
+    weekendTime.required =
+    nextWeekTime.required =
+      true;
+  later.min = '1';
+  later.max = '168';
+  someday.min = '1';
+  someday.max = '3650';
+  somedayMax.min = '1';
+  somedayMax.max = '3650';
+  history.min = '0';
+  history.max = '10000';
+  const weekend = select(
+    weekdays.map((name, i) => [String(i), name]),
+    String(s.weekendDay),
+  );
+  const nextWeekSame = checkbox('Next week on the same weekday', s.nextWeekSameDay ?? true);
+  const nextWeekDay = select(
+    weekdays.map((name, i) => [String(i), name]),
+    String(s.nextWeekDay ?? 1),
+  );
+  const nextWeekDayField = label('Next week on', nextWeekDay);
+  nextWeekDayField.hidden = nextWeekSame.input.checked;
+  nextWeekSame.input.addEventListener('change', () => {
+    nextWeekDayField.hidden = nextWeekSame.input.checked;
+  });
+  const nextMonth = select(
+    [
+      ['date', 'Same calendar date'],
+      ['weekday', 'Same weekday position (for example, second Tuesday)'],
+    ],
+    s.nextMonthSameDay === false ? 'weekday' : 'date',
+  );
+  const badge = select(
+    [
+      ['total', 'All pending snoozes'],
+      ['today', 'Due today'],
+      ['hidden', 'Hidden'],
+    ],
+    s.badge ?? 'total',
+  );
+  const theme = select(
+    [
+      ['system', 'Follow system'],
+      ['light', 'Light'],
+      ['dark', 'Dark'],
+    ],
+    s.theme,
+  );
+  const notifications = checkbox('Show a notification when snoozes wake', s.notifications),
+    sound = checkbox('Play a short sound after restoration', s.sound);
+  form.append(
+    label('Morning', morning),
+    label('Evening', evening),
+    label('Tomorrow wake time', tomorrowTime),
+    label('Weekend wake time', weekendTime),
+    label('Later today, hours from now', later),
+    label('Weekend starts on', weekend),
+    label('Next week wake time', nextWeekTime),
+    nextWeekSame.label,
+    nextWeekDayField,
+    label('Next month', nextMonth),
+    label('Someday, minimum days from now', someday),
+    label('Someday, maximum days from now', somedayMax),
+    node(
+      'p',
+      'Someday chooses a date inside this range. Set the same minimum and maximum for a fixed delay.',
+      'hint wide',
+    ),
+    label('Default timezone', zone),
+    label('Appearance', theme),
+    label('Toolbar badge', badge),
+    label('Recent history limit', history),
+    notifications.label,
+    sound.label,
+  );
+  const save = node('button', 'Save settings', 'primary');
+  save.type = 'submit';
+  form.append(group('row wide', save));
+  form.addEventListener('input', () => {
+    settingsDirty = true;
+    feedback('Settings have unsaved changes.');
+  });
+  form.addEventListener('change', () => {
+    settingsDirty = true;
+    feedback('Settings have unsaved changes.');
+  });
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    void run(async () => {
+      const patch: Settings = {
+        morning: morning.value,
+        evening: evening.value,
+        tomorrowTime: tomorrowTime.value,
+        weekendTime: weekendTime.value,
+        nextWeekTime: nextWeekTime.value,
+        nextWeekSameDay: nextWeekSame.input.checked,
+        nextWeekDay: Number(nextWeekDay.value),
+        nextMonthSameDay: nextMonth.value === 'date',
+        laterHours: Number(later.value),
+        weekendDay: Number(weekend.value),
+        somedayDays: Number(someday.value),
+        somedayMaxDays: Number(somedayMax.value),
+        badge: badge.value as Settings['badge'],
+        timezone: zone.value.trim(),
+        theme: theme.value as Settings['theme'],
+        notifications: notifications.input.checked,
+        sound: sound.input.checked,
+        historyLimit: Number(history.value),
+      };
+      await send({ type: 'settings', patch });
+      settingsDirty = false;
+      feedback('Settings saved.');
+    }, save);
+  });
+  content.append(
+    form,
+    group(
+      'form-section',
+      node('h2', 'Keyboard shortcuts'),
+      node(
+        'p',
+        'Configure Snoozer shortcuts in Chrome’s extension shortcut settings. Context-menu actions are available on eligible pages.',
+        'hint',
+      ),
+      button(
+        'Configure shortcuts',
+        async () => {
+          await chrome.tabs.create({ url: 'chrome://extensions/shortcuts' });
+        },
+        'small',
+      ),
+    ),
+    group(
+      'form-section',
+      node('h2', 'Privacy & recovery'),
+      node(
+        'p',
+        'Snoozer stores schedules in this browser profile. It does not require an account or send analytics. Export regularly for recovery outside the profile. Private windows and unsupported pages are left open.',
+        'hint',
+      ),
+    ),
+  );
+}
+
+async function start(): Promise<void> {
+  root.append(
+    group(
+      'marker',
+      node('span', 'Snoozer', 'wordmark'),
+      node('p', 'Loading saved snoozes…', 'hint'),
+    ),
+    status,
+  );
+  try {
+    await send({ type: 'state' });
+  } catch (error) {
+    renderStartupRecovery(error);
+    return;
+  }
+  const zones = node('datalist');
+  zones.id = 'timezones';
+  for (const zone of ['local', ...Intl.supportedValuesOf('timeZone')]) {
+    const o = node('option');
+    o.value = zone;
+    zones.append(o);
+  }
+  document.body.append(zones);
+  if (popup) await renderPopup();
+  else renderDashboard();
+  chrome.runtime.onMessage.addListener((message: unknown) => {
+    if (
+      message &&
+      typeof message === 'object' &&
+      'type' in message &&
+      message.type === 'state-changed'
+    )
+      void run(() => refresh());
+  });
+  window.addEventListener('focus', () => {
+    if (!popup) void run(() => refresh());
+  });
+  document.addEventListener('focusout', () => {
+    if (pendingRefresh && !editorOpen) queueMicrotask(() => void run(() => refresh()));
+  });
+}
+
+function renderStartupRecovery(error: unknown): void {
+  const main = node('main', '', 'page stack');
+  main.append(
+    node('span', 'Snoozer', 'wordmark'),
+    node('h1', 'Your saved data needs review.'),
+    node(
+      'p',
+      'Snoozer stopped automatic actions because it could not safely read the saved state. Export the raw data before choosing a recovery snapshot.',
+      'notice',
+    ),
+    node('p', error instanceof Error ? error.message : String(error), 'hint'),
+  );
+  const backups = group('stack');
+  main.append(
+    group(
+      'row',
+      button(
+        'Export recovery data',
+        async () => {
+          const r = await send({ type: 'export' });
+          download(r.data, 'snoozer-recovery.json');
+          feedback('Raw recovery data exported. Keep this file before restoring a snapshot.');
+        },
+        'primary',
+      ),
+      button('Show recovery snapshots', async () => {
+        const r = await send({ type: 'backups' });
+        const entries = Array.isArray(r.data) ? r.data : [];
+        backups.replaceChildren(node('h2', 'Available snapshots'));
+        if (!entries.length)
+          backups.append(
+            node(
+              'p',
+              'No usable snapshots are available. Keep the recovery export for manual repair. Nothing has been reset.',
+              'hint',
+            ),
+          );
+        entries.forEach((raw: unknown, i: number) => {
+          const b = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+          const index = typeof b.index === 'number' ? b.index : i;
+          const count =
+            typeof b.jobs === 'number' ? b.jobs : Array.isArray(b.jobs) ? b.jobs.length : 'unknown';
+          const row = group(
+            'stack notice',
+            node(
+              'h3',
+              `Snapshot ${index + 1} · ${count} jobs${typeof b.revision === 'number' ? ` · revision ${b.revision}` : ''}`,
+            ),
+          );
+          const ack = checkbox('I exported the raw data and want to restore this snapshot.');
+          row.append(
+            node(
+              'p',
+              'Previously opened or deleted snoozes may reappear. Restored schedules remain paused so you can review them.',
+              'hint',
+            ),
+            ack.label,
+            button(
+              'Restore snapshot paused',
+              async () => {
+                if (!ack.input.checked)
+                  throw new Error('Export the recovery data and confirm the choice first.');
+                await send({
+                  type: 'restore-backup',
+                  index,
+                  token: typeof b.token === 'string' ? b.token : undefined,
+                });
+                location.reload();
+              },
+              'danger',
+            ),
+          );
+          backups.append(row);
+        });
+      }),
+      button(
+        'Try loading again',
+        () => {
+          location.reload();
+        },
+        'small',
+      ),
+    ),
+  );
+  main.append(backups, status);
+  root.replaceChildren(main);
+  const archiveForm = node('form', '', 'editor');
+  const file = input('file');
+  file.accept = '.json,application/json';
+  file.required = true;
+  const ack = checkbox(
+    'I exported the recovery data and want to replace it from this Snoozer archive.',
+  );
+  const submit = node('button', 'Restore archive paused', 'danger');
+  submit.type = 'submit';
+  archiveForm.append(
+    node('h2', 'Restore an independent backup'),
+    node(
+      'p',
+      'Choose a complete Snoozer export. This replaces the current data, including settings and history. Restored schedules stay paused for review.',
+      'hint',
+    ),
+    label('Snoozer archive', file),
+    ack.label,
+    submit,
+  );
+  archiveForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    void run(async () => {
+      if (!ack.input.checked)
+        throw new Error('Export the recovery data and confirm replacement first.');
+      const chosen = file.files?.[0];
+      if (!chosen) throw new Error('Choose a Snoozer archive.');
+      if (chosen.size > 10 * 1024 * 1024)
+        throw new Error('This archive is larger than 10 MB. Inspect it before restoring.');
+      await send({ type: 'restore-archive', text: await chosen.text() });
+      location.reload();
+    }, submit);
+  });
+  main.insertBefore(archiveForm, status);
+}
+void start().catch((error) => {
+  feedback(error instanceof Error ? error.message : String(error), true);
+  root.append(
+    status,
+    button('Try again', () => start()),
+  );
+});

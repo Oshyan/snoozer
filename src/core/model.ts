@@ -1,0 +1,200 @@
+export type Recurrence = {
+  frequency: 'hourly' | 'daily' | 'weekly' | 'monthly' | 'yearly' | 'interval';
+  time: string;
+  timeSource?: 'morning' | 'evening';
+  timezone: string;
+  weekdays?: number[];
+  days?: number[];
+  day?: number;
+  month?: number;
+  intervalDays?: number;
+  anchorDate?: string;
+  until?: string;
+  untilInstant?: number;
+};
+export type Member = {
+  id: string;
+  url: string;
+  title: string;
+  pinned: boolean;
+  active: boolean;
+  group?: {
+    id: string;
+    title: string;
+    color: 'grey' | 'blue' | 'red' | 'yellow' | 'green' | 'pink' | 'purple' | 'cyan' | 'orange';
+    collapsed: boolean;
+  };
+};
+export type Progress = {
+  memberId: string;
+  phase: 'pending' | 'creating' | 'created' | 'navigating' | 'done';
+  tabId?: number;
+  marker: string;
+};
+export type Occurrence = {
+  id: string;
+  scheduledAt: number;
+  consume: boolean;
+  returnStatus?: 'paused' | 'scheduled';
+  session: string;
+  phase: 'opening' | 'restoring' | 'finalizing';
+  windowId?: number;
+  anchorId?: number;
+  anchor: string;
+  progress: Progress[];
+};
+export type Job = {
+  id: string;
+  revision: number;
+  title: string;
+  kind: 'tab' | 'window';
+  members: Member[];
+  wakeAt: number;
+  createdAt: number;
+  updatedAt: number;
+  status: 'capturing' | 'scheduled' | 'paused' | 'restoring' | 'recovery';
+  recurrence?: Recurrence;
+  wakeOnStartup?: boolean;
+  startupRecurring?: boolean;
+  startupSession?: string;
+  bounds?: { left: number; top: number; width: number; height: number };
+  occurrence?: Occurrence;
+  capture?: { session: string; sources: { id: number; url: string; closed: boolean }[] };
+  error?: string;
+  provenance?: unknown;
+};
+export type HistoryEntry = { id: string; at: number; action: 'woke' | 'deleted'; job: Job };
+export type Settings = {
+  morning: string;
+  evening: string;
+  laterHours: number;
+  weekendDay: number;
+  somedayDays: number;
+  timezone: string;
+  theme: 'system' | 'light' | 'dark';
+  notifications: boolean;
+  sound: boolean;
+  historyLimit: number;
+  tomorrowTime?: string;
+  weekendTime?: string;
+  nextWeekTime?: string;
+  nextWeekDay?: number;
+  nextWeekSameDay?: boolean;
+  nextMonthSameDay?: boolean;
+  somedayMaxDays?: number;
+  badge?: 'hidden' | 'today' | 'total';
+};
+export type LastSchedule = {
+  preset?: string;
+  delayMs: number;
+  recurrence?: Recurrence;
+  wakeOnStartup?: boolean;
+  startupRecurring?: boolean;
+};
+export type State = {
+  schema: 1;
+  revision: number;
+  jobs: Job[];
+  history: HistoryEntry[];
+  trash: { job: Job; expiresAt: number }[];
+  settings: Settings;
+  imports: string[];
+  requests: Record<string, string[]>;
+  quarantine: { source: string; raw: unknown; reason: string }[];
+  lastSnooze?: LastSchedule;
+  cleanup?: string[];
+};
+export const defaultSettings = (): Settings => ({
+  morning: '09:00',
+  evening: '19:00',
+  laterHours: 3,
+  weekendDay: 6,
+  somedayDays: 90,
+  timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  theme: 'system',
+  notifications: true,
+  sound: false,
+  historyLimit: 300,
+  tomorrowTime: '09:00',
+  weekendTime: '09:00',
+  nextWeekTime: '09:00',
+  nextWeekDay: 1,
+  nextWeekSameDay: true,
+  nextMonthSameDay: true,
+  somedayMaxDays: 90,
+  badge: 'total',
+});
+export const emptyState = (): State => ({
+  schema: 1,
+  revision: 0,
+  jobs: [],
+  history: [],
+  trash: [],
+  settings: defaultSettings(),
+  imports: [],
+  requests: {},
+  quarantine: [],
+  cleanup: [],
+});
+export const eligibleUrl = (url: string): boolean => {
+  try {
+    return ['http:', 'https:'].includes(new URL(url).protocol);
+  } catch {
+    return false;
+  }
+};
+export type CaptureRequest = {
+  scope: 'tab' | 'selected' | 'window';
+  windowId: number;
+  tabId?: number;
+  bundle?: boolean;
+  wakeAt: number;
+  recurrence?: Recurrence;
+  wakeOnStartup?: boolean;
+  startupRecurring?: boolean;
+  requestId: string;
+  preset?: string;
+};
+export type Command =
+  | { type: 'state' }
+  | { type: 'schedule-link'; url: string; title?: string; wakeAt: number; requestId: string }
+  | { type: 'capture'; request: CaptureRequest }
+  | {
+      type: 'repeat-last';
+      scope: 'tab' | 'window';
+      windowId: number;
+      tabId?: number;
+      requestId: string;
+    }
+  | { type: 'wake'; ids: string[]; consume?: boolean; requestId?: string }
+  | { type: 'pause'; ids: string[]; paused: boolean }
+  | { type: 'delete'; ids: string[] }
+  | { type: 'undo'; ids: string[] }
+  | {
+      type: 'edit';
+      id: string;
+      patch: Partial<
+        Pick<Job, 'title' | 'wakeAt' | 'members' | 'wakeOnStartup' | 'startupRecurring'>
+      > & { recurrence?: Recurrence | null };
+    }
+  | { type: 'resnooze'; id: string; wakeAt: number }
+  | { type: 'settings'; patch: Partial<Settings> }
+  | { type: 'export' }
+  | { type: 'preview-import'; text: string }
+  | { type: 'import'; text: string; allowDuplicates?: boolean }
+  | { type: 'activate'; ids: string[] }
+  | { type: 'recover'; id: string; action: 'resume' | 'complete' | 'retry' }
+  | { type: 'reconcile' }
+  | { type: 'backups' }
+  | { type: 'restore-backup'; index: number; token?: string }
+  | { type: 'restore-archive'; text: string };
+export type Response = { ok: true; state?: State; data?: unknown } | { ok: false; error: string };
+export type ImportConflict = { incomingId: string; existingId: string; title: string };
+export type ImportPreview = {
+  batchId: string;
+  format: string;
+  jobs: Job[];
+  quarantine: State['quarantine'];
+  warnings: string[];
+  conflicts?: ImportConflict[];
+};

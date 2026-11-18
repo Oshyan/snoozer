@@ -1,0 +1,217 @@
+import {
+  test as base,
+  expect,
+  chromium,
+  type BrowserContext,
+  type Page,
+  type Worker,
+} from '@playwright/test';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import type { Command, Job, Response, State } from '../../src/core/model';
+import { emptyState } from '../../src/core/model';
+
+export class ExtensionHarness {
+  context!: BrowserContext;
+  page!: Page;
+  id = '';
+  constructor(readonly profile: string) {}
+
+  async launch(): Promise<void> {
+    const extensionPath = resolve('dist');
+    this.context = await chromium.launchPersistentContext(this.profile, {
+      channel: 'chromium',
+      ...(process.env.SNOOZER_BROWSER_EXECUTABLE
+        ? { executablePath: process.env.SNOOZER_BROWSER_EXECUTABLE }
+        : {}),
+      headless: true,
+      viewport: null,
+      args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`],
+    });
+    await this.context.route('https://example.com/**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'text/html',
+        body: '<!doctype html><title>Synthetic page</title><p>Browser test fixture</p>',
+      }),
+    );
+    const worker = await this.worker();
+    this.id = new URL(worker.url()).host;
+    this.page = await this.context.newPage();
+    await this.page.goto(`chrome-extension://${this.id}/dashboard.html`);
+    await this.command({ type: 'state' });
+    await this.command({ type: 'settings', patch: { notifications: false, sound: false } });
+  }
+
+  async worker(): Promise<Worker> {
+    return (
+      this.context.serviceWorkers()[0] ??
+      (await this.context.waitForEvent('serviceworker', { timeout: 30_000 }))
+    );
+  }
+
+  async raw(command: Command): Promise<Response> {
+    return this.page.evaluate(
+      async (value) => (await chrome.runtime.sendMessage(value)) as Response,
+      command,
+    );
+  }
+
+  async command(command: Command): Promise<Extract<Response, { ok: true }>> {
+    const response = await this.raw(command);
+    if (!response.ok) throw new Error(`${command.type}: ${response.error}`);
+    return response;
+  }
+
+  async state(): Promise<State> {
+    const response = await this.command({ type: 'state' });
+    if (!response.state) throw new Error('State response is missing state');
+    return response.state;
+  }
+
+  async tabs(): Promise<chrome.tabs.Tab[]> {
+    return this.page.evaluate(() => chrome.tabs.query({}));
+  }
+
+  async waitForUrls(urls: string[]): Promise<void> {
+    const expected = new Map<string, number>();
+    for (const url of urls) expected.set(url, (expected.get(url) ?? 0) + 1);
+    await expect
+      .poll(async () => {
+        const tabs = await this.tabs();
+        return [...expected].every(
+          ([url, count]) => tabs.filter((tab) => tab.url === url).length >= count,
+        );
+      })
+      .toBe(true);
+  }
+
+  async createWindow(urls: string[]): Promise<chrome.windows.Window> {
+    const result = await this.page.evaluate(
+      (url) => chrome.windows.create({ url, focused: false, type: 'normal' }),
+      urls,
+    );
+    if (!result?.id) throw new Error('Window creation did not return an ID');
+    await expect
+      .poll(async () =>
+        (await this.tabs())
+          .filter((tab) => tab.windowId === result.id)
+          .sort((a, b) => a.index - b.index)
+          .map((tab) => tab.url),
+      )
+      .toEqual(urls);
+    await expect
+      .poll(async () =>
+        (await this.tabs())
+          .filter((tab) => tab.windowId === result.id)
+          .every((tab) => tab.status === 'complete'),
+      )
+      .toBe(true);
+    return result;
+  }
+
+  async captureWindow(urls: string[], recurring = false): Promise<Job> {
+    const win = await this.createWindow(urls);
+    const before = new Set((await this.state()).jobs.map((job) => job.id));
+    await this.command({
+      type: 'capture',
+      request: {
+        scope: 'window',
+        windowId: win.id!,
+        requestId: crypto.randomUUID(),
+        wakeAt: Date.now() + 3_600_000,
+        ...(recurring
+          ? { recurrence: { frequency: 'daily' as const, time: '09:00', timezone: 'UTC' } }
+          : {}),
+      },
+    });
+    const job = (await this.state()).jobs.find((item) => !before.has(item.id));
+    if (!job) throw new Error('Capture did not retain a job');
+    return job;
+  }
+
+  async importJobs(jobs: Job[]): Promise<Job[]> {
+    const state = emptyState();
+    state.jobs = jobs;
+    const text = JSON.stringify({ format: 'snoozer', version: 1, state });
+    const before = new Set((await this.state()).jobs.map((job) => job.id));
+    await this.command({ type: 'import', text });
+    return (await this.state()).jobs.filter((job) => !before.has(job.id));
+  }
+
+  async stopWorker(): Promise<void> {
+    const worker = await this.worker();
+    await worker.evaluate(() => {
+      (globalThis as unknown as Record<string, unknown>).__terminationProbe = 'present';
+    });
+    const cdp = await this.context.newCDPSession(this.page);
+    await cdp.send('ServiceWorker.enable');
+    await cdp.send('ServiceWorker.stopAllWorkers');
+    await cdp.detach();
+    // A real extension message restarts the worker; no production debug interface is involved.
+    await this.command({ type: 'state' });
+    const restarted = await this.worker();
+    expect(
+      await restarted.evaluate(
+        () => (globalThis as unknown as Record<string, unknown>).__terminationProbe,
+      ),
+    ).toBeUndefined();
+  }
+
+  async restartBrowser(): Promise<void> {
+    await this.context.close();
+    await this.launch();
+  }
+}
+
+export function syntheticJob(index: number, overrides: Partial<Job> = {}): Job {
+  const now = Date.now();
+  return {
+    id: `fixture-job-${index}`,
+    revision: 1,
+    title: `Example ${index}`,
+    kind: 'tab',
+    members: [
+      {
+        id: `fixture-member-${index}`,
+        url: `https://example.com/recurring/${index}`,
+        title: `Example ${index}`,
+        pinned: false,
+        active: true,
+      },
+    ],
+    wakeAt: now - 60_000,
+    createdAt: now - 3_600_000,
+    updatedAt: now - 3_600_000,
+    status: 'scheduled',
+    ...overrides,
+  };
+}
+
+export const test = base.extend<{ app: ExtensionHarness }>({
+  app: async ({}, use, testInfo) => {
+    const profile = await mkdtemp(join(tmpdir(), 'snoozer-browser-test-'));
+    const app = new ExtensionHarness(profile);
+    try {
+      await app.launch();
+      await testInfo.attach('browser-version', {
+        body: Buffer.from(
+          JSON.stringify(
+            await app.page.evaluate(() => ({
+              userAgent: navigator.userAgent,
+              extensionVersion: chrome.runtime.getManifest().version,
+              nativeTemporal: typeof (globalThis as unknown as { Temporal?: unknown }).Temporal,
+            })),
+          ),
+        ),
+        contentType: 'application/json',
+      });
+      await use(app);
+    } finally {
+      if (app.context) await app.context.close().catch(() => {});
+      await rm(profile, { recursive: true, force: true });
+    }
+  },
+});
+export { expect };

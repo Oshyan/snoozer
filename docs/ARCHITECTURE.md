@@ -1,12 +1,12 @@
 # Snoozer architecture and implementation plan
 
-Status: implementation specification. Target: current stable desktop Chrome, Manifest V3. Local-first, no account, telemetry, remote code, or runtime network dependencies. Scope is snoozing, not general tab management.
+Status: implemented development baseline; qualification results and limits are in TESTING.md. The initial specification is preserved in the first repository commit. Target: current stable desktop Chrome, Manifest V3, with a Chrome 150 minimum API floor. Local-first, no account, telemetry, remote code, or runtime network dependencies. Scope is snoozing, not general tab management.
 
 ## Product contract
 
 - Snooze current tab, highlighted tabs, or entire eligible normal window. A window is one ordered job and always wakes into a new separate window, including one-member windows. Selected tabs may be stored as independent jobs or an explicit new-window bundle.
 - Presets: later today, tonight, tomorrow, weekend, next week, next month, someday; editable defaults and arbitrary date/time. Someday is a deliberate future date, never an invisible indefinite queue.
-- Daily, weekdays, selected weekdays, weekly, monthly, yearly and interval recurrence. Stable series IDs, named timezone (or explicit floating-local option), original civil time, month-end clamp, leap-day clamp, compatible DST disambiguation. One catch-up after downtime, then next future occurrence. Wake now preserves the next scheduled recurrence by default; consume-next is distinct.
+- Hourly, daily, selected weekdays/weekly, multiple monthly dates, yearly, day-interval and browser-startup recurrence. Stable series IDs, named timezone (or explicit floating-local option), original civil time, month-end clamp, leap-day clamp, compatible DST disambiguation. One catch-up after downtime, then next future occurrence. Wake now preserves a future scheduled recurrence by default; an already-due occurrence is consumed once. Consume-next is also available explicitly. Paused series stay paused after early wake.
 - Browse, search, filter, edit title/URL/template, reschedule, pause/resume recurrence, early wake, delete/undo, history and re-snooze. Batch actions apply to complete jobs. Pending and failed jobs remain visible.
 - Preserve pinned tabs, native tab-group names/colors, window bounds and active member when supported. Chrome requires pinned tabs first; original Chrome order already follows that rule. Recovery must retain member identities even for duplicate URLs.
 - Shortcut and context-menu capture, visual notifications and optional sound. No general bookmark, task-list, or tab-organizer features.
@@ -23,12 +23,12 @@ Single background mutation queue; UI is a command client and never writes author
 Job: stable ID, revision, title, kind (tab/window), ordered members, next wake epoch ms, recurrence, status, timestamps, optional source provenance/window bounds, and current occurrence.
 Member: stable ID, URL/title, pinned/active, original order, optional group metadata.
 Occurrence: stable ID, scheduled instant, whether it consumes a scheduled occurrence, phase, session ID, destination ID, anchor marker, and per-member marker/browser ID/acknowledgement. Browser IDs are valid only in the corresponding browser session.
-Root: schema version, revision, jobs, history, trash, settings, import ledger, quarantined records. Unknown import records are retained verbatim. Imports have deterministic batch IDs and record identities; intentional duplicates within a file remain distinct.
+Root: schema version, revision, jobs, history, trash, settings, import/request ledgers, last schedule, pending marker cleanup and quarantined records. Cleanup survives independently of the visible history limit. Unknown import records are retained verbatim. Imports have deterministic batch IDs and record identities; intentional duplicates within a file remain distinct.
 
 ## Reliability invariants
 
 1. Validate and commit capture intent before any original tab closes. Persist source identity and each closure result. Failure before commit closes nothing.
-2. One queue controls capture, alarms, manual wake, edit, delete, import, and recovery. Idempotent request IDs prevent retrying a completed capture twice.
+2. One queue controls capture, alarms, manual wake, edit, delete, import, and recovery. Capture, link and manual-wake requests support replay protection within a bounded durable ledger; manual-wake claims are committed with occurrence intent. Concurrent automatic/manual triggers also share a completion guard.
 3. Persist browser-operation intent before each create/navigate. Use extension-owned marker URLs containing opaque occurrence/member IDs, never user data. Markers allow reconciliation of interrupted creation before real navigation.
 4. One window occurrence creates one destination anchor. Members restore in order to that destination; the anchor is removed only after finalization is committed. No arbitrary blank tab is removed.
 5. A failed persistence acknowledgement halts processing. Reload durable state before any subsequent work. Completed browser effects must never be undone by resetting to an old due record.
@@ -42,7 +42,7 @@ Root: schema version, revision, jobs, history, trash, settings, import ledger, q
 
 Support native Snoozer exports first and adapters for Tab Snooze Continued, Snooooze V1/V2, Delayo arrays, and Snoozz records where their schemas can be identified safely. Source detection must never guess silently. The legacy bare array includes when/sleepStart in milliseconds, decimal recurrence hours, zero-based monthly days and yearly month/day indexes. Preserve first scheduled instant and raw record. Missing window identity, timezone, group, geometry or stable IDs are not invented.
 
-Dry-run shows accepted/quarantined records, recurring rules, conflicts and inactive jobs. Exact-file digest plus record index makes replay idempotent; changed-export matching is previewed, never automatically merged by URL. Preserve duplicates. Import transaction adds jobs paused; explicit activation enables due work. Full export contains quarantine/provenance, settings, and history. Do not store actual user exports in this repository.
+Dry-run shows accepted/quarantined records, recurring rules, conflicts and inactive jobs. Exact-file digest plus record index makes replay idempotent; canonical schedule/template comparison flags overlaps from changed exports. Additional copies require an explicit choice and are never automatically merged by URL. Preserve duplicates. Import transaction adds jobs paused; explicit activation enables due work. Full export contains quarantine/provenance, settings, and history. Separate native archive restoration replaces the state only after explicit review, retaining a previous snapshot and pausing actionable jobs. Do not store actual user exports in this repository.
 
 ## Implementation sequence and gates
 
@@ -70,4 +70,4 @@ Dry-run shows accepted/quarantined records, recurring rules, conflicts and inact
 
 ## Reuse policy
 
-Existing extensions are behavior references. Actual code reuse requires documented review for correctness, performance, efficiency, structure, tests and license. None is approved for reuse at project initialization. Existing persistence/restoration/recurrence implementations will not be copied. Synthetic fixtures only in source, commits and CI artifacts.
+Existing extensions are behavior references. Actual code reuse requires documented review for correctness, performance, efficiency, structure, tests and license. No source from the evaluated extensions was copied into this baseline. Synthetic fixtures only in source, commits and CI artifacts.

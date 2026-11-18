@@ -1,0 +1,285 @@
+import { eligibleUrl } from './model';
+import type { Job, State, Settings, LastSchedule } from './model';
+import { validateRecurrence, validateTime, validateTimezone } from './recurrence';
+function fail(message: string): never {
+  throw new Error(message);
+}
+export const record = (v: unknown): v is Record<string, unknown> =>
+  !!v &&
+  typeof v === 'object' &&
+  !Array.isArray(v) &&
+  [Object.prototype, null].includes(Object.getPrototypeOf(v));
+const str = (v: unknown, max = 10000): v is string => typeof v === 'string' && v.length <= max;
+const id = (v: unknown): v is string => str(v, 256) && v.length > 0;
+const integer = (v: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): v is number =>
+  typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
+const timestamp = (v: unknown): v is number => integer(v, 0, 8.64e15);
+const bool = (v: unknown): v is boolean => typeof v === 'boolean';
+const marker = (v: unknown): boolean => {
+  if (!str(v, 65536)) return false;
+  try {
+    const u = new URL(v);
+    return u.protocol === 'chrome-extension:' && u.pathname === '/marker.html' && !!u.hash;
+  } catch {
+    return false;
+  }
+};
+function uniqueIds(items: unknown[], name: string): void {
+  const ids = items.map((x) => (record(x) ? x.id : undefined));
+  if (new Set(ids).size !== ids.length) fail(`Duplicate ${name} IDs.`);
+}
+export function validateSettings(v: unknown): asserts v is Settings {
+  if (!record(v)) fail('Invalid settings.');
+  validateTime(v.morning);
+  validateTime(v.evening);
+  validateTimezone(v.timezone);
+  for (const key of ['tomorrowTime', 'weekendTime', 'nextWeekTime'])
+    if (v[key] !== undefined) validateTime(v[key]);
+  if (
+    (v.nextWeekDay !== undefined && !integer(v.nextWeekDay, 0, 6)) ||
+    (v.nextWeekSameDay !== undefined && !bool(v.nextWeekSameDay)) ||
+    (v.nextMonthSameDay !== undefined && !bool(v.nextMonthSameDay)) ||
+    (v.badge !== undefined && !['hidden', 'today', 'total'].includes(String(v.badge)))
+  )
+    fail('Invalid preset or badge settings.');
+  if (
+    v.somedayMaxDays !== undefined &&
+    (!integer(v.somedayMaxDays, 1, 3660) ||
+      typeof v.somedayDays !== 'number' ||
+      v.somedayMaxDays < v.somedayDays)
+  )
+    fail('Someday maximum must not be before its minimum.');
+  if (
+    typeof v.laterHours !== 'number' ||
+    !Number.isFinite(v.laterHours) ||
+    v.laterHours < 0.01 ||
+    v.laterHours > 8760 ||
+    !integer(v.weekendDay, 0, 6) ||
+    !integer(v.somedayDays, 1, 3660) ||
+    !['system', 'light', 'dark'].includes(String(v.theme)) ||
+    !bool(v.notifications) ||
+    !bool(v.sound) ||
+    !integer(v.historyLimit, 0, 10000)
+  )
+    fail('Invalid settings values.');
+}
+export function validateJob(v: unknown): asserts v is Job {
+  if (
+    !record(v) ||
+    !id(v.id) ||
+    !integer(v.revision) ||
+    !str(v.title) ||
+    !['tab', 'window'].includes(String(v.kind)) ||
+    !timestamp(v.wakeAt) ||
+    !timestamp(v.createdAt) ||
+    !timestamp(v.updatedAt) ||
+    !['capturing', 'scheduled', 'paused', 'restoring', 'recovery'].includes(String(v.status))
+  )
+    fail('Invalid snooze record.');
+  if (
+    !Array.isArray(v.members) ||
+    !v.members.length ||
+    v.members.length > 5000 ||
+    (v.kind === 'tab' && v.members.length !== 1)
+  )
+    fail('Invalid snooze members.');
+  uniqueIds(v.members, 'member');
+  for (const m of v.members) {
+    if (
+      !record(m) ||
+      !id(m.id) ||
+      !str(m.url, 65536) ||
+      !eligibleUrl(m.url) ||
+      !str(m.title) ||
+      !bool(m.pinned) ||
+      !bool(m.active)
+    )
+      fail('Invalid snoozed tab.');
+    if (
+      m.group !== undefined &&
+      (!record(m.group) ||
+        !id(m.group.id) ||
+        !str(m.group.title, 1000) ||
+        !['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange'].includes(
+          String(m.group.color),
+        ) ||
+        !bool(m.group.collapsed))
+    )
+      fail('Invalid tab group.');
+  }
+  if (v.recurrence !== undefined) validateRecurrence(v.recurrence);
+  if (
+    (v.wakeOnStartup !== undefined && !bool(v.wakeOnStartup)) ||
+    (v.startupRecurring !== undefined && !bool(v.startupRecurring)) ||
+    (v.startupSession !== undefined && !id(v.startupSession))
+  )
+    fail('Invalid startup schedule.');
+  if ((v.startupRecurring && !v.wakeOnStartup) || (v.wakeOnStartup && v.recurrence !== undefined))
+    fail('Conflicting startup and calendar schedules.');
+  if (
+    v.bounds !== undefined &&
+    (!record(v.bounds) ||
+      !integer(v.bounds.left, -100000, 100000) ||
+      !integer(v.bounds.top, -100000, 100000) ||
+      !integer(v.bounds.width, 100, 100000) ||
+      !integer(v.bounds.height, 100, 100000))
+  )
+    fail('Invalid window bounds.');
+  if (v.error !== undefined && !str(v.error)) fail('Invalid recovery message.');
+  if (v.capture !== undefined) {
+    if (
+      !record(v.capture) ||
+      !id(v.capture.session) ||
+      !Array.isArray(v.capture.sources) ||
+      v.capture.sources.length !== v.members.length
+    )
+      fail('Invalid capture journal.');
+    const seen = new Set<number>();
+    for (const [index, x] of v.capture.sources.entries()) {
+      if (
+        !record(x) ||
+        !integer(x.id) ||
+        seen.has(x.id) ||
+        !str(x.url, 65536) ||
+        !eligibleUrl(x.url) ||
+        x.url !== (v.members[index] as { url: string }).url ||
+        !bool(x.closed)
+      )
+        fail('Invalid capture source.');
+      seen.add(x.id);
+    }
+  }
+  if (v.status === 'capturing' && v.capture === undefined)
+    fail('Capturing job has no capture journal.');
+  if (v.occurrence !== undefined) {
+    const o = v.occurrence;
+    if (
+      !record(o) ||
+      !id(o.id) ||
+      !timestamp(o.scheduledAt) ||
+      !bool(o.consume) ||
+      !id(o.session) ||
+      !['opening', 'restoring', 'finalizing'].includes(String(o.phase)) ||
+      !marker(o.anchor) ||
+      !Array.isArray(o.progress) ||
+      o.progress.length !== v.members.length
+    )
+      fail('Invalid restoration journal.');
+    if (o.returnStatus !== undefined && !['scheduled', 'paused'].includes(String(o.returnStatus)))
+      fail('Invalid return status.');
+    if (decodeURIComponent(new URL(String(o.anchor)).hash.slice(1)) !== o.id + ':anchor')
+      fail('Invalid anchor identity.');
+    for (const key of ['windowId', 'anchorId'])
+      if (o[key] !== undefined && !integer(o[key])) fail('Invalid destination identity.');
+    const ids = new Set(v.members.map((m) => (m as { id: string }).id));
+    const seen = new Set<string>();
+    for (const [index, p] of o.progress.entries()) {
+      if (
+        !record(p) ||
+        !id(p.memberId) ||
+        !ids.has(p.memberId) ||
+        p.memberId !== (v.members[index] as { id: string }).id ||
+        seen.has(p.memberId) ||
+        !['pending', 'creating', 'created', 'navigating', 'done'].includes(String(p.phase)) ||
+        !marker(p.marker) ||
+        (p.tabId !== undefined && !integer(p.tabId))
+      )
+        fail('Invalid member progress.');
+      if (
+        new URL(String(p.marker)).host !== new URL(String(o.anchor)).host ||
+        decodeURIComponent(new URL(String(p.marker)).hash.slice(1)) !== o.id + ':' + p.memberId
+      )
+        fail('Invalid marker identity.');
+      if (['created', 'navigating', 'done'].includes(String(p.phase)) && p.tabId === undefined)
+        fail('Restored member has no browser identity.');
+      seen.add(p.memberId);
+    }
+  }
+  if (v.status === 'restoring' && v.occurrence === undefined)
+    fail('Restoring job has no occurrence.');
+}
+export function validateLastSchedule(v: unknown): asserts v is LastSchedule {
+  if (!record(v) || !integer(v.delayMs, 0, 8.64e15)) fail('Invalid last snooze duration.');
+  if (
+    v.preset !== undefined &&
+    ![
+      'later',
+      'later-today',
+      'laterToday',
+      'tonight',
+      'tomorrow',
+      'weekend',
+      'next-week',
+      'nextWeek',
+      'next-month',
+      'nextMonth',
+      'someday',
+    ].includes(String(v.preset))
+  )
+    fail('Invalid last snooze preset.');
+  if (v.recurrence !== undefined) validateRecurrence(v.recurrence);
+  if (
+    (v.wakeOnStartup !== undefined && !bool(v.wakeOnStartup)) ||
+    (v.startupRecurring !== undefined && !bool(v.startupRecurring)) ||
+    (v.startupRecurring && !v.wakeOnStartup) ||
+    (v.wakeOnStartup && v.recurrence !== undefined)
+  )
+    fail('Invalid last snooze schedule.');
+}
+export function validateState(v: unknown): asserts v is State {
+  if (
+    !record(v) ||
+    v.schema !== 1 ||
+    !integer(v.revision) ||
+    !Array.isArray(v.jobs) ||
+    v.jobs.length > 50000 ||
+    !Array.isArray(v.history) ||
+    !Array.isArray(v.trash) ||
+    !Array.isArray(v.imports) ||
+    !record(v.requests) ||
+    !Array.isArray(v.quarantine)
+  )
+    fail('Invalid or unsupported stored data.');
+  validateSettings(v.settings);
+  if (
+    v.cleanup !== undefined &&
+    (!Array.isArray(v.cleanup) ||
+      v.cleanup.length > 50000 ||
+      v.cleanup.some(
+        (url) =>
+          !marker(url) ||
+          !decodeURIComponent(new URL(String(url)).hash.slice(1)).endsWith(':anchor'),
+      ))
+  )
+    fail('Invalid pending cleanup markers.');
+  if (v.lastSnooze !== undefined) validateLastSchedule(v.lastSnooze);
+  uniqueIds(v.jobs, 'job');
+  for (const j of v.jobs) validateJob(j);
+  for (const h of v.history) {
+    if (
+      !record(h) ||
+      !id(h.id) ||
+      !timestamp(h.at) ||
+      !['woke', 'deleted'].includes(String(h.action))
+    )
+      fail('Invalid history.');
+    validateJob(h.job);
+  }
+  for (const t of v.trash) {
+    if (!record(t) || !timestamp(t.expiresAt)) fail('Invalid deleted-item history.');
+    validateJob(t.job);
+  }
+  if (v.imports.some((x) => !id(x)) || new Set(v.imports).size !== v.imports.length)
+    fail('Invalid import ledger.');
+  for (const [key, value] of Object.entries(v.requests))
+    if (
+      !id(key) ||
+      ['__proto__', 'constructor', 'prototype'].includes(key) ||
+      !Array.isArray(value) ||
+      value.some((x) => !id(x))
+    )
+      fail('Invalid request ledger.');
+  for (const q of v.quarantine)
+    if (!record(q) || !str(q.source, 1000) || !str(q.reason) || !Object.hasOwn(q, 'raw'))
+      fail('Invalid quarantined record.');
+}
