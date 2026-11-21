@@ -22,8 +22,8 @@ test('popup preset captures the originally active page through the real interfac
   });
   // Reload in the background so the popup captures the actual active web tab.
   await popup.reload();
-  await expect(popup.getByRole('heading', { name: 'Come back to this later.' })).toBeVisible();
-  await popup.getByRole('button', { name: 'Tomorrow', exact: true }).click();
+  await expect(popup.getByRole('heading', { name: 'Snoozer' })).toBeVisible();
+  await popup.locator('[data-preset="tomorrow"]').click();
   await expect(popup.getByRole('status')).toContainText('Saved for');
   const job = (await app.state()).jobs.find((item) =>
     item.members.some((member) => member.url === 'https://example.com/popup-flow'),
@@ -131,12 +131,27 @@ test('representative popup and dashboard visual captures', async ({ app }, testI
       fullPage: true,
     });
   }
-  await app.command({ type: 'settings', patch: { theme: 'light' } });
   const popup = await app.context.newPage();
-  await popup.setViewportSize({ width: 440, height: 760 });
-  await popup.goto(`chrome-extension://${app.id}/popup.html`);
-  await expect(popup.getByRole('heading', { name: 'Come back to this later.' })).toBeVisible();
-  await popup.screenshot({ path: testInfo.outputPath('popup.png'), fullPage: true });
+  const source = await app.context.newPage();
+  await source.goto('https://example.com/reading');
+  await source.bringToFront();
+  await source.evaluate(() => {
+    document.title = 'A field guide to autumn trees';
+  });
+  for (const theme of ['light', 'dark'] as const) {
+    await app.command({ type: 'settings', patch: { theme } });
+    await popup.setViewportSize({ width: 400, height: 600 });
+    await popup.goto(`chrome-extension://${app.id}/popup.html`);
+    await expect(popup.getByRole('heading', { name: 'Snoozer', exact: true })).toBeVisible();
+    const main = popup.getByRole('main');
+    await expect(main.getByText('A field guide to autumn trees')).toBeVisible();
+    expect((await main.boundingBox())!.height).toBeLessThan(420);
+    await main.screenshot({ path: testInfo.outputPath(`popup-${theme}.png`) });
+    await popup.setViewportSize({ width: 320, height: 500 });
+    expect(await popup.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
+      true,
+    );
+  }
 });
 
 test('unsaved import and settings drafts survive unrelated background changes', async ({ app }) => {

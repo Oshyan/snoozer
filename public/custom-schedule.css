@@ -1,0 +1,27 @@
+.schedule-calendar {
+  display: grid;
+  gap: 8px;
+}
+.schedule-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.schedule-pair label {
+  min-width: 0;
+}
+.schedule-quick-dates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.schedule-quick-dates button.small {
+  min-height: 28px;
+  padding: 3px 9px;
+}
+.schedule-form .date-preview {
+  margin: 0;
+}
+.schedule-form .recurrence-fields > div:has(> [hidden]):not(:has(> :not([hidden]))) {
+  display: none;
+}

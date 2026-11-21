@@ -1,4 +1,4 @@
-import { eligibleUrl } from './model';
+import { eligibleUrl, popupPresets } from './model';
 import type { Job, State, Settings, LastSchedule } from './model';
 import { validateRecurrence, validateTime, validateTimezone } from './recurrence';
 export const MAX_JOB_MEMBERS = 5000;
@@ -36,6 +36,16 @@ export function validateSettings(v: unknown): asserts v is Settings {
   validateTimezone(v.timezone);
   if (v.groupMatchingSchedules !== undefined && !bool(v.groupMatchingSchedules))
     fail('Invalid schedule grouping preference.');
+  if (v.popupShortcuts !== undefined) {
+    const shortcuts = v.popupShortcuts;
+    if (
+      !Array.isArray(shortcuts) ||
+      shortcuts.length > popupPresets.length ||
+      new Set(shortcuts).size !== shortcuts.length ||
+      !Array.from(shortcuts).every((id) => popupPresets.some(([key]) => key === id))
+    )
+      fail('Invalid popup shortcuts.');
+  }
   for (const key of ['tomorrowTime', 'weekendTime', 'nextWeekTime'])
     if (v[key] !== undefined) validateTime(v[key]);
   if (

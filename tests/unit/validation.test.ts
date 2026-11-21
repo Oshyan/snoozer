@@ -263,3 +263,27 @@ it('cleanup can only reference extension-owned anchor pages', () => {
   state.cleanup = ['chrome-extension://example/marker.html#o:anchor'];
   expect(() => validateState(state)).not.toThrow();
 });
+
+describe('popup shortcut preferences', () => {
+  it('accepts legacy settings, an empty list, and a custom order', () => {
+    const settings = emptyState().settings;
+    for (const popupShortcuts of [undefined, [], ['someday', 'next-month', 'later']]) {
+      expect(() => validateSettings({ ...settings, popupShortcuts })).not.toThrow();
+    }
+  });
+
+  it('rejects unknown, repeated, missing, and non-string IDs', () => {
+    for (const popupShortcuts of [
+      null,
+      'later',
+      ['next-year'],
+      ['later', 'later'],
+      new Array(1),
+      [1],
+    ]) {
+      expect(() => validateSettings({ ...emptyState().settings, popupShortcuts })).toThrow(
+        'Invalid popup shortcuts',
+      );
+    }
+  });
+});

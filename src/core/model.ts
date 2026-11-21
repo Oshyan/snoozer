@@ -64,7 +64,25 @@ export type Job = {
   provenance?: unknown;
 };
 export type HistoryEntry = { id: string; at: number; action: 'woke' | 'deleted'; job: Job };
+export const popupPresets = [
+  ['later', 'Later today'],
+  ['tonight', 'Tonight'],
+  ['tomorrow', 'Tomorrow'],
+  ['weekend', 'This weekend'],
+  ['next-week', 'Next week'],
+  ['next-month', 'Next month'],
+  ['someday', 'Someday'],
+] as const;
+export type PopupPreset = (typeof popupPresets)[number][0];
+export const defaultPopupShortcuts: readonly PopupPreset[] = [
+  'later',
+  'tomorrow',
+  'next-week',
+  'next-month',
+];
+
 export type Settings = {
+  popupShortcuts?: PopupPreset[];
   morning: string;
   evening: string;
   laterHours: number;
@@ -106,6 +124,7 @@ export type State = {
   cleanup?: string[];
 };
 export const defaultSettings = (): Settings => ({
+  popupShortcuts: [...defaultPopupShortcuts],
   morning: '09:00',
   evening: '19:00',
   laterHours: 3,

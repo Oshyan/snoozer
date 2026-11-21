@@ -26,9 +26,9 @@ test('popup saves selected tabs as one bundle regardless of display grouping and
     'https://example.com/bundle/two',
   ]);
   await popup.reload();
-  await popup.getByRole('button', { name: 'Selected tabs', exact: true }).click();
+  await popup.getByRole('combobox', { name: 'Tabs to snooze' }).selectOption('selected');
   await popup.getByLabel('Wake selected tabs together in a new window', { exact: true }).check();
-  await popup.getByRole('button', { name: 'Tomorrow', exact: true }).click();
+  await popup.locator('[data-preset="tomorrow"]').click();
   await expect(popup.getByRole('status')).toContainText('Saved for');
   const captured = (await app.state()).jobs;
   expect(captured).toHaveLength(1);
