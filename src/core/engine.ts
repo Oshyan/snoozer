@@ -179,6 +179,7 @@ export class Engine {
           throw new Error('The previous recurrence has ended. Choose a new schedule.');
         data = await this.capture(s, {
           scope: c.scope,
+          bundle: c.scope === 'selected' && c.bundle === true,
           windowId: c.windowId,
           tabId: c.tabId,
           requestId: c.requestId,
@@ -329,7 +330,9 @@ export class Engine {
           (JSON.stringify(original.popupShortcuts) !==
             JSON.stringify(s.settings.popupShortcuts ?? defaultPopupShortcuts) ||
             JSON.stringify(original.customShortcuts) !==
-              JSON.stringify(s.settings.customShortcuts ?? []))
+              JSON.stringify(s.settings.customShortcuts ?? []) ||
+            JSON.stringify(original.shortcutIcons ?? {}) !==
+              JSON.stringify(s.settings.shortcutIcons ?? {}))
         ) {
           throw new Error(
             'Shortcuts changed in another window. Reopen the editor to use the latest list.',

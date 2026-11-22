@@ -56,3 +56,20 @@
     grid-template-columns: 1fr;
   }
 }
+.shortcut-editor .change-icon {
+  flex: none;
+  width: 30px;
+  height: 28px;
+  color: var(--accent);
+}
+.shortcut-editor .icon-choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 105px), 1fr));
+  gap: var(--space-xs);
+}
+.icon-choices button {
+  justify-content: flex-start;
+}
+.shortcut-editor:has(.icon-choices) > button {
+  justify-self: start;
+}

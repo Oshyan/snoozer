@@ -1,12 +1,15 @@
 import {
   defaultPopupShortcuts,
   popupPresets,
+  shortcutIconNames,
+  type ShortcutIconName,
   type CustomSchedule,
   type CustomShortcut,
   type Recurrence,
   type Settings,
   type ShortcutId,
 } from '../core/model';
+import { iconForShortcut, iconLabels, shortcutIcon } from './shortcut-icons';
 import { resolveCustomSchedule, resolveTimezone } from '../core/recurrence';
 
 export { defaultPopupShortcuts, popupPresets } from '../core/model';
@@ -189,7 +192,9 @@ function customForm(
 
 export function createShortcutEditor(
   settings: Settings,
-  onSave: (patch: Pick<Settings, 'customShortcuts' | 'popupShortcuts'>) => Promise<void>,
+  onSave: (
+    patch: Pick<Settings, 'customShortcuts' | 'popupShortcuts' | 'shortcutIcons'>,
+  ) => Promise<void>,
   onClose: () => void,
   onError: (message: string) => void,
   titles: ReadonlyMap<string, string> | undefined,
@@ -197,13 +202,14 @@ export function createShortcutEditor(
 ): HTMLElement {
   const pinned = [...(settings.popupShortcuts ?? defaultPopupShortcuts)];
   const custom = [...(settings.customShortcuts ?? [])];
+  const icons = { ...settings.shortcutIcons };
   const panel = document.createElement('fieldset');
   panel.className = 'shortcut-editor stack compact';
   const legend = document.createElement('legend');
   legend.textContent = 'Customize shortcuts';
   const hint = document.createElement('p');
   hint.className = 'hint';
-  hint.textContent = 'Checked shortcuts appear first. The rest stay under More times.';
+  hint.textContent = 'Check shortcuts to show them first. Click an icon to change it.';
   const list = document.createElement('div');
   list.className = 'shortcut-editor-list';
   const actions = document.createElement('div');
@@ -237,6 +243,35 @@ export function createShortcutEditor(
     form.querySelector('input')?.focus();
   }
 
+  function chooseIcon(key: ShortcutId, name: string, schedule?: CustomSchedule): void {
+    legend.textContent = 'Icon for ' + name;
+    const back = () => {
+      draw();
+      list.querySelector<HTMLButtonElement>(`button[data-icon-for="${CSS.escape(key)}"]`)?.focus();
+    };
+    const choices = document.createElement('div');
+    choices.className = 'icon-choices';
+    const choice = (title: string, glyph: ShortcutIconName, value?: ShortcutIconName) => {
+      const option = button(
+        title,
+        () => {
+          if (value) icons[key] = value;
+          else delete icons[key];
+          back();
+        },
+        'small',
+      );
+      option.prepend(shortcutIcon(glyph));
+      option.setAttribute('aria-pressed', String(icons[key] === value));
+      return option;
+    };
+    choices.append(choice('Automatic', iconForShortcut(key, undefined, schedule)));
+    for (const icon of shortcutIconNames) choices.append(choice(iconLabels[icon], icon, icon));
+    const cancel = button('Cancel', back);
+    panel.replaceChildren(legend, choices, cancel);
+    choices.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus();
+  }
+
   function draw(): void {
     legend.textContent = 'Customize shortcuts';
     list.replaceChildren();
@@ -256,19 +291,30 @@ export function createShortcutEditor(
       const label = document.createElement('label');
       label.className = 'check';
       label.append(checkbox, name);
-      row.append(label);
+      const item = custom.find((s) => s.id === key);
+      const glyph = iconForShortcut(key, icons, item?.schedule);
+      const iconButton = button(
+        '',
+        () => chooseIcon(key, name, item?.schedule),
+        'small change-icon',
+      );
+      iconButton.dataset.iconFor = key;
+      iconButton.setAttribute('aria-label', 'Change icon for ' + name);
+      iconButton.title = 'Change icon for ' + name + ' (' + iconLabels[glyph] + ')';
+      iconButton.append(shortcutIcon(glyph));
+      row.append(iconButton, label);
       checkbox.addEventListener('change', () => {
         if (checkbox.checked) pinned.push(key);
         else pinned.splice(index, 1);
         draw();
         restoreFocus(key);
       });
-      const item = custom.find((s) => s.id === key);
       if (item) {
         const editButton = button('Edit', () => edit(item));
         editButton.setAttribute('aria-label', `Edit ${name}`);
         const remove = button('Delete', () => {
           custom.splice(custom.indexOf(item), 1);
+          delete icons[key];
           if (index !== -1) pinned.splice(index, 1);
           draw();
           add.focus();
@@ -308,7 +354,11 @@ export function createShortcutEditor(
     async () => {
       panel.disabled = true;
       try {
-        await onSave({ popupShortcuts: [...pinned], customShortcuts: [...custom] });
+        await onSave({
+          popupShortcuts: [...pinned],
+          customShortcuts: [...custom],
+          shortcutIcons: { ...icons },
+        });
         onClose();
       } catch (error) {
         panel.disabled = false;

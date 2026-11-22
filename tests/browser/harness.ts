@@ -30,7 +30,7 @@ export class ExtensionHarness {
         ? []
         : this.desktop === 'wide'
           ? ['--screen-info={1600x1000}', '--window-size=1320,850']
-          : ['--screen-info={800x600}', '--window-size=756,560'];
+          : ['--screen-info={580x720}', '--window-size=550,660'];
     this.context = await chromium.launchPersistentContext(this.profile, {
       channel: 'chromium',
       ...(process.env.SNOOZER_BROWSER_EXECUTABLE

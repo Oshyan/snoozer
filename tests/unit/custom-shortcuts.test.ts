@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { defaultSettings, type CustomSchedule } from '../../src/core/model';
+import { defaultSettings, emptyState, type CustomSchedule } from '../../src/core/model';
+import { parseNativeRestore } from '../../src/core/migration';
 import { resolveCustomSchedule } from '../../src/core/recurrence';
 import { validateSettings } from '../../src/core/validation';
 
@@ -60,5 +61,31 @@ describe('user-defined shortcuts', () => {
       [{ ...custom, schedule: { kind: 'weekday', weekday: 7, time: '12:00' } }],
     ])
       expect(() => validateSettings({ ...valid, customShortcuts: list })).toThrow();
+  });
+  it('restores old archives and icon overrides, and rejects invalid icon assignments', () => {
+    const state = emptyState();
+    const restore = () =>
+      parseNativeRestore(JSON.stringify({ format: 'snoozer', version: 1, state }));
+    delete state.settings.shortcutIcons;
+    expect(restore().settings.shortcutIcons).toBeUndefined();
+    state.settings.customShortcuts = [
+      {
+        id: 'custom-reading',
+        name: 'Read',
+        schedule: { kind: 'delay', amount: 30, unit: 'minutes' },
+      },
+    ];
+    state.settings.shortcutIcons = { tomorrow: 'clock', 'custom-reading': 'book' };
+    expect(restore().settings.shortcutIcons).toEqual(state.settings.shortcutIcons);
+    for (const invalid of [
+      [],
+      { later: 'unknown' },
+      { 'custom-missing': 'clock' },
+      { tomorrow: {} },
+    ]) {
+      expect(() => validateSettings({ ...state.settings, shortcutIcons: invalid })).toThrow(
+        'Invalid shortcut icon',
+      );
+    }
   });
 });

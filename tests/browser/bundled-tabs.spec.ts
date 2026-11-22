@@ -106,3 +106,48 @@ test('popup saves selected tabs as one bundle regardless of display grouping and
   );
   expect((await app.state()).jobs).toEqual(before.filter((job) => job.id !== bundle.id));
 });
+
+for (const bundle of [false, true]) {
+  test(`Repeat last snoozes only highlighted tabs ${bundle ? 'as a window' : 'independently'}`, async ({
+    app,
+  }) => {
+    const previous = await app.captureWindow(['https://example.com/previous'], true);
+    const urls = ['first', 'keep', 'last'].map((part) => `https://example.com/selection/${part}`);
+    const popup = await app.context.newPage();
+    await popup.goto(`chrome-extension://${app.id}/popup.html`);
+    const sources = await popup.evaluate(async (urls) => {
+      const windowId = (await chrome.windows.getCurrent()).id!;
+      const tabs: chrome.tabs.Tab[] = [];
+      for (const url of urls) tabs.push(await chrome.tabs.create({ windowId, url, active: false }));
+      await chrome.tabs.highlight({ windowId, tabs: [tabs[0].index, tabs[2].index] });
+      return { windowId, keepId: tabs[1].id };
+    }, urls);
+    await app.waitForUrls(urls);
+    await popup.reload();
+    await popup.getByRole('combobox', { name: 'Tabs to snooze' }).selectOption('selected');
+    await popup
+      .getByLabel('Wake selected tabs together in a new window', { exact: true })
+      .setChecked(bundle);
+    await popup.getByRole('button', { name: 'Repeat last', exact: true }).click();
+    await expect(popup.getByRole('status')).toContainText('Last schedule applied');
+    const jobs = (await app.state()).jobs.filter((job) => job.id !== previous.id);
+    expect(jobs.map((job) => job.kind)).toEqual(bundle ? ['window'] : ['tab', 'tab']);
+    expect(jobs.flatMap((job) => job.members.map((member) => member.url))).toEqual([
+      urls[0],
+      urls[2],
+    ]);
+    for (const job of jobs) expect(job.recurrence).toEqual(previous.recurrence);
+    const selected = [urls[0], urls[2]];
+    expect((await app.tabs()).filter((tab) => selected.includes(tab.url!))).toHaveLength(0);
+    await app.command({ type: 'wake', ids: jobs.map((job) => job.id) });
+    await app.waitForUrls(selected);
+    const all = await app.tabs();
+    const restored = all
+      .filter((tab) => selected.includes(tab.url!))
+      .sort((a, b) => a.index - b.index);
+    expect(restored.map((tab) => tab.url)).toEqual(selected);
+    expect(new Set(restored.map((tab) => tab.windowId)).size).toBe(1);
+    expect(restored[0].windowId === sources.windowId).toBe(!bundle);
+    expect(all.find((tab) => tab.id === sources.keepId)?.url).toBe(urls[1]);
+  });
+}

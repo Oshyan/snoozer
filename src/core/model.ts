@@ -75,6 +75,22 @@ export const popupPresets = [
 ] as const;
 export type PopupPreset = (typeof popupPresets)[number][0];
 export type ShortcutId = PopupPreset | `custom-${string}`;
+export const shortcutIconNames = [
+  'clock',
+  'moon',
+  'sunrise',
+  'coffee',
+  'week',
+  'month',
+  'compass',
+  'repeat',
+  'bookmark',
+  'book',
+  'star',
+  'flag',
+] as const;
+export type ShortcutIconName = (typeof shortcutIconNames)[number];
+export type ShortcutIcons = Partial<Record<ShortcutId, ShortcutIconName>>;
 export type CustomSchedule =
   | { kind: 'delay'; amount: number; unit: 'minutes' | 'hours' | 'days' }
   | { kind: 'days-at'; days: number; time: string }
@@ -91,6 +107,7 @@ export const defaultPopupShortcuts: readonly PopupPreset[] = [
 export type Settings = {
   popupShortcuts?: ShortcutId[];
   customShortcuts?: CustomShortcut[];
+  shortcutIcons?: ShortcutIcons;
   morning: string;
   evening: string;
   laterHours: number;
@@ -135,6 +152,7 @@ export type State = {
 export const defaultSettings = (): Settings => ({
   popupShortcuts: [...defaultPopupShortcuts],
   customShortcuts: [],
+  shortcutIcons: {},
   morning: '09:00',
   evening: '19:00',
   laterHours: 3,
@@ -198,7 +216,8 @@ export type Command =
   | { type: 'capture'; request: CaptureRequest }
   | {
       type: 'repeat-last';
-      scope: 'tab' | 'window';
+      scope: CaptureRequest['scope'];
+      bundle?: boolean;
       windowId: number;
       tabId?: number;
       requestId: string;
@@ -218,7 +237,11 @@ export type Command =
   | {
       type: 'settings';
       patch: Partial<Settings>;
-      expectedShortcuts?: { customShortcuts: CustomShortcut[]; popupShortcuts: ShortcutId[] };
+      expectedShortcuts?: {
+        customShortcuts: CustomShortcut[];
+        popupShortcuts: ShortcutId[];
+        shortcutIcons?: ShortcutIcons;
+      };
     }
   | { type: 'export' }
   | { type: 'preview-import'; text: string }

@@ -511,15 +511,15 @@ div.job-meta {
 }
 body[data-view='popup'] {
   width: 100%;
-  max-width: 800px;
+  max-width: 580px;
   max-height: 600px;
   overflow: auto;
 }
 .popup {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 9px;
-  padding: 12px 14px;
+  gap: var(--space-sm);
+  padding: var(--space-md);
 }
 .popup .header {
   align-items: center;
@@ -537,22 +537,12 @@ body[data-view='popup'] {
   color: var(--ink);
   font-size: 0.87rem;
 }
-.scope,
 .quick-heading {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.scope select {
-  width: auto;
-  min-width: 130px;
-  padding: 5px 8px;
-  font-size: 0.9rem;
-}
-.quick-heading {
+  gap: var(--space-sm);
   border-top: 1px solid var(--line);
-  padding-top: 5px;
+  padding-top: var(--space-sm);
 }
 .quick-heading h2 {
   font-weight: 650;
@@ -564,15 +554,17 @@ body[data-view='popup'] {
 }
 .presets {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 5px;
+  grid-template-columns: repeat(auto-fill, minmax(min(126px, 100%), 1fr));
+  gap: 6px;
 }
 .preset {
   align-items: start;
   flex-direction: column;
-  gap: 1px;
+  justify-content: start;
+  gap: 2px;
   text-align: left;
-  padding: 5px 10px;
+  padding: 6px 9px;
+  overflow-wrap: anywhere;
   font-size: 0.92rem;
 }
 .preset small {
@@ -591,10 +583,6 @@ body[data-view='popup'] {
 }
 .popup .more-times summary {
   font-size: 0.85rem;
-}
-.popup > details:last-of-type {
-  border-top: 1px solid var(--line);
-  padding-top: 3px;
 }
 .shortcut-panel {
   padding: 8px;
@@ -758,36 +746,88 @@ body[data-view='popup'] {
   padding: var(--space-xs) 0;
 }
 
-.popup:has(> .custom-schedule[open]) > :is(.presets, .quick-heading, .more-times, .shortcut-panel) {
+.popup:has(.custom-schedule[open]) > :is(.presets, .quick-heading, .shortcut-panel),
+.popup-options:has(.custom-schedule[open]) .more-times,
+.popup:has(.shortcut-panel:not([hidden])) > :is(.presets, .popup-options) {
   display: none;
 }
 
 .capture-context,
-.popup-links {
+.popup-links,
+.preset-name,
+.popup-options {
   display: flex;
   align-items: center;
-  gap: 8px;
 }
 .capture-context {
-  justify-content: space-between;
+  gap: var(--space-md);
 }
-.capture-context .scope {
-  margin-inline-start: auto;
+.capture-context > select {
   flex: none;
+  width: auto;
+  padding: 4px 6px;
+  min-height: 30px;
+  font-size: 0.9rem;
 }
-.popup .scope button,
+.capture-context .tab-context {
+  min-width: 0;
+  line-height: 1.35;
+}
+.capture-context .check {
+  font-size: 0.85rem;
+}
+.popup .header {
+  gap: var(--space-sm);
+  align-items: center;
+  flex-wrap: wrap;
+}
+.popup-links {
+  gap: var(--space-xs);
+  flex-wrap: wrap;
+  margin-inline-start: auto;
+}
 .popup-links > * {
   white-space: nowrap;
 }
-.popup-links {
+.popup-links > :not(.primary) {
+  background: transparent;
+  border-color: transparent;
+  padding: 4px 6px;
+  font-size: 0.84rem;
+  min-height: 30px;
+}
+.popup-links > :not(.primary):hover {
+  background: var(--tint);
+}
+.popup-links > .repeat-last {
+  margin-inline-start: var(--space-xs);
+}
+.preset-name {
+  align-items: baseline;
+  gap: 6px;
+  line-height: 1.35;
+}
+.preset-name .shortcut-icon {
+  align-self: flex-start;
+  margin-top: 1px;
+  width: 15px;
+  height: 15px;
+  flex: none;
+  color: var(--accent);
+}
+.popup-options {
+  align-items: start;
   flex-wrap: wrap;
-  justify-content: flex-end;
+  column-gap: var(--space-lg);
+  border-top: 1px solid var(--line);
+  padding-top: var(--space-xs);
 }
-.popup .presets {
-  grid-template-columns: repeat(auto-fit, minmax(min(165px, 100%), 1fr));
+.popup-options > details[open] {
+  flex: 1 0 100%;
+  min-width: 0;
 }
-.popup .preset {
-  overflow-wrap: anywhere;
+.popup-options > details > summary {
+  font-size: 0.87rem;
 }
 .key-reference {
   border-block-end: 1px solid var(--line);
@@ -804,21 +844,12 @@ body[data-view='popup'] {
   text-align: end;
   font-weight: 600;
 }
-.popup:has(.shortcut-panel:not([hidden])) > :is(.presets, .more-times, .custom-schedule) {
-  display: none;
-}
-@media (max-width: 520px) {
-  .capture-context {
-    flex-direction: column;
-    align-items: stretch;
-  }
-  .capture-context .scope {
-    margin: 0;
-  }
-  .popup .header {
-    flex-wrap: wrap;
-  }
+@media (max-width: 480px) {
   .schedule-form .schedule-pair:has(select) {
     grid-template-columns: 1fr;
+  }
+  .capture-context {
+    align-items: flex-start;
+    gap: var(--space-sm);
   }
 }

@@ -1,4 +1,4 @@
-import { eligibleUrl, popupPresets } from './model';
+import { eligibleUrl, popupPresets, shortcutIconNames } from './model';
 import type { Job, State, Settings, LastSchedule } from './model';
 import {
   validateCustomSchedule,
@@ -58,6 +58,16 @@ export function validateSettings(v: unknown): asserts v is Settings {
       validateCustomSchedule(item.schedule);
       shortcutIds.add(item.id);
     }
+  }
+  if (v.shortcutIcons !== undefined) {
+    const allowed = new Set<string>(shortcutIconNames);
+    if (
+      !record(v.shortcutIcons) ||
+      Object.entries(v.shortcutIcons).some(
+        ([key, icon]) => !shortcutIds.has(key) || typeof icon !== 'string' || !allowed.has(icon),
+      )
+    )
+      fail('Invalid shortcut icon.');
   }
   if (v.popupShortcuts !== undefined) {
     const shortcuts = v.popupShortcuts;

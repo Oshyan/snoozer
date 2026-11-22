@@ -23,13 +23,14 @@ import {
   defaultPopupShortcuts,
   createShortcutEditor,
 } from './popup-shortcuts';
+import { iconForShortcut, shortcutIcon } from './shortcut-icons';
 import { groupMatchingSchedules } from './schedule-groups';
 
 const root = document.querySelector<HTMLDivElement>('#app')!;
 const popup = document.body.dataset.view === 'popup';
 // Give Chrome an intrinsic width before it measures the native action popup.
 if (popup && chrome.extension.getViews({ type: 'popup' }).includes(window)) {
-  const preferredWidth = Math.min(800, screen.availWidth);
+  const preferredWidth = Math.min(580, screen.availWidth);
   document.documentElement.style.width = preferredWidth + 'px';
   // Chrome can grant less space on a small screen or near a window edge.
   window.addEventListener('resize', () => {
@@ -602,14 +603,8 @@ async function renderPopup(): Promise<void> {
   );
   keyToggle.setAttribute('aria-controls', keyPanel.id);
   keyToggle.setAttribute('aria-expanded', 'false');
-  main.append(
-    group(
-      'header',
-      node('h1', 'Snoozer', 'wordmark'),
-      group('popup-links', keyToggle, settingsLink, manage),
-    ),
-    keyPanel,
-  );
+  const actions = group('popup-links', keyToggle, settingsLink, manage);
+  main.append(group('header', node('h1', 'Snoozer', 'wordmark'), actions), keyPanel);
   const context = node('p', active?.title ?? '', 'tab-context');
   context.title = context.textContent ?? '';
   const scopePicker = select(
@@ -621,16 +616,13 @@ async function renderPopup(): Promise<void> {
     scope,
   );
   scopePicker.setAttribute('aria-label', 'Tabs to snooze');
-  let repeatLastButton: HTMLButtonElement | undefined;
-  const controls = group('scope', scopePicker);
   scopePicker.addEventListener('change', () => {
     scope = scopePicker.value as typeof scope;
     bundle.label.hidden = scope !== 'selected';
     context.hidden = scope !== 'tab' || !active?.title;
-    if (repeatLastButton) repeatLastButton.disabled = scope === 'selected';
   });
   context.hidden = !active?.title;
-  main.append(group('capture-context', context, controls), bundle.label);
+  main.append(group('capture-context', scopePicker, context, bundle.label));
   const captureRequests = new Map<string, string>();
   const capture = async (
     wakeAt: number,
@@ -677,16 +669,17 @@ async function renderPopup(): Promise<void> {
   };
   if (state.lastSnooze) {
     const repeatRequestIds = new Map<string, string>();
-    repeatLastButton = button(
+    const repeatLastButton = button(
       'Repeat last',
       async () => {
-        if (scope === 'selected')
-          throw new Error('Choose This tab or Whole window to repeat the last schedule.');
-        const requestId = repeatRequestIds.get(scope) ?? crypto.randomUUID();
-        repeatRequestIds.set(scope, requestId);
+        const together = scope === 'selected' && bundle.input.checked;
+        const key = together ? 'selected-bundle' : scope;
+        const requestId = repeatRequestIds.get(key) ?? crypto.randomUUID();
+        repeatRequestIds.set(key, requestId);
         const result = await send({
           type: 'repeat-last',
           scope,
+          bundle: together,
           windowId,
           tabId: active?.id,
           requestId,
@@ -707,7 +700,7 @@ async function renderPopup(): Promise<void> {
           b.disabled = true;
         });
       },
-      'small capture-submit',
+      'small primary repeat-last capture-submit',
     );
     const last = state.lastSnooze;
     const custom = last.customSchedule;
@@ -725,7 +718,7 @@ async function renderPopup(): Promise<void> {
             ? recurrenceLabel(last.recurrence)
             : `About ${Math.round(last.delayMs / 60000)} minutes from now`;
     }
-    controls.append(repeatLastButton);
+    actions.append(repeatLastButton);
   }
   const choices = group('presets');
   const overflow = node('details', '', 'more-times');
@@ -750,8 +743,10 @@ async function renderPopup(): Promise<void> {
       const definition = definitions.get(key);
       let recurrence: Recurrence | undefined;
       let scheduledAt: number;
+      let label = title;
+      let preview = 'Unavailable';
       const b = button(
-        title,
+        '',
         async () =>
           capture(
             scheduledAt,
@@ -787,24 +782,31 @@ async function renderPopup(): Promise<void> {
           ...(displayZone !== deviceZone && { timeZoneName: 'short' }),
         }).format(scheduledAt);
         if (key === 'later')
-          b.textContent = `In ${state.settings.laterHours} ${state.settings.laterHours === 1 ? 'hour' : 'hours'}`;
-        if (key === 'tonight' && !sameDay) b.textContent = 'Tomorrow evening';
+          label = `In ${state.settings.laterHours} ${state.settings.laterHours === 1 ? 'hour' : 'hours'}`;
+        if (key === 'tonight' && !sameDay) label = 'Tomorrow evening';
         if (key === 'someday') {
           const first = state.settings.somedayDays;
           const last = state.settings.somedayMaxDays ?? first;
-          b.textContent =
+          label =
             first === last
               ? `In ${first} ${first === 1 ? 'day' : 'days'}`
               : `Random day (${first}–${last} days)`;
         }
-        titles.set(key, b.textContent || title);
         if (key === 'someday')
           b.title = `Someday: ${state.settings.somedayDays}–${state.settings.somedayMaxDays ?? state.settings.somedayDays} days from now`;
-        b.append(node('small', recurrence ? stamp + ' · Repeats' : stamp));
+        preview = recurrence ? stamp + ' · Repeats' : stamp;
       } catch {
         b.disabled = true;
-        b.append(node('small', 'Unavailable'));
       }
+      titles.set(key, label);
+      b.append(
+        group(
+          'preset-name',
+          shortcutIcon(iconForShortcut(key, state.settings.shortcutIcons, definition?.schedule)),
+          node('span', label),
+        ),
+        node('small', preview),
+      );
       cards.set(key, b);
     }
     const pinned: readonly ShortcutId[] = state.settings.popupShortcuts ?? defaultPopupShortcuts;
@@ -826,7 +828,7 @@ async function renderPopup(): Promise<void> {
     customize.focus();
   };
   const customize = button(
-    'Customize',
+    'Customize shortcuts',
     () => {
       if (!panel.hidden) return closeEditor();
       panel.hidden = false;
@@ -834,6 +836,7 @@ async function renderPopup(): Promise<void> {
       const expectedShortcuts = {
         popupShortcuts: [...(state.settings.popupShortcuts ?? defaultPopupShortcuts)],
         customShortcuts: state.settings.customShortcuts ?? [],
+        shortcutIcons: state.settings.shortcutIcons ?? {},
       };
       panel.replaceChildren(
         createShortcutEditor(
@@ -857,12 +860,7 @@ async function renderPopup(): Promise<void> {
   );
   customize.setAttribute('aria-label', 'Customize shortcuts');
   customize.setAttribute('aria-expanded', 'false');
-  main.append(
-    group('quick-heading', node('h2', 'Quick snooze'), customize),
-    panel,
-    choices,
-    overflow,
-  );
+  main.append(group('quick-heading', node('h2', 'Quick snooze'), customize), panel, choices);
   const custom = node('details', '', 'custom-schedule');
   custom.append(node('summary', 'Custom date or recurring snooze'));
   custom.addEventListener('toggle', () => {
@@ -882,7 +880,8 @@ async function renderPopup(): Promise<void> {
     });
     custom.append(form);
   });
-  main.append(custom);
+  overflow.name = custom.name = 'snooze-options';
+  main.append(group('popup-options', overflow, custom));
   const recovery = state.jobs.filter((j) => j.status === 'recovery').length;
   if (recovery) {
     const link = node('a', `${recovery} need recovery`);

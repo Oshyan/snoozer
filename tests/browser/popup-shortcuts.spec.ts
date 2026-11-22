@@ -78,6 +78,8 @@ test('a named custom delay can be created, reordered, used, edited, hidden and d
   await popup.getByLabel('Amount', { exact: true }).fill('17');
   await popup.getByRole('combobox', { name: 'Unit', exact: true }).selectOption('minutes');
   await popup.getByRole('button', { name: 'Add to shortcuts', exact: true }).click();
+  await popup.getByRole('button', { name: 'Change icon for Reading break', exact: true }).click();
+  await popup.getByRole('button', { name: 'Book', exact: true }).click();
   await popup.getByRole('button', { name: 'Move Reading break up', exact: true }).click();
   await save();
   const before = await app.state();
@@ -88,6 +90,7 @@ test('a named custom delay can be created, reordered, used, edited, hidden and d
   await popup.reload();
   const card = popup.getByRole('button', { name: /^Reading break/ });
   await expect(card).toBeVisible();
+  await expect(card.locator('.shortcut-icon')).toHaveAttribute('data-icon', 'book');
   const earliest = Date.now() - 3000;
   await card.click();
   await expect(popup.getByRole('status')).toContainText('Saved for');
@@ -113,6 +116,7 @@ test('a named custom delay can be created, reordered, used, edited, hidden and d
   await save();
   const after = await app.state();
   expect(after.settings.customShortcuts).toEqual([]);
+  expect(after.settings.shortcutIcons).not.toHaveProperty(item.id);
   expect(after.settings.popupShortcuts).not.toContain(item.id);
   expect(after.jobs.find((j) => j.id === job.id)).toEqual(job);
 });
@@ -185,4 +189,34 @@ test('named recurring shortcut creates a recurring snooze through the popup', as
     'title',
     /daily.*13:17/i,
   );
+});
+
+test('built-in shortcut icons support draft cancellation, saving and automatic defaults', async ({
+  app,
+}) => {
+  const popup = await app.context.newPage();
+  await popup.goto(`chrome-extension://${app.id}/popup.html`);
+  const customize = popup.getByRole('button', { name: 'Customize shortcuts' });
+  const iconButton = popup.getByRole('button', { name: 'Change icon for Tomorrow', exact: true });
+  const icon = popup.locator('[data-preset="tomorrow"] .shortcut-icon');
+  const save = popup.getByRole('button', { name: 'Save shortcuts' });
+  await expect(icon).toHaveAttribute('data-icon', 'sunrise');
+  await customize.click();
+  await iconButton.click();
+  await popup.getByRole('button', { name: 'Star', exact: true }).click();
+  await popup.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(icon).toHaveAttribute('data-icon', 'sunrise');
+  await customize.click();
+  await iconButton.click();
+  await popup.getByRole('button', { name: 'Coffee', exact: true }).click();
+  await save.click();
+  await expect(icon).toHaveAttribute('data-icon', 'coffee');
+  await popup.reload();
+  await expect(icon).toHaveAttribute('data-icon', 'coffee');
+  await customize.click();
+  await iconButton.click();
+  await popup.getByRole('button', { name: 'Automatic', exact: true }).click();
+  await save.click();
+  await expect(icon).toHaveAttribute('data-icon', 'sunrise');
+  expect((await app.state()).settings.shortcutIcons).toEqual({});
 });
