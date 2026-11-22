@@ -12,14 +12,11 @@ test('popup preset captures the originally active page through the real interfac
   );
   const popup = await app.context.newPage();
   await popup.goto(`chrome-extension://${app.id}/popup.html`);
-  const source = await popup.evaluate(async () => {
-    const window = await chrome.windows.getCurrent();
-    return chrome.tabs.create({
-      windowId: window.id,
-      url: 'https://example.com/popup-flow',
-      active: true,
-    });
-  });
+  const source = await app.context.newPage();
+  await source.goto('https://example.com/popup-flow');
+  await source.bringToFront();
+  const sourceTab = (await app.tabs()).find((tab) => tab.url === source.url() && tab.active);
+  expect(sourceTab?.id).toBeDefined();
   // Reload in the background so the popup captures the actual active web tab.
   await popup.reload();
   await expect(popup.getByRole('heading', { name: 'Snoozer' })).toBeVisible();
@@ -30,7 +27,7 @@ test('popup preset captures the originally active page through the real interfac
   );
   expect(job).toBeTruthy();
   expect(job!.wakeAt).toBeGreaterThan(Date.now());
-  expect((await app.tabs()).some((tab) => tab.id === source.id)).toBe(false);
+  expect((await app.tabs()).some((tab) => tab.id === sourceTab!.id)).toBe(false);
 });
 
 test('dashboard renders literal source text, readable controls and both themes', async ({
