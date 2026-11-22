@@ -136,6 +136,9 @@ export type LastSchedule = {
   wakeOnStartup?: boolean;
   startupRecurring?: boolean;
 };
+// Strings are the original destination-anchor cleanup records. Member entries
+// identify individual placeholders retired before any navigation was requested.
+export type CleanupEntry = string | { occurrenceId: string; memberId: string };
 export type State = {
   schema: 1;
   revision: number;
@@ -147,7 +150,7 @@ export type State = {
   requests: Record<string, string[]>;
   quarantine: { source: string; raw: unknown; reason: string }[];
   lastSnooze?: LastSchedule;
-  cleanup?: string[];
+  cleanup?: CleanupEntry[];
 };
 export const defaultSettings = (): Settings => ({
   popupShortcuts: [...defaultPopupShortcuts],

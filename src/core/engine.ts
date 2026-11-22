@@ -3,6 +3,7 @@ import {
   defaultSettings,
   defaultPopupShortcuts,
   type CaptureRequest,
+  type CleanupEntry,
   type Command,
   type Job,
   type Member,
@@ -348,6 +349,15 @@ export class Engine {
       case 'recover': {
         const j = s.jobs.find((j) => j.id === c.id);
         if (!j || j.status !== 'recovery') throw new Error('No recovery operation found');
+        if (j.occurrence && (c.action === 'complete' || c.action === 'retry')) {
+          // A navigated tab may still report its old placeholder URL. Only
+          // retire members whose journal proves navigation never started.
+          for (const member of j.occurrence.progress) {
+            if (member.phase === 'creating' || member.phase === 'created') {
+              (s.cleanup ??= []).push({ occurrenceId: j.occurrence.id, memberId: member.memberId });
+            }
+          }
+        }
         if (c.action === 'complete') {
           if (j.occurrence) await this.finalize(s, j);
           else {
@@ -357,12 +367,14 @@ export class Engine {
             await this.save(s);
           }
         } else if (c.action === 'retry') {
-          delete j.occurrence;
+          const interrupted = j.occurrence;
+          if (interrupted) (s.cleanup ??= []).push(interrupted.anchor);
           delete j.capture;
           delete j.error;
-          j.status = 'paused';
-          await this.save(s);
-          await this.beginWake(s, j, true);
+          // beginWake atomically replaces the old occurrence before opening a destination.
+          // Older occurrences without returnStatus use the same default as finalize.
+          j.status = interrupted ? (interrupted.returnStatus ?? 'scheduled') : 'paused';
+          await this.beginWake(s, j, interrupted?.consume ?? true);
         } else if (c.action === 'resume') {
           delete j.error;
           if (j.capture) {
@@ -784,9 +796,16 @@ export class Engine {
   private async cleanup(s: State) {
     if (!s.cleanup?.length) return;
     const tabs = await this.browser.tabs();
-    const resolved = new Set<string>();
-    for (const marker of s.cleanup.slice(0, 100)) {
-      const matches = tabs.filter((t) => t.url === marker || t.pendingUrl === marker);
+    const resolved = new Set<CleanupEntry>();
+    const markerBase = this.browser.marker('');
+    for (const entry of s.cleanup.slice(0, 100)) {
+      const marker =
+        typeof entry === 'string'
+          ? entry
+          : this.browser.marker(entry.occurrenceId + ':' + entry.memberId);
+      const matches = marker.startsWith(markerBase)
+        ? tabs.filter((tab) => (tab.pendingUrl || tab.url) === marker)
+        : [];
       let success = true;
       for (const tab of matches) {
         if (tab.id !== undefined)
@@ -796,7 +815,7 @@ export class Engine {
             success = false;
           }
       }
-      if (success) resolved.add(marker);
+      if (success) resolved.add(entry);
     }
     if (resolved.size) {
       s.cleanup = s.cleanup.filter((marker) => !resolved.has(marker));

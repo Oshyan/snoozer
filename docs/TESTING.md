@@ -66,6 +66,32 @@ In disposable browser profiles, the 5,000-member preview completed with queued r
 
 Worker tests call the real Chrome DevTools Protocol worker-stop command. Fault tests temporarily replace browser globals inside the isolated extension worker, without shipping a privileged testing interface. This proves specific boundaries, not every possible operating-system or browser crash.
 
+## Service worker recovery qualification ([issue #1](https://github.com/Oshyan/snoozer/issues/1))
+
+The qualification exercises the packaged extension in headless Chrome for Testing with the DevTools service worker stop command. Each case creates and removes a temporary profile. Observations come from actual Chrome windows, tabs, groups and alarms, plus Snoozer’s persisted schedules and wake history.
+
+| Worker stop                                                              | Expected recovery                                                                                      |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| While the window is snoozed                                              | Keep the schedule and members intact until the wake is due.                                            |
+| After saving the intent to restore, before creating the destination      | Show Recovery. After confirming no destination exists, an explicit fresh restoration opens one window. |
+| After Chrome creates the destination, before Snoozer records its ID      | Resume in the existing destination window.                                                             |
+| Between restoring the first and second members                           | Keep the first tab and open the remaining members in order.                                            |
+| After Chrome navigates the second member, before Snoozer records success | Recognize the existing tab by its recorded identity and continue.                                      |
+| After saving completion, before removing the destination placeholder     | Remove the placeholder and preserve the completed wake.                                                |
+
+The matrix runs every row for both one-time and daily recurring windows. Its four-tab fixture includes two identical URLs, one pinned tab, a collapsed named group and an active ungrouped tab. A separate control window includes the same URL. The assertions check exact windows, tab counts and order, pinning, active tab, group membership and metadata. A second worker stop and two queued reconciliation requests must leave the browser inventory, history and next scheduled occurrence identical.
+
+Two additional checks exercise behaviors that a window count alone can miss.
+
+- **Ambiguous destinations.** Duplicating a destination marker leaves the job visible in the Recovery dashboard. Continuing while both markers exist must preserve the job and tabs. Removing only the extra marker and continuing must finish once. Separate cases remove a destination or member marker and explicitly request a fresh restoration. Old placeholders must disappear, leaving one restored window and the original recurring schedule.
+- **Real recurring alarms.** Chrome delivers two consecutive due alarms for the same single-tab series. The first wake has an explicit deadline shortly before its hourly rule’s next minute boundary. The test stops the worker before each alarm and observes the new tab before sending another extension message. Each alarm must add one distinct tab and history entry. After the second, the same series must have one future wake exactly one hour later. Neither the clock nor the due times are changed between wakes.
+
+On 0.1.17, a fresh restoration after an interruption could leave a recurring series paused or skip its upcoming wake. A missing marker could also leave an extra window containing only an abandoned placeholder. The fix carries the original scheduling decision into the replacement operation and records exactly which unused placeholders may be closed. A tab whose navigation has started can temporarily still report its old placeholder URL.
+
+**Observed on November 21, 2026, with Snoozer 0.1.20 and Chrome for Testing 158.0.8127.36.** All 12 matrix combinations produced the expected outcome above on two consecutive passes (24/24). Each completed with exactly one new window, all four members in order, preserved pin and group properties, one wake-history entry and zero leftover placeholders. The two before-destination cases required the explicit retry described above. Every recurring window retained a single active series at the expected next time. All three ambiguity cases passed five times apiece (15/15). The real-alarm test observed two distinct tab IDs and two matching occurrence IDs across the two alarm deliveries, the expected following deadline, and no change after repeated reconciliation. Control tabs and windows retained their identities throughout.
+
+Scope covers a service worker stopping within the same browser session. An explicit request for a fresh copy after some pages have already opened can create additional copies by design. The dashboard asks the user to inspect the open windows before making that choice.
+
 ## Remaining qualification dimensions
 
 A passing suite is evidence for its named cases, not blanket certification. Additional coverage should explicitly include full OS sleep/wake, process kill at every member-navigation checkpoint, denied tab-group/pinning operations, low-disk behavior, extension update/rollback, large historical export files, and real interaction with assistive technologies. Never describe an authored but unexecuted case as passing.

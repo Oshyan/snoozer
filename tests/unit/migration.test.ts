@@ -279,7 +279,10 @@ describe('settings-relative legacy recurrence', () => {
 it('full backup restore archives cleanup intents rather than acting on old browser markers', async () => {
   const { parseNativeRestore } = await import('../../src/core/migration');
   const state = emptyState();
-  state.cleanup = ['chrome-extension://example/marker.html#old:anchor'];
+  state.cleanup = [
+    'chrome-extension://example/marker.html#old:anchor',
+    { occurrenceId: 'old', memberId: 'unfinished' },
+  ];
   const restored = parseNativeRestore(JSON.stringify({ format: 'snoozer', version: 1, state }));
   expect(restored.cleanup).toEqual([]);
   expect(restored.quarantine.at(-1)).toMatchObject({ raw: state.cleanup });

@@ -296,11 +296,13 @@ export function validateState(v: unknown): asserts v is State {
     v.cleanup !== undefined &&
     (!Array.isArray(v.cleanup) ||
       v.cleanup.length > 50000 ||
-      v.cleanup.some(
-        (url) =>
-          !marker(url) ||
-          !decodeURIComponent(new URL(String(url)).hash.slice(1)).endsWith(':anchor'),
-      ))
+      v.cleanup.some((entry) => {
+        if (record(entry)) return !id(entry.occurrenceId) || !id(entry.memberId);
+        return (
+          !marker(entry) ||
+          !decodeURIComponent(new URL(String(entry)).hash.slice(1)).endsWith(':anchor')
+        );
+      }))
   )
     fail('Invalid pending cleanup markers.');
   if (v.lastSnooze !== undefined) validateLastSchedule(v.lastSnooze);

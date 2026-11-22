@@ -173,6 +173,52 @@ describe('durable engine invariants', () => {
     await engine.dispatch({ type: 'import', text: changed });
     expect(store.state.jobs).toHaveLength(2);
   });
+  it.each(['scheduled', 'paused'] as const)(
+    'retrying an interrupted early wake keeps the %s series and its due time',
+    async (status) => {
+      const wakeAt = now + 3_600_000;
+      const series = job(1, {
+        status,
+        wakeAt,
+        recurrence: { frequency: 'daily', time: '09:00', timezone: 'UTC' },
+      });
+      const { engine, store, browser } = setup([series]);
+      browser.createFail = true;
+      await engine.dispatch({ type: 'wake', ids: [series.id] });
+      expect(store.state.jobs[0]).toMatchObject({
+        status: 'recovery',
+        occurrence: { consume: false, returnStatus: status },
+      });
+      browser.createFail = false;
+      expect((await engine.dispatch({ type: 'recover', id: series.id, action: 'retry' })).ok).toBe(
+        true,
+      );
+      expect(store.state.jobs).toHaveLength(1);
+      expect(store.state.jobs[0]).toMatchObject({ id: series.id, status, wakeAt });
+      expect(store.state.history).toHaveLength(1);
+      expect(browser.opens).toBe(1);
+    },
+  );
+  it('keeps the original recovery record if the replacement intent cannot be saved', async () => {
+    const series = job();
+    const { engine, store, browser } = setup([series]);
+    browser.createFail = true;
+    await engine.dispatch({ type: 'reconcile' });
+    const original = structuredClone(store.state.jobs[0]);
+    expect(original.status).toBe('recovery');
+    browser.createFail = false;
+    // Reject the replacement intent itself, regardless of any other writes.
+    const save = store.save.bind(store);
+    store.save = async (state) => {
+      if (state.jobs[0]?.status === 'restoring') throw new Error('replacement write failed');
+      await save(state);
+    };
+    expect((await engine.dispatch({ type: 'recover', id: series.id, action: 'retry' })).ok).toBe(
+      false,
+    );
+    expect(store.state.jobs[0]).toEqual(original);
+    expect(browser.items.size).toBe(0);
+  });
   it('never closes a tab if the initial save rejects', async () => {
     const { store, browser, engine } = setup();
     const tab = browser.add('https://example.com/one');
@@ -356,6 +402,54 @@ describe('durable engine invariants', () => {
     await new Engine(store, browser, () => now).dispatch({ type: 'reconcile' });
     expect(browser.opens).toBe(1);
     expect(store.state.jobs[0].status).toBe('recovery');
+  });
+  it('manual completion preserves a navigating tab that still shows its old marker', async () => {
+    const { store, browser, engine } = setup([job()]);
+    const saved = store.state.jobs[0];
+    const anchor = browser.marker('operation:anchor');
+    const marker = browser.marker('operation:' + saved.members[0].id);
+    const anchorId = browser.add(anchor);
+    const navigatingId = browser.add(marker);
+    saved.status = 'recovery';
+    saved.occurrence = {
+      id: 'operation',
+      scheduledAt: saved.wakeAt,
+      consume: true,
+      session: browser.sessionId,
+      phase: 'restoring',
+      anchor,
+      anchorId,
+      windowId: 1,
+      progress: [
+        { memberId: saved.members[0].id, phase: 'navigating', marker, tabId: navigatingId },
+      ],
+    };
+    expect((await engine.dispatch({ type: 'recover', id: saved.id, action: 'complete' })).ok).toBe(
+      true,
+    );
+    expect(browser.closed).toEqual([anchorId]);
+    expect(browser.items.has(navigatingId)).toBe(true);
+    expect(store.state.cleanup).toEqual([]);
+  });
+  it('retiring an occurrence cleans only its own placeholders', async () => {
+    const { store, browser, engine } = setup();
+    const anchor = browser.marker('retired:anchor');
+    store.state.cleanup = [
+      anchor,
+      { occurrenceId: 'retired', memberId: 'member' },
+      { occurrenceId: 'retired', memberId: 'navigating' },
+    ];
+    const oldAnchor = browser.add(anchor);
+    const oldMember = browser.add(browser.marker('retired:member'));
+    const otherOccurrence = browser.add(browser.marker('retired-another:member'));
+    const foreign = browser.add('chrome-extension://other/marker.html#retired%3Amember');
+    const acknowledged = browser.add(browser.marker('retired:done'));
+    const leaving = browser.add(browser.marker('retired:navigating'));
+    browser.items.get(leaving)!.pendingUrl = 'https://example.com/new-page';
+    expect((await engine.dispatch({ type: 'reconcile' })).ok).toBe(true);
+    expect(browser.closed).toEqual([oldAnchor, oldMember]);
+    expect([...browser.items.keys()]).toEqual([otherOccurrence, foreign, acknowledged, leaving]);
+    expect(store.state.cleanup).toEqual([]);
   });
   it('cleans committed anchor markers on later activation', async () => {
     const { store, browser, engine } = setup([job()]);
