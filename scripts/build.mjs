@@ -4,6 +4,7 @@ const pkg = JSON.parse(await readFile('package.json', 'utf8'));
 await rm('dist', { recursive: true, force: true });
 await mkdir('dist', { recursive: true });
 await cp('public', 'dist', { recursive: true });
+await cp('LICENSE', 'dist/LICENSE');
 await build({
   entryPoints: {
     background: 'src/background.ts',
