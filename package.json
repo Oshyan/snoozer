@@ -1,6 +1,6 @@
 {
   "name": "snoozer",
-  "version": "0.1.13",
+  "version": "0.1.16",
   "private": true,
   "type": "module",
   "description": "Local-first reliable tab and window snoozing",

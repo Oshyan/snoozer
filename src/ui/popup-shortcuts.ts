@@ -1,91 +1,314 @@
-import { popupPresets, type PopupPreset } from '../core/model';
+import {
+  defaultPopupShortcuts,
+  popupPresets,
+  type CustomSchedule,
+  type CustomShortcut,
+  type Recurrence,
+  type Settings,
+  type ShortcutId,
+} from '../core/model';
+import { resolveCustomSchedule, resolveTimezone } from '../core/recurrence';
+
 export { defaultPopupShortcuts, popupPresets } from '../core/model';
 
+type RecurringEditor = (rule?: Recurrence) => { element: HTMLElement; read: () => Recurrence };
+const weekdayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+function button(text: string, fn: () => void, className = 'small quiet'): HTMLButtonElement {
+  const element = document.createElement('button');
+  element.type = 'button';
+  element.textContent = text;
+  element.className = className;
+  element.addEventListener('click', fn);
+  return element;
+}
+
+function field(text: string, control: HTMLElement): HTMLLabelElement {
+  const label = document.createElement('label');
+  label.append(text, control);
+  return label;
+}
+
+function select(choices: readonly (readonly [string, string])[], value: string): HTMLSelectElement {
+  const element = document.createElement('select');
+  for (const [key, text] of choices) element.add(new Option(text, key));
+  element.value = value;
+  return element;
+}
+
+function input(type: string, value: string): HTMLInputElement {
+  const element = document.createElement('input');
+  element.type = type;
+  element.value = value;
+  element.required = true;
+  return element;
+}
+
+function customForm(
+  previous: CustomShortcut | undefined,
+  settings: Settings,
+  recurringEditor: RecurringEditor,
+  onApply: (result: CustomShortcut) => void,
+  onCancel: () => void,
+): HTMLFormElement {
+  const form = document.createElement('form');
+  form.className = 'shortcut-fields';
+  const rule = previous?.schedule;
+  const name = input('text', previous?.name ?? '');
+  name.maxLength = 80;
+  name.placeholder = 'e.g. After lunch';
+  const kind = select(
+    [
+      ['delay', 'After a delay'],
+      ['days-at', 'In days at a time'],
+      ['weekday', 'Next weekday'],
+      ['recurring', 'Recurring'],
+    ],
+    rule?.kind ?? 'delay',
+  );
+  const amount = input('number', String(rule?.kind === 'delay' ? rule.amount : 30));
+  amount.min = '1';
+  amount.step = '1';
+  const unit = select(
+    [
+      ['minutes', 'Minutes'],
+      ['hours', 'Hours'],
+      ['days', 'Days'],
+    ],
+    rule?.kind === 'delay' ? rule.unit : 'minutes',
+  );
+  const days = input('number', String(rule?.kind === 'days-at' ? rule.days : 1));
+  days.min = '0';
+  days.max = '3650';
+  days.step = '1';
+  const weekday = select(
+    weekdayNames.map((day, i) => [String(i), day]),
+    String(rule?.kind === 'weekday' ? rule.weekday : 1),
+  );
+  const clock = input(
+    'time',
+    rule?.kind === 'days-at' || rule?.kind === 'weekday' ? rule.time : settings.morning,
+  );
+  const timing = document.createElement('div');
+  timing.className = 'shortcut-timing';
+  const preview = document.createElement('output');
+  preview.className = 'hint shortcut-wake';
+  const notice = document.createElement('p');
+  notice.className = 'shortcut-error';
+  notice.setAttribute('role', 'alert');
+  let recurrence: ReturnType<RecurringEditor> | undefined;
+  const read = (): CustomSchedule => {
+    switch (kind.value) {
+      case 'days-at':
+        return { kind: 'days-at', days: days.valueAsNumber, time: clock.value };
+      case 'weekday':
+        return { kind: 'weekday', weekday: Number(weekday.value), time: clock.value };
+      case 'recurring':
+        return { kind: 'recurring', rule: recurrence!.read() };
+      default:
+        return {
+          kind: 'delay',
+          amount: amount.valueAsNumber,
+          unit: unit.value as 'minutes' | 'hours' | 'days',
+        };
+    }
+  };
+  const showTime = () => {
+    notice.textContent = '';
+    // The shared recurrence editor includes its own next occurrence preview.
+    preview.hidden = kind.value === 'recurring';
+    if (preview.hidden) return;
+    try {
+      const { wakeAt } = resolveCustomSchedule(read(), settings);
+      const format = new Intl.DateTimeFormat(undefined, {
+        timeZone: resolveTimezone(settings.timezone),
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+      });
+      preview.textContent = 'If used now: ' + format.format(wakeAt);
+    } catch {
+      preview.textContent = '';
+    }
+  };
+  const drawTiming = () => {
+    timing.classList.toggle('shortcut-recurrence', kind.value === 'recurring');
+    switch (kind.value) {
+      case 'days-at':
+        timing.replaceChildren(field('Days from now', days), field('Wake time', clock));
+        break;
+      case 'weekday':
+        timing.replaceChildren(field('Weekday', weekday), field('Wake time', clock));
+        break;
+      case 'recurring':
+        recurrence ??= recurringEditor(rule?.kind === 'recurring' ? rule.rule : undefined);
+        timing.replaceChildren(recurrence.element);
+        break;
+      default:
+        timing.replaceChildren(field('Amount', amount), field('Unit', unit));
+    }
+    showTime();
+  };
+  const submit = document.createElement('button');
+  submit.type = 'submit';
+  submit.className = 'small primary';
+  submit.textContent = previous ? 'Apply changes' : 'Add to shortcuts';
+  const actions = document.createElement('div');
+  actions.className = 'row';
+  actions.append(submit, button('Cancel', onCancel));
+  form.append(
+    field('Shortcut name', name),
+    field('Schedule type', kind),
+    timing,
+    preview,
+    notice,
+    actions,
+  );
+  kind.addEventListener('change', drawTiming);
+  form.addEventListener('input', showTime);
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    try {
+      const title = name.value.trim();
+      if (!title) {
+        name.focus();
+        throw new Error('Enter a shortcut name.');
+      }
+      const schedule = read();
+      resolveCustomSchedule(schedule, settings);
+      onApply({ id: previous?.id ?? `custom-${crypto.randomUUID()}`, name: title, schedule });
+    } catch (error) {
+      notice.textContent = error instanceof Error ? error.message : 'Check the shortcut schedule.';
+    }
+  });
+  drawTiming();
+  return form;
+}
+
 export function createShortcutEditor(
-  current: readonly PopupPreset[],
-  onSave: (next: PopupPreset[]) => Promise<void>,
+  settings: Settings,
+  onSave: (patch: Pick<Settings, 'customShortcuts' | 'popupShortcuts'>) => Promise<void>,
   onClose: () => void,
   onError: (message: string) => void,
-  titles?: ReadonlyMap<PopupPreset, string>,
+  titles: ReadonlyMap<string, string> | undefined,
+  recurringEditor: RecurringEditor,
 ): HTMLElement {
-  const draft = [...current];
-  const labels = new Map(popupPresets);
+  const pinned = [...(settings.popupShortcuts ?? defaultPopupShortcuts)];
+  const custom = [...(settings.customShortcuts ?? [])];
   const panel = document.createElement('fieldset');
   panel.className = 'shortcut-editor stack compact';
   const legend = document.createElement('legend');
   legend.textContent = 'Customize shortcuts';
   const hint = document.createElement('p');
   hint.className = 'hint';
-  hint.textContent = 'Choose the shortcuts shown first. The rest stay under More times.';
+  hint.textContent = 'Checked shortcuts appear first. The rest stay under More times.';
   const list = document.createElement('div');
   list.className = 'shortcut-editor-list';
   const actions = document.createElement('div');
   actions.className = 'row';
-  panel.append(legend, hint, list, actions);
+  const restoreFocus = (key: ShortcutId) =>
+    list.querySelector<HTMLInputElement>(`input[data-key="${CSS.escape(key)}"]`)?.focus();
 
-  function action(text: string, fn: () => void, className = 'small quiet'): HTMLButtonElement {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.textContent = text;
-    button.className = className;
-    button.addEventListener('click', fn);
-    return button;
+  function edit(previous?: CustomShortcut): void {
+    legend.textContent = previous ? 'Edit shortcut' : 'New shortcut';
+    const finish = () => {
+      draw();
+      if (previous) restoreFocus(previous.id);
+      else add.focus();
+    };
+    const form = customForm(
+      previous,
+      settings,
+      recurringEditor,
+      (item) => {
+        if (previous) custom.splice(custom.indexOf(previous), 1, item);
+        else {
+          custom.push(item);
+          pinned.push(item.id);
+        }
+        draw();
+        restoreFocus(item.id);
+      },
+      finish,
+    );
+    panel.replaceChildren(legend, form);
+    form.querySelector('input')?.focus();
   }
 
   function draw(): void {
+    legend.textContent = 'Customize shortcuts';
     list.replaceChildren();
-    const hidden = popupPresets.map(([id]) => id).filter((id) => !draft.includes(id));
-    for (const key of [...draft, ...hidden]) {
-      const name = titles?.get(key) ?? labels.get(key)!;
-      const index = draft.indexOf(key);
+    const labels = new Map<ShortcutId, string>(
+      popupPresets.map(([id, label]) => [id, titles?.get(id) ?? label]),
+    );
+    for (const item of custom) labels.set(item.id, item.name);
+    for (const key of [...pinned, ...[...labels.keys()].filter((id) => !pinned.includes(id))]) {
+      const name = labels.get(key)!;
+      const index = pinned.indexOf(key);
       const row = document.createElement('div');
-      row.className = 'row shortcut-editor-row';
-      const label = document.createElement('label');
-      label.className = 'check grow';
+      row.className = 'shortcut-editor-row';
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
       checkbox.checked = index !== -1;
       checkbox.dataset.key = key;
+      const label = document.createElement('label');
+      label.className = 'check';
       label.append(checkbox, name);
       row.append(label);
       checkbox.addEventListener('change', () => {
-        if (checkbox.checked) draft.push(key);
-        else draft.splice(index, 1);
+        if (checkbox.checked) pinned.push(key);
+        else pinned.splice(index, 1);
         draw();
-        list.querySelector<HTMLInputElement>(`input[data-key="${key}"]`)?.focus();
+        restoreFocus(key);
       });
+      const item = custom.find((s) => s.id === key);
+      if (item) {
+        const editButton = button('Edit', () => edit(item));
+        editButton.setAttribute('aria-label', `Edit ${name}`);
+        const remove = button('Delete', () => {
+          custom.splice(custom.indexOf(item), 1);
+          if (index !== -1) pinned.splice(index, 1);
+          draw();
+          add.focus();
+        });
+        remove.setAttribute('aria-label', `Delete ${name}`);
+        row.append(editButton, remove);
+      }
       if (index !== -1) {
         for (const step of [-1, 1]) {
           const direction = step < 0 ? 'up' : 'down';
-          const order = action(step < 0 ? '↑' : '↓', () => {
+          const order = button(step < 0 ? '↑' : '↓', () => {
             const target = index + step;
-            [draft[index], draft[target]] = [draft[target], draft[index]];
+            [pinned[index], pinned[target]] = [pinned[target], pinned[index]];
             draw();
             const same = list.querySelector<HTMLButtonElement>(
-              `button[data-key="${key}"][data-direction="${direction}"]`,
+              `button[data-key="${CSS.escape(key)}"][data-direction="${direction}"]`,
             );
             if (same && !same.disabled) same.focus();
-            else list.querySelector<HTMLInputElement>(`input[data-key="${key}"]`)?.focus();
+            else restoreFocus(key);
           });
           order.dataset.key = key;
           order.dataset.direction = direction;
           order.title = `Move ${name} ${direction}`;
           order.setAttribute('aria-label', order.title);
-          order.disabled = index + step < 0 || index + step >= draft.length;
+          order.disabled = index + step < 0 || index + step >= pinned.length;
           row.append(order);
         }
       }
       list.append(row);
     }
+    add.disabled = custom.length >= 64;
+    panel.replaceChildren(legend, hint, add, list, actions);
   }
-
-  draw();
-  const save = action(
+  const add = button('Add shortcut', () => edit(), 'small shortcut-add');
+  const save = button(
     'Save shortcuts',
     async () => {
       panel.disabled = true;
       try {
-        await onSave([...draft]);
+        await onSave({ popupShortcuts: [...pinned], customShortcuts: [...custom] });
         onClose();
       } catch (error) {
         panel.disabled = false;
@@ -94,6 +317,7 @@ export function createShortcutEditor(
     },
     'small primary',
   );
-  actions.append(save, action('Cancel', onClose));
+  actions.append(save, button('Cancel', onClose));
+  draw();
   return panel;
 }

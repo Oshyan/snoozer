@@ -16,18 +16,33 @@ export class ExtensionHarness {
   context!: BrowserContext;
   page!: Page;
   id = '';
-  constructor(readonly profile: string) {}
+  constructor(
+    readonly profile: string,
+    readonly desktop: 'default' | 'wide' | 'narrow' = 'default',
+  ) {}
 
   async launch(): Promise<void> {
     const extensionPath = resolve('dist');
+    // The constrained-display test needs a reproducible physical work area even on a wide monitor.
+    const headless = this.desktop === 'narrow' || process.env.SNOOZER_HEADED !== '1';
+    const screenArgs =
+      !headless || this.desktop === 'default'
+        ? []
+        : this.desktop === 'wide'
+          ? ['--screen-info={1600x1000}', '--window-size=1320,850']
+          : ['--screen-info={800x600}', '--window-size=756,560'];
     this.context = await chromium.launchPersistentContext(this.profile, {
       channel: 'chromium',
       ...(process.env.SNOOZER_BROWSER_EXECUTABLE
         ? { executablePath: process.env.SNOOZER_BROWSER_EXECUTABLE }
         : {}),
-      headless: true,
+      headless,
       viewport: null,
-      args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`],
+      args: [
+        ...screenArgs,
+        `--disable-extensions-except=${extensionPath}`,
+        `--load-extension=${extensionPath}`,
+      ],
     });
     await this.context.route('https://example.com/**', (route) =>
       route.fulfill({
@@ -189,10 +204,11 @@ export function syntheticJob(index: number, overrides: Partial<Job> = {}): Job {
   };
 }
 
-export const test = base.extend<{ app: ExtensionHarness }>({
-  app: async ({}, use, testInfo) => {
+export const test = base.extend<{ app: ExtensionHarness; desktop: 'default' | 'wide' | 'narrow' }>({
+  desktop: ['default', { option: true }],
+  app: async ({ desktop }, use, testInfo) => {
     const profile = await mkdtemp(join(tmpdir(), 'snoozer-browser-test-'));
-    const app = new ExtensionHarness(profile);
+    const app = new ExtensionHarness(profile, desktop);
     try {
       await app.launch();
       await testInfo.attach('browser-version', {

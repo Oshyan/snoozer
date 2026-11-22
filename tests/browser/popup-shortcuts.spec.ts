@@ -58,3 +58,131 @@ test('customizing shortcut visibility and order survives reopening and cancellin
   await expect(popup.locator('[data-preset="someday"]')).toBeHidden();
   expect((await app.state()).settings.popupShortcuts).toEqual(saved);
 });
+
+test('a named custom delay can be created, reordered, used, edited, hidden and deleted', async ({
+  app,
+}) => {
+  const popup = await app.context.newPage();
+  const source = await app.context.newPage();
+  await source.goto('https://example.com/custom-delay');
+  await source.bringToFront();
+  await popup.goto(`chrome-extension://${app.id}/popup.html`);
+  const customize = popup.getByRole('button', { name: 'Customize shortcuts' });
+  const save = async () => {
+    await popup.getByRole('button', { name: 'Save shortcuts' }).click();
+    await expect(popup.getByRole('button', { name: 'Save shortcuts' })).toBeHidden();
+  };
+  await customize.click();
+  await popup.getByRole('button', { name: 'Add shortcut', exact: true }).click();
+  await popup.getByLabel('Shortcut name', { exact: true }).fill('Reading break');
+  await popup.getByLabel('Amount', { exact: true }).fill('17');
+  await popup.getByRole('combobox', { name: 'Unit', exact: true }).selectOption('minutes');
+  await popup.getByRole('button', { name: 'Add to shortcuts', exact: true }).click();
+  await popup.getByRole('button', { name: 'Move Reading break up', exact: true }).click();
+  await save();
+  const before = await app.state();
+  const item = before.settings.customShortcuts!.find((s) => s.name === 'Reading break')!;
+  expect(before.settings.popupShortcuts!.indexOf(item.id)).toBe(
+    before.settings.popupShortcuts!.length - 2,
+  );
+  await popup.reload();
+  const card = popup.getByRole('button', { name: /^Reading break/ });
+  await expect(card).toBeVisible();
+  const earliest = Date.now() - 3000;
+  await card.click();
+  await expect(popup.getByRole('status')).toContainText('Saved for');
+  const job = (await app.state()).jobs.find(
+    (j) => j.members[0]?.url === 'https://example.com/custom-delay',
+  )!;
+  expect(job.wakeAt).toBeGreaterThanOrEqual(earliest + 17 * 60000);
+  expect(job.wakeAt).toBeLessThanOrEqual(Date.now() + 17 * 60000);
+  await popup.reload();
+  await customize.click();
+  await popup.getByRole('button', { name: 'Edit Reading break', exact: true }).click();
+  await popup.getByLabel('Shortcut name', { exact: true }).fill('Afternoon reading');
+  await popup.getByRole('button', { name: 'Apply changes', exact: true }).click();
+  await popup.getByRole('checkbox', { name: 'Afternoon reading', exact: true }).uncheck();
+  await save();
+  await popup.reload();
+  const edited = popup.getByRole('button', { name: /^Afternoon reading/ });
+  await expect(edited).toBeHidden();
+  await popup.getByText('More times', { exact: true }).click();
+  await expect(edited).toBeVisible();
+  await customize.click();
+  await popup.getByRole('button', { name: 'Delete Afternoon reading', exact: true }).click();
+  await save();
+  const after = await app.state();
+  expect(after.settings.customShortcuts).toEqual([]);
+  expect(after.settings.popupShortcuts).not.toContain(item.id);
+  expect(after.jobs.find((j) => j.id === job.id)).toEqual(job);
+});
+
+test('popup links to its Settings and shows the keyboard assignments reported by Chrome', async ({
+  app,
+}) => {
+  const popup = await app.context.newPage();
+  await popup.goto(`chrome-extension://${app.id}/popup.html`);
+  await expect(popup.getByRole('link', { name: 'Settings', exact: true })).toHaveAttribute(
+    'href',
+    `chrome-extension://${app.id}/dashboard.html#settings`,
+  );
+  await popup.getByRole('button', { name: 'Keyboard shortcuts', exact: true }).click();
+  const commands = await popup.evaluate(() => chrome.commands.getAll());
+  const reference = popup.getByRole('region', { name: 'Keyboard shortcuts' });
+  for (const command of commands) {
+    const name =
+      command.name === '_execute_action' ? 'Open Snoozer' : command.description || command.name;
+    const definition = reference.locator('dt').filter({ hasText: name });
+    await expect(definition.locator('xpath=following-sibling::dd[1]')).toHaveText(
+      command.shortcut || 'Unassigned',
+    );
+  }
+  await popup.getByText('Edit keyboard shortcuts', { exact: true }).click();
+  await expect
+    .poll(async () => (await app.tabs()).some((t) => t.url === 'chrome://extensions/shortcuts'))
+    .toBe(true);
+});
+
+test('named recurring shortcut creates a recurring snooze through the popup', async ({ app }) => {
+  const popup = await app.context.newPage();
+  const source = await app.context.newPage();
+  await source.goto('https://example.com/daily-reading');
+  await source.bringToFront();
+  await popup.goto(`chrome-extension://${app.id}/popup.html`);
+  await popup.getByRole('button', { name: 'Customize shortcuts' }).click();
+  await popup.getByRole('button', { name: 'Add shortcut', exact: true }).click();
+  await popup.getByLabel('Shortcut name', { exact: true }).fill('Daily reading');
+  await popup
+    .getByRole('combobox', { name: 'Schedule type', exact: true })
+    .selectOption('recurring');
+  const fields = popup.locator('form.shortcut-fields');
+  await fields.getByRole('combobox', { name: 'Time zone', exact: true }).selectOption('Asia/Tokyo');
+  await fields.getByRole('combobox', { name: 'Pattern', exact: true }).selectOption('daily');
+  await fields.getByLabel('Time', { exact: true }).fill('13:17');
+  await popup.getByRole('button', { name: 'Add to shortcuts', exact: true }).click();
+  await popup.getByRole('button', { name: 'Save shortcuts', exact: true }).click();
+  await expect(popup.getByRole('button', { name: 'Save shortcuts', exact: true })).toBeHidden();
+  await popup.reload();
+  await popup.getByRole('button', { name: /^Daily reading/ }).click();
+  await expect(popup.getByRole('status')).toContainText('Saved for');
+  const job = (await app.state()).jobs.find(
+    (j) => j.members[0]?.url === 'https://example.com/daily-reading',
+  )!;
+  expect(job.recurrence).toMatchObject({
+    frequency: 'daily',
+    time: '13:17',
+    timezone: 'Asia/Tokyo',
+  });
+  expect(
+    new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Tokyo',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(job.wakeAt),
+  ).toBe('13:17');
+  await popup.reload();
+  await expect(popup.getByRole('button', { name: 'Repeat last', exact: true })).toHaveAttribute(
+    'title',
+    /daily.*13:17/i,
+  );
+});

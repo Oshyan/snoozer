@@ -1,5 +1,5 @@
 import { Temporal } from '@js-temporal/polyfill';
-import type { Recurrence, Settings } from './model';
+import type { CustomSchedule, Recurrence, Settings } from './model';
 
 export const resolveTimezone = (zone: string): string =>
   zone === 'local' ? Intl.DateTimeFormat().resolvedOptions().timeZone : zone;
@@ -236,4 +236,57 @@ export function presetTime(
     default:
       throw new Error('Unknown snooze preset.');
   }
+}
+
+const delayMinutes = { minutes: 1, hours: 60, days: 1440 } as const;
+
+export function validateCustomSchedule(value: unknown): asserts value is CustomSchedule {
+  if (!object(value)) throw new Error('Choose a shortcut schedule.');
+  switch (value.kind) {
+    case 'delay': {
+      const unit = value.unit;
+      if (unit !== 'minutes' && unit !== 'hours' && unit !== 'days')
+        throw new Error('Choose a delay in minutes, hours, or days.');
+      if (!integer(value.amount, 1, (3650 * 1440) / delayMinutes[unit]))
+        throw new Error('Choose a positive whole delay of at most 3650 days.');
+      break;
+    }
+    case 'days-at':
+      if (!integer(value.days, 0, 3650)) throw new Error('Choose between 0 and 3650 days.');
+      validateTime(value.time);
+      break;
+    case 'weekday':
+      if (!integer(value.weekday, 0, 6)) throw new Error('Choose a weekday.');
+      validateTime(value.time);
+      break;
+    case 'recurring':
+      validateRecurrence(value.rule);
+      break;
+    default:
+      throw new Error('Unsupported shortcut schedule.');
+  }
+}
+
+export function resolveCustomSchedule(
+  schedule: CustomSchedule,
+  settings: Settings,
+  now = Date.now(),
+): { wakeAt: number; recurrence?: Recurrence } {
+  validateCustomSchedule(schedule);
+  if (schedule.kind === 'delay')
+    return { wakeAt: now + schedule.amount * delayMinutes[schedule.unit] * 60000 };
+  if (schedule.kind === 'recurring') {
+    const wakeAt = nextOccurrence(schedule.rule, now, settings);
+    if (wakeAt === null) throw new Error('This shortcut has no future occurrence.');
+    return { wakeAt, recurrence: schedule.rule };
+  }
+  const zone = settings.timezone;
+  const today = Temporal.Instant.fromEpochMilliseconds(now)
+    .toZonedDateTimeISO(resolveTimezone(zone))
+    .toPlainDate();
+  const offset =
+    schedule.kind === 'days-at' ? schedule.days : (schedule.weekday - today.dayOfWeek + 7) % 7;
+  const at = (days: number) => wallTime(today.add({ days }).toString(), schedule.time, zone);
+  const candidate = at(offset);
+  return { wakeAt: candidate > now ? candidate : at(schedule.kind === 'weekday' ? 7 : 1) };
 }

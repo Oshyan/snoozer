@@ -1,6 +1,8 @@
 import { Temporal } from '@js-temporal/polyfill';
 import type {
   Command,
+  CustomSchedule,
+  ShortcutId,
   ImportPreview,
   Job,
   Member,
@@ -9,7 +11,12 @@ import type {
   Settings,
   State,
 } from '../core/model';
-import { nextOccurrence, presetTime, resolveTimezone } from '../core/recurrence';
+import {
+  nextOccurrence,
+  presetTime,
+  resolveCustomSchedule,
+  resolveTimezone,
+} from '../core/recurrence';
 import { formatScheduledTime, formatTimezone } from './time-format';
 import {
   popupPresets as presets,
@@ -20,6 +27,16 @@ import { groupMatchingSchedules } from './schedule-groups';
 
 const root = document.querySelector<HTMLDivElement>('#app')!;
 const popup = document.body.dataset.view === 'popup';
+// Give Chrome an intrinsic width before it measures the native action popup.
+if (popup && chrome.extension.getViews({ type: 'popup' }).includes(window)) {
+  const preferredWidth = Math.min(800, screen.availWidth);
+  document.documentElement.style.width = preferredWidth + 'px';
+  // Chrome can grant less space on a small screen or near a window edge.
+  window.addEventListener('resize', () => {
+    if (window.innerWidth > 0)
+      document.documentElement.style.width = Math.min(preferredWidth, window.innerWidth) + 'px';
+  });
+}
 const status = document.createElement('div');
 status.className = 'status';
 status.setAttribute('role', 'status');
@@ -248,7 +265,10 @@ function timezonePicker(value: string): HTMLSelectElement {
   );
 }
 
-function scheduleForm(initial?: Job): {
+function scheduleForm(
+  initial?: Job,
+  template?: { rule?: Recurrence },
+): {
   element: HTMLDivElement;
   read: () => {
     wakeAt: number;
@@ -257,6 +277,7 @@ function scheduleForm(initial?: Job): {
     startupRecurring: boolean;
   };
 } {
+  const rule = template?.rule ?? initial?.recurrence;
   const trigger = select(
     [
       ['calendar', 'On a date'],
@@ -269,7 +290,7 @@ function scheduleForm(initial?: Job): {
         : 'startup'
       : 'calendar',
   );
-  const zone = timezonePicker(initial?.recurrence?.timezone ?? state.settings.timezone);
+  const zone = timezonePicker(rule?.timezone ?? state.settings.timezone);
   const originalZone = zone.value;
   const originalWhen = localValue(
     initial?.wakeAt ?? presetTime('tomorrow', state.settings),
@@ -279,7 +300,7 @@ function scheduleForm(initial?: Job): {
   const clock = input('time', originalWhen.slice(11));
   date.required = clock.required = true;
   const wallTime = () => `${date.value}T${clock.value}`;
-  const repeat = checkbox('Repeat this snooze', Boolean(initial?.recurrence));
+  const repeat = checkbox('Repeat this snooze', Boolean(rule || template));
   const frequency = select(
     [
       ['hourly', 'Hourly'],
@@ -289,9 +310,9 @@ function scheduleForm(initial?: Job): {
       ['yearly', 'Yearly'],
       ['interval', 'Every number of days'],
     ],
-    initial?.recurrence?.frequency ?? 'daily',
+    rule?.frequency ?? 'daily',
   );
-  const time = input('time', initial?.recurrence?.time ?? clock.value);
+  const time = input('time', rule?.time ?? clock.value);
   time.required = true;
   const timeSource = select(
     [
@@ -299,22 +320,16 @@ function scheduleForm(initial?: Job): {
       ['morning', 'Follow morning default'],
       ['evening', 'Follow evening default'],
     ],
-    initial?.recurrence?.timeSource ?? 'custom',
+    rule?.timeSource ?? 'custom',
   );
   const timeSourceField = label('Recurring time', timeSource);
-  const minute = input(
-    'number',
-    String(Number((initial?.recurrence?.time ?? '00:00').split(':')[1])),
-  );
+  const minute = input('number', String(Number((rule?.time ?? '00:00').split(':')[1])));
   minute.min = '0';
   minute.max = '59';
-  const day = input('number', String(initial?.recurrence?.day ?? 1));
+  const day = input('number', String(rule?.day ?? 1));
   day.min = '1';
   day.max = '31';
-  const dates = input(
-    'text',
-    (initial?.recurrence?.days ?? [initial?.recurrence?.day ?? 1]).join(', '),
-  );
+  const dates = input('text', (rule?.days ?? [rule?.day ?? 1]).join(', '));
   dates.placeholder = '1, 15, 31';
   const month = select(
     Array.from(
@@ -325,21 +340,20 @@ function scheduleForm(initial?: Job): {
           new Intl.DateTimeFormat(undefined, { month: 'long' }).format(new Date(2024, i, 1)),
         ] as [string, string],
     ),
-    String(initial?.recurrence?.month ?? 1),
+    String(rule?.month ?? 1),
   );
-  const interval = input('number', String(initial?.recurrence?.intervalDays ?? 2));
+  const interval = input('number', String(rule?.intervalDays ?? 2));
   interval.min = '1';
   interval.max = '3650';
   const anchor = input(
     'date',
-    initial?.recurrence?.anchorDate ??
-      Temporal.Now.plainDateISO(resolveTimezone(zone.value)).toString(),
+    rule?.anchorDate ?? Temporal.Now.plainDateISO(resolveTimezone(zone.value)).toString(),
   );
-  const until = input('date', initial?.recurrence?.until ?? '');
-  const importedCutoff = initial?.recurrence?.untilInstant;
+  const until = input('date', rule?.until ?? '');
+  const importedCutoff = rule?.untilInstant;
   const keepCutoff = checkbox('Keep imported exact cutoff', true);
   const days = weekdays.map((name, index) =>
-    checkbox(name, initial?.recurrence?.weekdays?.includes(index) ?? (index >= 1 && index <= 5)),
+    checkbox(name, rule?.weekdays?.includes(index) ?? (index >= 1 && index <= 5)),
   );
   const daySet = node('fieldset');
   daySet.append(
@@ -417,7 +431,8 @@ function scheduleForm(initial?: Job): {
   const update = (): void => {
     fields.hidden = !repeat.input.checked || trigger.value !== 'calendar';
     const startup = trigger.value !== 'calendar';
-    repeat.label.hidden = zoneField.hidden = startup;
+    repeat.label.hidden = startup || Boolean(template);
+    zoneField.hidden = startup;
     calendar.hidden = startup || (!initial && repeat.input.checked);
     date.disabled = clock.disabled = calendar.hidden;
     daySet.hidden = frequency.value !== 'weekly';
@@ -496,7 +511,7 @@ function scheduleForm(initial?: Job): {
   );
   const zoneField = label('Time zone', zone);
   // Carry the chosen clock time into a newly enabled recurrence.
-  let recurrenceInitialized = Boolean(initial?.recurrence);
+  let recurrenceInitialized = Boolean(rule || template);
   repeat.input.addEventListener('input', () => {
     if (repeat.input.checked && !recurrenceInitialized && clock.value) {
       time.value = clock.value;
@@ -507,7 +522,7 @@ function scheduleForm(initial?: Job): {
   const element = group(
     'stack compact schedule-form',
     calendar,
-    group('schedule-pair', label('Wake trigger', trigger), zoneField),
+    template ? zoneField : group('schedule-pair', label('Wake trigger', trigger), zoneField),
     repeat.label,
     fields,
     preview,
@@ -551,7 +566,50 @@ async function renderPopup(): Promise<void> {
   manage.href = chrome.runtime.getURL('dashboard.html');
   manage.target = '_blank';
   manage.rel = 'noopener';
-  main.append(group('header', node('h1', 'Snoozer', 'wordmark'), manage));
+  const settingsLink = node('a', 'Settings', 'button small');
+  settingsLink.href = chrome.runtime.getURL('dashboard.html#settings');
+  settingsLink.target = '_blank';
+  settingsLink.rel = 'noopener';
+  const keyPanel = node('section', '', 'key-reference');
+  keyPanel.hidden = true;
+  keyPanel.id = 'keyboard-reference';
+  keyPanel.setAttribute('aria-label', 'Keyboard shortcuts');
+  const keyToggle = button(
+    'Keyboard shortcuts',
+    async () => {
+      keyPanel.hidden = !keyPanel.hidden;
+      keyToggle.setAttribute('aria-expanded', String(!keyPanel.hidden));
+      if (keyPanel.hidden) return;
+      const commands = await chrome.commands.getAll();
+      const list = node('dl');
+      for (const command of commands) {
+        const name =
+          command.name === '_execute_action'
+            ? 'Open Snoozer'
+            : command.description || command.name || '';
+        list.append(node('dt', name), node('dd', command.shortcut || 'Unassigned'));
+      }
+      const edit = button(
+        'Edit keyboard shortcuts',
+        async () => {
+          await chrome.tabs.create({ url: 'chrome://extensions/shortcuts' });
+        },
+        'small',
+      );
+      keyPanel.replaceChildren(list, edit);
+    },
+    'small',
+  );
+  keyToggle.setAttribute('aria-controls', keyPanel.id);
+  keyToggle.setAttribute('aria-expanded', 'false');
+  main.append(
+    group(
+      'header',
+      node('h1', 'Snoozer', 'wordmark'),
+      group('popup-links', keyToggle, settingsLink, manage),
+    ),
+    keyPanel,
+  );
   const context = node('p', active?.title ?? '', 'tab-context');
   context.title = context.textContent ?? '';
   const scopePicker = select(
@@ -572,7 +630,7 @@ async function renderPopup(): Promise<void> {
     if (repeatLastButton) repeatLastButton.disabled = scope === 'selected';
   });
   context.hidden = !active?.title;
-  main.append(context, controls, bundle.label);
+  main.append(group('capture-context', context, controls), bundle.label);
   const captureRequests = new Map<string, string>();
   const capture = async (
     wakeAt: number,
@@ -580,6 +638,7 @@ async function renderPopup(): Promise<void> {
     wakeOnStartup = false,
     startupRecurring = false,
     preset?: string,
+    customSchedule?: CustomSchedule,
   ): Promise<void> => {
     if (wakeAt <= Date.now()) throw new Error('Choose a wake time in the future.');
     const request = {
@@ -592,6 +651,7 @@ async function renderPopup(): Promise<void> {
       wakeOnStartup,
       startupRecurring,
       ...(preset ? { preset } : {}),
+      ...(customSchedule ? { customSchedule } : {}),
     };
     const key = JSON.stringify(request);
     const requestId = captureRequests.get(key) ?? crypto.randomUUID();
@@ -650,13 +710,21 @@ async function renderPopup(): Promise<void> {
       'small capture-submit',
     );
     const last = state.lastSnooze;
-    repeatLastButton.title = last.preset
-      ? (presets.find((p) => p[0] === last.preset)?.[1] ?? last.preset)
-      : last.wakeOnStartup
-        ? 'Next browser startup'
-        : last.recurrence
-          ? recurrenceLabel(last.recurrence)
-          : `About ${Math.round(last.delayMs / 60000)} minutes from now`;
+    const custom = last.customSchedule;
+    if (custom?.kind === 'recurring') {
+      repeatLastButton.title = recurrenceLabel(custom.rule);
+    } else if (custom) {
+      const next = resolveCustomSchedule(custom, state.settings).wakeAt;
+      repeatLastButton.title = formatTime(next);
+    } else {
+      repeatLastButton.title = last.preset
+        ? (presets.find((p) => p[0] === last.preset)?.[1] ?? last.preset)
+        : last.wakeOnStartup
+          ? 'Next browser startup'
+          : last.recurrence
+            ? recurrenceLabel(last.recurrence)
+            : `About ${Math.round(last.delayMs / 60000)} minutes from now`;
+    }
     controls.append(repeatLastButton);
   }
   const choices = group('presets');
@@ -664,60 +732,86 @@ async function renderPopup(): Promise<void> {
   const additional = group('presets');
   overflow.append(node('summary', 'More times'), additional);
   const cards = new Map<string, HTMLButtonElement>();
-  const titles = new Map<(typeof presets)[number][0], string>();
-  const zone = resolveTimezone(state.settings.timezone);
-  const deviceZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const now = Date.now();
-  const today = Temporal.Instant.fromEpochMilliseconds(now).toZonedDateTimeISO(zone).toPlainDate();
-  for (const [key, title] of presets) {
-    let scheduledAt: number;
-    const b = button(
-      title,
-      async () => capture(scheduledAt, undefined, false, false, key),
-      'preset',
-    );
-    b.dataset.preset = key;
-    try {
-      scheduledAt = presetTime(key, state.settings, now);
-      const date = Temporal.Instant.fromEpochMilliseconds(scheduledAt)
-        .toZonedDateTimeISO(zone)
-        .toPlainDate();
-      const sameDay = today.equals(date);
-      const stamp = new Intl.DateTimeFormat(undefined, {
-        timeZone: zone,
-        hour: 'numeric',
-        minute: '2-digit',
-        ...(!sameDay && { month: 'short', day: 'numeric' }),
-        ...(date.year !== today.year && { year: 'numeric' }),
-        ...(zone !== deviceZone && { timeZoneName: 'short' }),
-      }).format(scheduledAt);
-      if (key === 'later')
-        b.textContent = `In ${state.settings.laterHours} ${state.settings.laterHours === 1 ? 'hour' : 'hours'}`;
-      if (key === 'tonight' && !sameDay) b.textContent = 'Tomorrow evening';
-      if (key === 'someday') {
-        const first = state.settings.somedayDays;
-        const last = state.settings.somedayMaxDays ?? first;
-        b.textContent =
-          first === last
-            ? `In ${first} ${first === 1 ? 'day' : 'days'}`
-            : `Random day (${first}–${last} days)`;
-      }
-      titles.set(key, b.textContent || title);
-      if (key === 'someday')
-        b.title = `Someday: ${state.settings.somedayDays}–${state.settings.somedayMaxDays ?? state.settings.somedayDays} days from now`;
-      b.append(node('small', stamp));
-    } catch {
-      b.disabled = true;
-      b.append(node('small', 'Unavailable'));
-    }
-    cards.set(key, b);
-  }
+  const titles = new Map<ShortcutId, string>();
   const drawChoices = () => {
-    const pinned = state.settings.popupShortcuts ?? defaultPopupShortcuts;
+    cards.clear();
+    titles.clear();
+    const zone = resolveTimezone(state.settings.timezone);
+    const deviceZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const now = Date.now();
+    const definitions = new Map(
+      (state.settings.customShortcuts ?? []).map((item) => [item.id as ShortcutId, item]),
+    );
+    const all: ReadonlyArray<readonly [ShortcutId, string]> = [
+      ...presets,
+      ...Array.from(definitions.values(), (item) => [item.id, item.name] as const),
+    ];
+    for (const [key, title] of all) {
+      const definition = definitions.get(key);
+      let recurrence: Recurrence | undefined;
+      let scheduledAt: number;
+      const b = button(
+        title,
+        async () =>
+          capture(
+            scheduledAt,
+            recurrence,
+            false,
+            false,
+            definition ? undefined : key,
+            definition?.schedule,
+          ),
+        'preset',
+      );
+      b.dataset.preset = key;
+      try {
+        if (definition) {
+          const result = resolveCustomSchedule(definition.schedule, state.settings, now);
+          scheduledAt = result.wakeAt;
+          recurrence = result.recurrence;
+        } else scheduledAt = presetTime(key, state.settings, now);
+        const displayZone = recurrence ? resolveTimezone(recurrence.timezone) : zone;
+        const today = Temporal.Instant.fromEpochMilliseconds(now)
+          .toZonedDateTimeISO(displayZone)
+          .toPlainDate();
+        const date = Temporal.Instant.fromEpochMilliseconds(scheduledAt)
+          .toZonedDateTimeISO(displayZone)
+          .toPlainDate();
+        const sameDay = today.equals(date);
+        const stamp = new Intl.DateTimeFormat(undefined, {
+          timeZone: displayZone,
+          hour: 'numeric',
+          minute: '2-digit',
+          ...(!sameDay && { month: 'short', day: 'numeric' }),
+          ...(date.year !== today.year && { year: 'numeric' }),
+          ...(displayZone !== deviceZone && { timeZoneName: 'short' }),
+        }).format(scheduledAt);
+        if (key === 'later')
+          b.textContent = `In ${state.settings.laterHours} ${state.settings.laterHours === 1 ? 'hour' : 'hours'}`;
+        if (key === 'tonight' && !sameDay) b.textContent = 'Tomorrow evening';
+        if (key === 'someday') {
+          const first = state.settings.somedayDays;
+          const last = state.settings.somedayMaxDays ?? first;
+          b.textContent =
+            first === last
+              ? `In ${first} ${first === 1 ? 'day' : 'days'}`
+              : `Random day (${first}–${last} days)`;
+        }
+        titles.set(key, b.textContent || title);
+        if (key === 'someday')
+          b.title = `Someday: ${state.settings.somedayDays}–${state.settings.somedayMaxDays ?? state.settings.somedayDays} days from now`;
+        b.append(node('small', recurrence ? stamp + ' · Repeats' : stamp));
+      } catch {
+        b.disabled = true;
+        b.append(node('small', 'Unavailable'));
+      }
+      cards.set(key, b);
+    }
+    const pinned: readonly ShortcutId[] = state.settings.popupShortcuts ?? defaultPopupShortcuts;
     choices.replaceChildren(...pinned.map((key) => cards.get(key)!));
     choices.hidden = !pinned.length;
     additional.replaceChildren(
-      ...presets.filter(([key]) => !pinned.includes(key)).map(([key]) => cards.get(key)!),
+      ...all.filter(([key]) => !pinned.includes(key)).map(([key]) => cards.get(key)!),
     );
     overflow.hidden = !additional.childElementCount;
     if (!pinned.length) overflow.open = true;
@@ -737,16 +831,24 @@ async function renderPopup(): Promise<void> {
       if (!panel.hidden) return closeEditor();
       panel.hidden = false;
       customize.setAttribute('aria-expanded', 'true');
+      const expectedShortcuts = {
+        popupShortcuts: [...(state.settings.popupShortcuts ?? defaultPopupShortcuts)],
+        customShortcuts: state.settings.customShortcuts ?? [],
+      };
       panel.replaceChildren(
         createShortcutEditor(
-          state.settings.popupShortcuts ?? defaultPopupShortcuts,
-          async (next) => {
-            await send({ type: 'settings', patch: { popupShortcuts: next } });
+          state.settings,
+          async (patch) => {
+            await send({ type: 'settings', patch, expectedShortcuts });
             drawChoices();
           },
           closeEditor,
           (message) => feedback(message, true),
           titles,
+          (rule) => {
+            const form = scheduleForm(undefined, { rule });
+            return { element: form.element, read: () => form.read().recurrence! };
+          },
         ),
       );
       panel.querySelector<HTMLElement>('input,button')?.focus();

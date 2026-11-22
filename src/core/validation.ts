@@ -1,6 +1,11 @@
 import { eligibleUrl, popupPresets } from './model';
 import type { Job, State, Settings, LastSchedule } from './model';
-import { validateRecurrence, validateTime, validateTimezone } from './recurrence';
+import {
+  validateCustomSchedule,
+  validateRecurrence,
+  validateTime,
+  validateTimezone,
+} from './recurrence';
 export const MAX_JOB_MEMBERS = 5000;
 function fail(message: string): never {
   throw new Error(message);
@@ -36,13 +41,31 @@ export function validateSettings(v: unknown): asserts v is Settings {
   validateTimezone(v.timezone);
   if (v.groupMatchingSchedules !== undefined && !bool(v.groupMatchingSchedules))
     fail('Invalid schedule grouping preference.');
+  const shortcutIds = new Set<string>(popupPresets.map(([id]) => id));
+  if (v.customShortcuts !== undefined) {
+    if (!Array.isArray(v.customShortcuts) || v.customShortcuts.length > 64)
+      fail('Choose at most 64 custom shortcuts.');
+    for (const item of v.customShortcuts) {
+      if (
+        !record(item) ||
+        !str(item.id, 80) ||
+        !/^custom-[a-zA-Z0-9_-]+$/.test(item.id) ||
+        shortcutIds.has(item.id)
+      )
+        fail('Invalid or repeated custom shortcut ID.');
+      if (!str(item.name, 80) || !item.name || item.name !== item.name.trim())
+        fail('Give the shortcut a name of up to 80 characters.');
+      validateCustomSchedule(item.schedule);
+      shortcutIds.add(item.id);
+    }
+  }
   if (v.popupShortcuts !== undefined) {
     const shortcuts = v.popupShortcuts;
     if (
       !Array.isArray(shortcuts) ||
-      shortcuts.length > popupPresets.length ||
+      shortcuts.length > shortcutIds.size ||
       new Set(shortcuts).size !== shortcuts.length ||
-      !Array.from(shortcuts).every((id) => popupPresets.some(([key]) => key === id))
+      !Array.from(shortcuts).every((id) => shortcutIds.has(id))
     )
       fail('Invalid popup shortcuts.');
   }
@@ -230,6 +253,11 @@ export function validateLastSchedule(v: unknown): asserts v is LastSchedule {
     ].includes(String(v.preset))
   )
     fail('Invalid last snooze preset.');
+  if (v.customSchedule !== undefined) {
+    validateCustomSchedule(v.customSchedule);
+    if (v.preset !== undefined || v.recurrence !== undefined || v.wakeOnStartup)
+      fail('Conflicting last snooze schedules.');
+  }
   if (v.recurrence !== undefined) validateRecurrence(v.recurrence);
   if (
     (v.wakeOnStartup !== undefined && !bool(v.wakeOnStartup)) ||

@@ -543,3 +543,66 @@ describe('durable command identities and repeat-last schedules', () => {
     expect(browser.opens).toBe(1);
   });
 });
+
+it('repeats the saved custom clock rule after its shortcut was removed, and rejects stale edits', async () => {
+  const store = new Memory();
+  const browser = new FakeBrowser();
+  let clock = Date.parse('2030-01-01T08:00:00Z');
+  const engine = new Engine(store, browser, () => clock);
+  const schedule = { kind: 'days-at', days: 0, time: '10:00' } as const;
+  const shortcut = { id: 'custom-clock', name: 'At ten', schedule } as const;
+  expect(
+    (
+      await engine.dispatch({
+        type: 'settings',
+        patch: { timezone: 'UTC', customShortcuts: [shortcut], popupShortcuts: ['custom-clock'] },
+      })
+    ).ok,
+  ).toBe(true);
+  const request = capture(browser.add('https://example.com/first')).request;
+  expect(
+    (
+      await engine.dispatch({
+        type: 'capture',
+        request: {
+          ...request,
+          wakeAt: Date.parse('2030-01-01T10:00:00Z'),
+          customSchedule: schedule,
+        },
+      })
+    ).ok,
+  ).toBe(true);
+  const expectedShortcuts = { customShortcuts: [shortcut], popupShortcuts: [shortcut.id] };
+  expect(
+    (
+      await engine.dispatch({
+        type: 'settings',
+        expectedShortcuts,
+        patch: { customShortcuts: [], popupShortcuts: [] },
+      })
+    ).ok,
+  ).toBe(true);
+  expect(
+    (
+      await engine.dispatch({
+        type: 'settings',
+        expectedShortcuts,
+        patch: { customShortcuts: [shortcut], popupShortcuts: ['custom-clock'] },
+      })
+    ).ok,
+  ).toBe(false);
+  clock = Date.parse('2030-01-03T11:00:00Z');
+  expect(
+    (
+      await engine.dispatch({
+        type: 'repeat-last',
+        scope: 'tab',
+        windowId: 1,
+        tabId: browser.add('https://example.com/second'),
+        requestId: 'repeat-custom',
+      })
+    ).ok,
+  ).toBe(true);
+  expect(store.state.jobs.at(-1)?.wakeAt).toBe(Date.parse('2030-01-04T10:00:00Z'));
+  expect(store.state.lastSnooze?.customSchedule).toEqual(schedule);
+});

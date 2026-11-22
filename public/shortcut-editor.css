@@ -1,0 +1,58 @@
+.shortcut-editor {
+  min-width: 0;
+}
+.shortcut-editor .shortcut-add {
+  justify-self: start;
+}
+.shortcut-editor-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
+  gap: 2px 16px;
+}
+.shortcut-editor-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  border-bottom: 1px solid var(--line);
+}
+.shortcut-editor-row label {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.shortcut-editor-row button.small {
+  min-height: 28px;
+  padding-inline: 6px;
+}
+.shortcut-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.shortcut-fields > :not(label) {
+  grid-column: 1 / -1;
+}
+.shortcut-fields label {
+  min-width: 0;
+}
+.shortcut-timing {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.shortcut-timing.shortcut-recurrence {
+  display: block;
+}
+.shortcut-error {
+  color: var(--danger);
+}
+.shortcut-error:empty,
+.shortcut-wake:empty {
+  display: none;
+}
+@media (max-width: 390px) {
+  .shortcut-fields {
+    grid-template-columns: 1fr;
+  }
+}

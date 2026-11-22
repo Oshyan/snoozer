@@ -74,6 +74,13 @@ export const popupPresets = [
   ['someday', 'Someday'],
 ] as const;
 export type PopupPreset = (typeof popupPresets)[number][0];
+export type ShortcutId = PopupPreset | `custom-${string}`;
+export type CustomSchedule =
+  | { kind: 'delay'; amount: number; unit: 'minutes' | 'hours' | 'days' }
+  | { kind: 'days-at'; days: number; time: string }
+  | { kind: 'weekday'; weekday: number; time: string }
+  | { kind: 'recurring'; rule: Recurrence };
+export type CustomShortcut = { id: `custom-${string}`; name: string; schedule: CustomSchedule };
 export const defaultPopupShortcuts: readonly PopupPreset[] = [
   'later',
   'tomorrow',
@@ -82,7 +89,8 @@ export const defaultPopupShortcuts: readonly PopupPreset[] = [
 ];
 
 export type Settings = {
-  popupShortcuts?: PopupPreset[];
+  popupShortcuts?: ShortcutId[];
+  customShortcuts?: CustomShortcut[];
   morning: string;
   evening: string;
   laterHours: number;
@@ -105,6 +113,7 @@ export type Settings = {
 };
 export type LastSchedule = {
   preset?: string;
+  customSchedule?: CustomSchedule;
   delayMs: number;
   recurrence?: Recurrence;
   wakeOnStartup?: boolean;
@@ -125,6 +134,7 @@ export type State = {
 };
 export const defaultSettings = (): Settings => ({
   popupShortcuts: [...defaultPopupShortcuts],
+  customShortcuts: [],
   morning: '09:00',
   evening: '19:00',
   laterHours: 3,
@@ -180,6 +190,7 @@ export type CaptureRequest = {
   startupRecurring?: boolean;
   requestId: string;
   preset?: string;
+  customSchedule?: CustomSchedule;
 };
 export type Command =
   | { type: 'state' }
@@ -204,7 +215,11 @@ export type Command =
       > & { recurrence?: Recurrence | null };
     }
   | { type: 'resnooze'; id: string; wakeAt: number }
-  | { type: 'settings'; patch: Partial<Settings> }
+  | {
+      type: 'settings';
+      patch: Partial<Settings>;
+      expectedShortcuts?: { customShortcuts: CustomShortcut[]; popupShortcuts: ShortcutId[] };
+    }
   | { type: 'export' }
   | { type: 'preview-import'; text: string }
   | { type: 'import'; text: string; allowDuplicates?: boolean }

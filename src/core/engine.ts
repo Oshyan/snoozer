@@ -1,6 +1,7 @@
 import {
   eligibleUrl,
   defaultSettings,
+  defaultPopupShortcuts,
   type CaptureRequest,
   type Command,
   type Job,
@@ -8,7 +9,13 @@ import {
   type Response,
   type State,
 } from './model';
-import { nextOccurrence, presetTime, validateRecurrence } from './recurrence';
+import {
+  nextOccurrence,
+  presetTime,
+  validateRecurrence,
+  validateCustomSchedule,
+  resolveCustomSchedule,
+} from './recurrence';
 import { findImportConflicts, parseImport, parseNativeRestore } from './migration';
 import { validateJob, validateState } from './validation';
 import type { Store } from '../platform/store';
@@ -159,13 +166,15 @@ export class Engine {
       case 'repeat-last': {
         const previous = s.lastSnooze;
         if (!previous) throw new Error('No previous snooze schedule is available.');
-        const wakeAt = previous.wakeOnStartup
-          ? this.now() + 60000
-          : previous.recurrence
-            ? nextOccurrence(previous.recurrence, this.now(), s.settings)
-            : previous.preset
-              ? presetTime(previous.preset, s.settings, this.now())
-              : this.now() + previous.delayMs;
+        const wakeAt = previous.customSchedule
+          ? resolveCustomSchedule(previous.customSchedule, s.settings, this.now()).wakeAt
+          : previous.wakeOnStartup
+            ? this.now() + 60000
+            : previous.recurrence
+              ? nextOccurrence(previous.recurrence, this.now(), s.settings)
+              : previous.preset
+                ? presetTime(previous.preset, s.settings, this.now())
+                : this.now() + previous.delayMs;
         if (wakeAt === null)
           throw new Error('The previous recurrence has ended. Choose a new schedule.');
         data = await this.capture(s, {
@@ -174,6 +183,7 @@ export class Engine {
           tabId: c.tabId,
           requestId: c.requestId,
           wakeAt,
+          ...(previous.customSchedule ? { customSchedule: previous.customSchedule } : {}),
           ...(previous.recurrence ? { recurrence: previous.recurrence } : {}),
           ...(previous.preset ? { preset: previous.preset } : {}),
           wakeOnStartup: previous.wakeOnStartup,
@@ -313,6 +323,18 @@ export class Engine {
         break;
       }
       case 'settings': {
+        const original = c.expectedShortcuts;
+        if (
+          original &&
+          (JSON.stringify(original.popupShortcuts) !==
+            JSON.stringify(s.settings.popupShortcuts ?? defaultPopupShortcuts) ||
+            JSON.stringify(original.customShortcuts) !==
+              JSON.stringify(s.settings.customShortcuts ?? []))
+        ) {
+          throw new Error(
+            'Shortcuts changed in another window. Reopen the editor to use the latest list.',
+          );
+        }
         const known = Object.keys(defaultSettings());
         if (Object.keys(c.patch).some((k) => !known.includes(k)))
           throw new Error('Unknown setting');
@@ -412,6 +434,15 @@ export class Engine {
       throw new Error('Invalid request identity');
     if (Object.hasOwn(s.requests, r.requestId))
       return { ids: s.requests[r.requestId], excluded: 0 };
+    if (r.customSchedule !== undefined) {
+      validateCustomSchedule(r.customSchedule);
+      if (r.preset || r.wakeOnStartup || r.startupRecurring)
+        throw new Error('Conflicting shortcut schedule.');
+      r = {
+        ...r,
+        recurrence: r.customSchedule.kind === 'recurring' ? r.customSchedule.rule : undefined,
+      };
+    }
     if (r.recurrence) validateRecurrence(r.recurrence);
     const window = await this.browser.window(r.windowId);
     if (window.incognito || window.type !== 'normal')
@@ -500,7 +531,11 @@ export class Engine {
     s.lastSnooze = {
       delayMs: r.wakeAt - this.now(),
       ...(r.preset ? { preset: r.preset } : {}),
-      ...(r.recurrence ? { recurrence: r.recurrence } : {}),
+      ...(r.customSchedule
+        ? { customSchedule: r.customSchedule }
+        : r.recurrence
+          ? { recurrence: r.recurrence }
+          : {}),
       wakeOnStartup: r.wakeOnStartup,
       startupRecurring: r.startupRecurring,
     };
