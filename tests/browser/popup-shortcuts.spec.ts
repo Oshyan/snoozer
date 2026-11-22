@@ -16,7 +16,8 @@ test('shortcuts show the wake time before capture, expose additional times, and 
   await popup.goto(`chrome-extension://${app.id}/popup.html`);
   const later = popup.locator('[data-preset="later"]');
   await expect(later).toContainText(/12:15/);
-  await expect(later).not.toContainText(/Mar|GMT|UTC/);
+  await expect(later).not.toContainText(/Wed|Mar|GMT|UTC/);
+  await expect(popup.locator('[data-preset="tomorrow"] small strong')).toHaveText('Thu');
   await expect(popup.locator('[data-preset="tomorrow"]')).toContainText(/Mar\s+15/i);
   await expect(popup.locator('[data-preset="tomorrow"]')).toContainText(/7:45/);
   await expect(popup.locator('[data-preset="someday"]')).toBeHidden();
@@ -28,6 +29,44 @@ test('shortcuts show the wake time before capture, expose additional times, and 
   expect((await app.state()).jobs).toMatchObject([
     { wakeAt: now + 2 * 3600000, members: [{ url: 'https://example.com/shortcut-preview' }] },
   ]);
+});
+
+test('dated shortcuts use the wake zone and omit a weekday already named in the title', async ({
+  app,
+}) => {
+  await app.command({
+    type: 'settings',
+    patch: {
+      timezone: 'UTC',
+      customShortcuts: [
+        {
+          id: 'custom-named',
+          name: 'Next Monday',
+          schedule: { kind: 'weekday', weekday: 1, time: '09:00' },
+        },
+        {
+          id: 'custom-reading',
+          name: 'Reading break',
+          schedule: {
+            kind: 'recurring',
+            rule: { frequency: 'daily', time: '00:15', timezone: 'Asia/Tokyo' },
+          },
+        },
+      ],
+    },
+  });
+  const popup = await app.context.newPage();
+  // Still Sunday in UTC when the early Monday wake in Tokyo occurs.
+  await popup.clock.setFixedTime(new Date('2034-12-31T14:45:00Z'));
+  await popup.goto(`chrome-extension://${app.id}/popup.html`);
+  await popup.getByText('More times', { exact: true }).click();
+  const named = popup.locator('[data-preset="custom-named"] small');
+  await expect(named).toContainText(/Jan 1,? 2035/);
+  await expect(named.locator('strong')).toHaveCount(0);
+  const recurring = popup.locator('[data-preset="custom-reading"] small');
+  await expect(recurring.locator('strong')).toHaveText('Mon');
+  await expect(recurring).toContainText(/Jan 1,? 2035/);
+  await expect(recurring).toContainText(/12:15.*Repeats/);
 });
 
 test('customizing shortcut visibility and order survives reopening and cancelling edits', async ({

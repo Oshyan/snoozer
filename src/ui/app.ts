@@ -555,6 +555,25 @@ function scheduleForm(
   };
 }
 
+function shortcutDate(date: Temporal.PlainDate, title: string, showYear: boolean): HTMLSpanElement {
+  const label = node('span', '', 'shortcut-date');
+  const named = title.match(
+    /\b(?:Sun(?:day)?|Mon(?:day)?|Tue(?:sday)?|Wed(?:nesday)?|Thu(?:rsday)?|Fri(?:day)?|Sat(?:urday)?)\b/gi,
+  );
+  const wakeDay = weekdays[date.dayOfWeek % 7];
+  if (named?.length !== 1 || named[0].slice(0, 3).toLowerCase() !== wakeDay.toLowerCase()) {
+    label.append(node('strong', date.toLocaleString(undefined, { weekday: 'short' })), ', ');
+  }
+  label.append(
+    date.toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      ...(showYear && { year: 'numeric' }),
+    }),
+  );
+  return label;
+}
+
 async function renderPopup(): Promise<void> {
   const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
   const windowId = active?.windowId ?? (await chrome.windows.getCurrent()).id;
@@ -744,7 +763,7 @@ async function renderPopup(): Promise<void> {
       let recurrence: Recurrence | undefined;
       let scheduledAt: number;
       let label = title;
-      let preview = 'Unavailable';
+      const preview = node('small');
       const b = button(
         '',
         async () =>
@@ -773,12 +792,10 @@ async function renderPopup(): Promise<void> {
           .toZonedDateTimeISO(displayZone)
           .toPlainDate();
         const sameDay = today.equals(date);
-        const stamp = new Intl.DateTimeFormat(undefined, {
+        const clock = new Intl.DateTimeFormat(undefined, {
           timeZone: displayZone,
           hour: 'numeric',
           minute: '2-digit',
-          ...(!sameDay && { month: 'short', day: 'numeric' }),
-          ...(date.year !== today.year && { year: 'numeric' }),
           ...(displayZone !== deviceZone && { timeZoneName: 'short' }),
         }).format(scheduledAt);
         if (key === 'later')
@@ -794,8 +811,11 @@ async function renderPopup(): Promise<void> {
         }
         if (key === 'someday')
           b.title = `Someday: ${state.settings.somedayDays}–${state.settings.somedayMaxDays ?? state.settings.somedayDays} days from now`;
-        preview = recurrence ? stamp + ' · Repeats' : stamp;
+        if (!sameDay) preview.append(shortcutDate(date, label, date.year !== today.year), ' ');
+        preview.append(node('span', clock, 'shortcut-clock'));
+        if (recurrence) preview.append(' · Repeats');
       } catch {
+        preview.textContent = 'Unavailable';
         b.disabled = true;
       }
       titles.set(key, label);
@@ -805,7 +825,7 @@ async function renderPopup(): Promise<void> {
           shortcutIcon(iconForShortcut(key, state.settings.shortcutIcons, definition?.schedule)),
           node('span', label),
         ),
-        node('small', preview),
+        preview,
       );
       cards.set(key, b);
     }

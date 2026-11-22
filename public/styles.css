@@ -572,6 +572,14 @@ body[data-view='popup'] {
   font-weight: 450;
   font-variant-numeric: tabular-nums;
 }
+.shortcut-date,
+.shortcut-clock {
+  display: inline-block;
+  max-width: 100%;
+}
+.shortcut-date strong {
+  color: var(--ink);
+}
 .popup details > summary {
   cursor: pointer;
   color: var(--accent);
