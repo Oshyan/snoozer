@@ -17,7 +17,7 @@ So I built Snoozer. Individual tabs, whole windows, and repeat schedules, backed
 - Set a one-time date, a repeat rule in a chosen time zone, or a wake at browser startup. If Chrome was closed when a snooze came due, Snoozer checks it when Chrome returns.
 - Find, edit, pause, or wake snoozes from **Scheduled tabs**. If a restore was interrupted and Snoozer can’t tell which tabs opened, **Recovery** lets you inspect what happened before retrying.
 
-Snoozer stores its data in your Chrome profile. It has no account or telemetry. Its backup files include tab titles and URLs, so keep them somewhere private.
+Snoozer stores its data in your Chrome profile. It has no account or telemetry. Its backup files include tab titles and URLs, so keep them somewhere private. See the [privacy policy](PRIVACY.md).
 
 ## Install from source
 

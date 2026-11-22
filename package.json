@@ -1,10 +1,10 @@
 {
   "name": "snoozer",
-  "version": "0.1.21",
+  "version": "0.1.22",
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Local-first reliable tab and window snoozing",
+  "description": "Snooze tabs on a repeat schedule or bring a whole window back with its tab order, pins, and groups intact.",
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",

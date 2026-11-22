@@ -32,7 +32,7 @@ await writeFile(
       manifest_version: 3,
       name: 'Snoozer',
       version: pkg.version,
-      description: 'Reliable local-first snoozing for tabs and windows.',
+      description: pkg.description,
       minimum_chrome_version: '150',
       permissions: [
         'storage',
