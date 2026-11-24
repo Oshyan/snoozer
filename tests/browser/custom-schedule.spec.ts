@@ -1,5 +1,75 @@
 import { test, expect } from './harness';
 
+test('a custom wake warns immediately, keeps the chosen time, and expires while open', async ({
+  app,
+}) => {
+  const popup = await app.context.newPage();
+  await popup.setViewportSize({ width: 580, height: 600 });
+  await app.command({ type: 'settings', patch: { timezone: 'UTC', morning: '09:00' } });
+  await popup.clock.install({ time: new Date('2030-06-10T12:00:00Z') });
+  await popup.goto(`chrome-extension://${app.id}/popup.html`);
+  const calendar = popup.getByRole('region', { name: 'Choose a wake date' });
+  await calendar.getByRole('button', { name: 'Today', exact: true }).click();
+  const date = popup.getByLabel('Wake date', { exact: true });
+  const time = popup.getByLabel('Wake time', { exact: true });
+  const submit = popup.getByRole('button', { name: 'Snooze with this schedule' });
+  const warning = popup.locator('.schedule-confirmation .date-preview.error');
+  await expect(time).toHaveValue('09:00');
+  await expect(date).toHaveValue('2030-06-10');
+  await expect(warning).toHaveText('Choose a wake time in the future.');
+  await expect(warning).toBeInViewport();
+  await expect(submit).toBeDisabled();
+  await time.press('Enter');
+  expect((await app.state()).jobs).toHaveLength(0);
+
+  await calendar.getByRole('button', { name: 'Tomorrow', exact: true }).click();
+  await expect(warning).toHaveCount(0);
+  await expect(submit).toBeEnabled();
+  await calendar.locator('[data-date="2030-06-10"]').click();
+  await expect(warning).toBeVisible();
+  await expect(time).toHaveValue('09:00');
+  await time.fill('12:02');
+  await expect(warning).toHaveCount(0);
+  await expect(submit).toBeEnabled();
+  await popup.clock.fastForward(120_000);
+  await expect(warning).toBeVisible();
+  await expect(time).toHaveValue('12:02');
+  await expect(submit).toBeDisabled();
+
+  await popup.getByLabel('Wake trigger').selectOption('startup');
+  await expect(warning).toHaveCount(0);
+  await expect(submit).toBeEnabled();
+  await popup.getByLabel('Wake trigger').selectOption('calendar');
+  await expect(warning).toBeVisible();
+  await time.fill('');
+  await expect(warning).toHaveText('Choose a wake date and time.');
+  await expect(submit).toBeDisabled();
+  await time.fill('09:00');
+  await popup
+    .getByRole('combobox', { name: 'Time zone', exact: true })
+    .selectOption('America/Los_Angeles');
+  await expect(warning).toHaveCount(0);
+  await expect(submit).toBeEnabled();
+  await date.fill('2031-03-09');
+  await time.fill('02:30');
+  await expect(warning).toContainText('does not exist');
+  await expect(time).toHaveValue('02:30');
+  await expect(submit).toBeDisabled();
+  await time.fill('03:30');
+  await expect(warning).toHaveCount(0);
+  await expect(submit).toBeEnabled();
+
+  await popup.getByLabel('Repeat this snooze').check();
+  const until = popup.getByLabel('Last date (optional)');
+  await until.fill('2030-06-09');
+  await expect(warning).toContainText('no future occurrence');
+  await expect(submit).toBeDisabled();
+  await until.fill('');
+  await expect(warning).toHaveCount(0);
+  await expect(submit).toBeEnabled();
+  expect((await app.state()).jobs).toHaveLength(0);
+});
+
 test('custom scheduling picks a city, changes days in one click and saves the selected wall time', async ({
   app,
 }, testInfo) => {
@@ -10,14 +80,17 @@ test('custom scheduling picks a city, changes days in one click and saves the se
   });
   await app.waitForUrls(['https://example.com/custom-schedule']);
   await popup.reload();
-  await popup
-    .locator('summary')
-    .filter({ hasText: /custom/i })
-    .click();
+  const calendar = popup.getByRole('region', { name: 'Choose a wake date' });
+  await calendar.getByRole('button', { name: 'In a week', exact: true }).click();
+  await expect(popup.getByLabel('Repeat this snooze')).toBeVisible();
+  expect((await app.state()).jobs).toHaveLength(0);
   const zone = popup.getByRole('combobox', { name: 'Time zone', exact: true });
   await zone.selectOption('Asia/Tokyo');
   const custom = popup.locator('form').filter({ has: zone });
-  await custom.getByRole('button', { name: 'In a week', exact: true }).click();
+  await popup
+    .getByRole('region', { name: 'Choose a wake date' })
+    .getByRole('button', { name: 'In a week', exact: true })
+    .click();
   const date = custom.getByLabel('Wake date', { exact: true });
   const dateInTokyo = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Tokyo' }).format(
     Date.now() + 7 * 86400000,
@@ -31,7 +104,7 @@ test('custom scheduling picks a city, changes days in one click and saves the se
   await repeat.uncheck();
   await expect(date).toHaveValue(dateInTokyo);
   await popup.getByRole('main').screenshot({ path: testInfo.outputPath('custom-schedule.png') });
-  await custom.locator('button[type="submit"]').click();
+  await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
   await expect(popup.getByRole('status')).toContainText('Saved for');
   const jobs = (await app.state()).jobs;
   expect(jobs).toHaveLength(1);
@@ -52,4 +125,203 @@ test('editing retains a saved time zone alias and exact first instant', async ({
   const edited = (await app.state()).jobs[0];
   expect(edited.wakeAt).toBe(job.wakeAt);
   expect(edited.recurrence).toEqual(rule);
+});
+
+test('shortcuts preview their actual month and calendar picks edit a draft until submitted', async ({
+  app,
+}, testInfo) => {
+  await app.command({
+    type: 'settings',
+    patch: {
+      timezone: 'UTC',
+      morning: '08:15',
+      somedayDays: 90,
+      somedayMaxDays: 90,
+      popupShortcuts: [
+        'later',
+        'tomorrow',
+        'tonight',
+        'weekend',
+        'next-week',
+        'next-month',
+        'someday',
+      ],
+    },
+  });
+  const popup = await app.context.newPage();
+  await popup.setViewportSize({ width: 580, height: 600 });
+  const source = await app.context.newPage();
+  await source.goto('https://example.com/field-notes');
+  await source.bringToFront();
+  await source.evaluate(() => {
+    document.title = 'Field notes on migrating shorebirds';
+  });
+  await popup.goto(`chrome-extension://${app.id}/popup.html`);
+  const calendar = popup.getByRole('region', { name: 'Choose a wake date' });
+  const heading = calendar.getByRole('heading');
+  const original = await heading.innerText();
+  await expect(popup.locator('.quick-column > .presets button')).toHaveCount(6);
+  await popup.getByText('More times', { exact: true }).click();
+  const far = popup.locator('[data-preset="someday"]');
+  await far.focus();
+  await expect(far).toHaveAttribute('data-distance', 'later');
+  const future = new Date();
+  future.setUTCDate(future.getUTCDate() + 90);
+  await expect(calendar.locator('.preview-day')).toHaveAttribute(
+    'data-date',
+    future.toISOString().slice(0, 10),
+  );
+  await expect(heading).not.toHaveText(original);
+  const tomorrow = popup.locator('[data-preset="tomorrow"]');
+  await tomorrow.hover();
+  await expect(calendar.locator('.preview-day')).toHaveCount(1);
+  await expect(tomorrow).toHaveAttribute('data-distance', 'soon');
+  await popup.getByText('More times', { exact: true }).click();
+  const next = calendar.getByRole('button', { name: 'Next month', exact: true });
+  await next.click();
+  const day = calendar.locator('button[data-date]:not(.adjacent)').nth(11);
+  const iso = (await day.getAttribute('data-date'))!;
+  await day.focus();
+  await day.press('ArrowRight');
+  await calendar.locator('button:focus').press('Enter');
+  const date = popup.getByLabel('Wake date', { exact: true });
+  const requested = new Date(iso + 'T00:00Z');
+  requested.setUTCDate(requested.getUTCDate() + 1);
+  await expect(date).toHaveValue(requested.toISOString().slice(0, 10));
+  await expect(popup.getByLabel('Wake time', { exact: true })).toHaveValue('08:15');
+  expect((await app.state()).jobs).toHaveLength(0);
+  await date.fill(iso);
+  await expect(calendar.locator('[aria-pressed="true"]')).toHaveAttribute('data-date', iso);
+  const disclosure = popup.locator('.custom-schedule summary');
+  const confirm = popup.getByRole('button', { name: 'Snooze with this schedule' });
+  await disclosure.click();
+  await expect(confirm).toBeHidden();
+  await tomorrow.hover();
+  await popup.getByRole('main').screenshot({ path: testInfo.outputPath('calendar-preview.png') });
+  await disclosure.click();
+  await expect(date).toHaveValue(iso);
+  await popup.setViewportSize({ width: 420, height: 350 });
+  await popup.evaluate(() => window.scrollTo(0, 0));
+  await expect(confirm).toBeInViewport({ ratio: 1 });
+  await confirm.click();
+  await expect(popup.getByRole('status')).toContainText('Saved for');
+  expect((await app.state()).jobs).toMatchObject([
+    {
+      wakeAt: Date.parse(iso + 'T08:15:00Z'),
+      members: [{ url: 'https://example.com/field-notes' }],
+    },
+  ]);
+});
+
+test('dashboard and history validate changed wall times and hold an inclusive end', async ({
+  app,
+}) => {
+  await app.command({ type: 'settings', patch: { timezone: 'America/New_York' } });
+  const at = Date.parse('2031-03-07T14:00Z');
+  await app.command({
+    type: 'schedule-link',
+    requestId: 'calendar-validation',
+    url: 'https://example.com/reading',
+    wakeAt: at,
+  });
+  const job = (await app.state()).jobs[0];
+  await app.command({
+    type: 'edit',
+    id: job.id,
+    patch: {
+      recurrence: {
+        frequency: 'daily',
+        time: '09:00',
+        timezone: 'America/New_York',
+        untilInstant: at,
+      },
+    },
+  });
+  await app.page.reload();
+  await app.page.getByRole('button', { name: 'Edit', exact: true }).click();
+  const save = app.page.getByRole('button', { name: 'Save changes' });
+  const date = app.page.getByLabel('Wake date', { exact: true }),
+    time = app.page.getByLabel('Wake time', { exact: true });
+  await date.fill('2031-03-09');
+  await time.fill('02:30');
+  await expect(app.page.locator('.date-preview.error')).toContainText('does not exist');
+  await expect(save).toBeDisabled();
+  await date.fill('2031-03-07');
+  await time.fill('09:01');
+  await expect(app.page.locator('.date-preview.error')).toContainText('schedule’s end');
+  await expect(save).toBeDisabled();
+  expect((await app.raw({ type: 'edit', id: job.id, patch: { wakeAt: at + 60_000 } })).ok).toBe(
+    false,
+  );
+  await time.fill('09:00');
+  await expect(save).toBeEnabled();
+  await save.click();
+  await expect(app.page.getByRole('status')).toContainText('updated');
+  expect((await app.state()).jobs[0].wakeAt).toBe(at);
+  await app.command({ type: 'delete', ids: [job.id] });
+  await app.page.goto(`chrome-extension://${app.id}/dashboard.html#history`);
+  await app.page.reload();
+  await app.page.getByRole('button', { name: 'Snooze again' }).click();
+  const when = app.page.locator('input[type=datetime-local]'),
+    create = app.page.getByRole('button', { name: 'Create snooze' });
+  await when.fill('2020-01-01T09:00');
+  await expect(create).toBeDisabled();
+  await when.fill('2031-03-09T02:30');
+  await expect(create).toBeDisabled();
+  await expect(app.page.locator('.date-preview.error')).toContainText('does not exist');
+  await when.fill('2031-03-09T03:30');
+  await expect(create).toBeEnabled();
+  await create.click();
+  await expect(app.page.getByRole('status')).toContainText('New snooze created');
+  expect((await app.state()).jobs.some((j) => j.wakeAt === Date.parse('2031-03-09T07:30Z'))).toBe(
+    true,
+  );
+});
+
+test('expired Tonight disables in place and preserves other quick picks', async ({ app }) => {
+  await app.command({ type: 'settings', patch: { timezone: 'UTC', evening: '19:00' } });
+  const popup = await app.context.newPage();
+  await popup.clock.install({ time: new Date('2031-06-07T18:59:00Z') });
+  await popup.goto(`chrome-extension://${app.id}/popup.html`);
+  await popup.getByText('More times', { exact: true }).click();
+  const tonight = popup.locator('[data-preset="tonight"]');
+  const random = popup.locator('[data-preset="someday"]');
+  const previous = await random.innerText();
+  await expect(tonight).toBeEnabled();
+  await popup.clock.fastForward(61000);
+  await expect(tonight).toBeDisabled();
+  await expect(tonight).toContainText('Time has passed');
+  expect(await random.innerText()).toBe(previous);
+});
+
+test('the real alarm follows a changed linked morning across a worker restart', async ({ app }) => {
+  await app.command({ type: 'settings', patch: { morning: '09:00' } });
+  const date = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
+  const win = await app.createWindow(['https://example.com/linked-time']);
+  const rule = {
+    frequency: 'daily',
+    time: '09:00',
+    timeSource: 'morning',
+    timezone: 'UTC',
+  } as const;
+  await app.command({
+    type: 'capture',
+    request: {
+      scope: 'window',
+      windowId: win.id!,
+      requestId: 'linked-wake',
+      wakeAt: Date.parse(date + 'T09:00Z'),
+      derivedWake: true,
+      recurrence: rule,
+    },
+  });
+  await app.command({ type: 'settings', patch: { morning: '10:00' } });
+  await app.stopWorker();
+  await app.command({ type: 'reconcile' });
+  const state = await app.state();
+  expect(state.jobs).toHaveLength(1);
+  expect(state.jobs[0].wakeAt).toBe(Date.parse(date + 'T10:00Z'));
+  expect(await app.page.evaluate(async () => (await chrome.alarms.get('due'))?.scheduledTime)).toBe(
+    state.jobs[0].wakeAt,
+  );
 });

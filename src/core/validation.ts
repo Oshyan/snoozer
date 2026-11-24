@@ -1,9 +1,10 @@
-import { eligibleUrl, popupPresets, shortcutIconNames } from './model';
+import { eligibleUrl, popupPresets, shortcutIconNames, restoreMemberToken } from './model';
 import type { Job, State, Settings, LastSchedule } from './model';
 import {
   validateCustomSchedule,
   validateRecurrence,
   validateTime,
+  validateDate,
   validateTimezone,
 } from './recurrence';
 export const MAX_JOB_MEMBERS = 5000;
@@ -21,10 +22,12 @@ const integer = (v: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): v is numbe
   typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
 const timestamp = (v: unknown): v is number => integer(v, 0, 8.64e15);
 const bool = (v: unknown): v is boolean => typeof v === 'boolean';
+// Both journal formats carry the extension identity and exact occurrence token.
+const markerURL = (v: unknown) => new URL(String(v).replace(/^about:blank#/, ''));
 const marker = (v: unknown): boolean => {
   if (!str(v, 65536)) return false;
   try {
-    const u = new URL(v);
+    const u = markerURL(v);
     return u.protocol === 'chrome-extension:' && u.pathname === '/marker.html' && !!u.hash;
   } catch {
     return false;
@@ -153,6 +156,13 @@ export function validateJob(v: unknown): asserts v is Job {
     )
       fail('Invalid tab group.');
   }
+  if (v.deadlineBasis !== undefined) {
+    if (!v.recurrence || !record(v.deadlineBasis)) throw new Error('Invalid recurring deadline.');
+    validateDate(v.deadlineBasis.date);
+    validateTime(v.deadlineBasis.time);
+    validateTimezone(v.deadlineBasis.zone);
+    if (v.deadlineBasis.zone === 'local') throw new Error('Expected a resolved time zone.');
+  }
   if (v.recurrence !== undefined) validateRecurrence(v.recurrence);
   if (
     (v.wakeOnStartup !== undefined && !bool(v.wakeOnStartup)) ||
@@ -204,8 +214,9 @@ export function validateJob(v: unknown): asserts v is Job {
       !id(o.id) ||
       !timestamp(o.scheduledAt) ||
       !bool(o.consume) ||
+      (o.layoutApplied !== undefined && !bool(o.layoutApplied)) ||
       !id(o.session) ||
-      !['opening', 'restoring', 'finalizing'].includes(String(o.phase)) ||
+      !['queued', 'opening', 'restoring', 'finalizing'].includes(String(o.phase)) ||
       !marker(o.anchor) ||
       !Array.isArray(o.progress) ||
       o.progress.length !== v.members.length
@@ -213,10 +224,19 @@ export function validateJob(v: unknown): asserts v is Job {
       fail('Invalid restoration journal.');
     if (o.returnStatus !== undefined && !['scheduled', 'paused'].includes(String(o.returnStatus)))
       fail('Invalid return status.');
-    if (decodeURIComponent(new URL(String(o.anchor)).hash.slice(1)) !== o.id + ':anchor')
+    if (decodeURIComponent(markerURL(o.anchor).hash.slice(1)) !== o.id + ':anchor')
       fail('Invalid anchor identity.');
     for (const key of ['windowId', 'anchorId'])
       if (o[key] !== undefined && !integer(o[key])) fail('Invalid destination identity.');
+    if (
+      o.phase === 'queued' &&
+      (v.status !== 'restoring' ||
+        o.anchorId !== undefined ||
+        o.windowId !== undefined ||
+        o.layoutApplied !== undefined ||
+        o.progress.some((p) => !record(p) || p.phase !== 'pending' || p.tabId !== undefined))
+    )
+      fail('A queued wake cannot have browser effects.');
     const ids = new Set(v.members.map((m) => (m as { id: string }).id));
     const seen = new Set<string>();
     for (const [index, p] of o.progress.entries()) {
@@ -226,17 +246,25 @@ export function validateJob(v: unknown): asserts v is Job {
         !ids.has(p.memberId) ||
         p.memberId !== (v.members[index] as { id: string }).id ||
         seen.has(p.memberId) ||
-        !['pending', 'creating', 'created', 'navigating', 'done'].includes(String(p.phase)) ||
+        !['pending', 'creating', 'created', 'navigating', 'loading', 'done'].includes(
+          String(p.phase),
+        ) ||
         !marker(p.marker) ||
         (p.tabId !== undefined && !integer(p.tabId))
       )
         fail('Invalid member progress.');
       if (
-        new URL(String(p.marker)).host !== new URL(String(o.anchor)).host ||
-        decodeURIComponent(new URL(String(p.marker)).hash.slice(1)) !== o.id + ':' + p.memberId
+        String(p.marker).startsWith('about:blank#') !==
+          String(o.anchor).startsWith('about:blank#') ||
+        markerURL(p.marker).host !== markerURL(o.anchor).host ||
+        decodeURIComponent(markerURL(p.marker).hash.slice(1)) !==
+          restoreMemberToken(String(o.anchor), o.id as string, p.memberId)
       )
         fail('Invalid marker identity.');
-      if (['created', 'navigating', 'done'].includes(String(p.phase)) && p.tabId === undefined)
+      if (
+        ['created', 'navigating', 'loading', 'done'].includes(String(p.phase)) &&
+        p.tabId === undefined
+      )
         fail('Restored member has no browser identity.');
       seen.add(p.memberId);
     }
@@ -291,6 +319,9 @@ export function validateState(v: unknown): asserts v is State {
     !Array.isArray(v.quarantine)
   )
     fail('Invalid or unsupported stored data.');
+  if (v.deadlineVersion !== undefined && v.deadlineVersion !== 1)
+    fail('Unsupported deadline version.');
+  if (v.browserStartup !== undefined && !id(v.browserStartup)) fail('Invalid startup generation.');
   validateSettings(v.settings);
   if (
     v.cleanup !== undefined &&
@@ -299,8 +330,7 @@ export function validateState(v: unknown): asserts v is State {
       v.cleanup.some((entry) => {
         if (record(entry)) return !id(entry.occurrenceId) || !id(entry.memberId);
         return (
-          !marker(entry) ||
-          !decodeURIComponent(new URL(String(entry)).hash.slice(1)).endsWith(':anchor')
+          !marker(entry) || !decodeURIComponent(markerURL(entry).hash.slice(1)).endsWith(':anchor')
         );
       }))
   )

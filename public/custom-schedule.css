@@ -22,6 +22,27 @@
 .schedule-form .date-preview {
   margin: 0;
 }
-.schedule-form .recurrence-fields > div:has(> [hidden]):not(:has(> :not([hidden]))) {
-  display: none;
+.recurrence-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-sm);
+}
+.recurrence-controls label {
+  max-width: 100%;
+  justify-items: start;
+}
+.recurrence-controls :is(input, select) {
+  width: auto;
+  max-width: 100%;
+  min-height: 33px;
+}
+.recurrence-controls select {
+  field-sizing: content;
+}
+.recurrence-controls input[type='number'] {
+  width: 8ch;
+}
+.recurrence-controls input[type='text'] {
+  width: 16ch;
 }

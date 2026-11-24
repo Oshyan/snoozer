@@ -1,10 +1,9 @@
 import { Temporal } from '@js-temporal/polyfill';
 import type { ImportPreview, ImportConflict, Job, Member, Recurrence, State } from './model';
-import { eligibleUrl } from './model';
+import { ARCHIVE_FILE_LIMIT, IMPORT_FILE_LIMIT, eligibleUrl } from './model';
 import { MAX_JOB_MEMBERS, record, validateJob, validateState } from './validation';
 import { resolveTimezone, validateRecurrence, validateTimezone } from './recurrence';
 
-const LIMIT = 16 * 1024 * 1024;
 class ImportLimitError extends Error {}
 type GroupEntry = { index: number; raw: unknown; member: Member };
 const number = (v: unknown): number => {
@@ -145,6 +144,7 @@ function snoozzRule(raw: Record<string, unknown>, zone: string): Recurrence | un
   } else if (Array.isArray(p.monthly) && p.monthly.length) {
     rule.frequency = 'monthly';
     rule.days = p.monthly as number[];
+    rule.missingMonthDay = 'skip';
   } else throw new Error('This source recurrence requires review; the original is retained.');
   validateRecurrence(rule);
   return rule;
@@ -166,7 +166,7 @@ function member(raw: unknown, id: string): Member {
 type Source = { raw: unknown; format: string; timestamp?: number };
 export async function parseImport(input: string, timezone: string): Promise<ImportPreview> {
   validateTimezone(timezone);
-  if (typeof input !== 'string' || new TextEncoder().encode(input).byteLength > LIMIT)
+  if (typeof input !== 'string' || new TextEncoder().encode(input).byteLength > IMPORT_FILE_LIMIT)
     throw new Error('Import files must be at most 16 MiB.');
   let root: unknown;
   try {
@@ -174,7 +174,8 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
   } catch {
     throw new Error('This file is not valid JSON.');
   }
-  safeShape(root);
+  if (record(root) && root.format === 'snoozer') checkArchiveDepth(root);
+  else safeShape(root);
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
   const batchId = Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('');
   const result: ImportPreview = {
@@ -276,6 +277,7 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
           capture: undefined,
           startupSession: undefined,
           error: undefined,
+          deadlineBasis: undefined,
           provenance: { source: 'Snoozer', raw },
         } as Job;
         // IDs are scoped to the new job, preserving order and duplicate URLs.
@@ -292,6 +294,14 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
           createdAt = number(raw.createdAt);
           recurrence = delayoRule(raw, timezone);
         } else if (source.format === 'snoozz') {
+          if (raw.opened || raw.deleted) {
+            result.quarantine.push({
+              source: 'Snoozz history',
+              raw,
+              reason: 'Retained historical record. This tab is no longer waiting to wake.',
+            });
+            continue;
+          }
           wakeAt = number(raw.wakeUpTime);
           createdAt = number(raw.timeCreated);
           recurrence = snoozzRule(raw, timezone);
@@ -391,19 +401,37 @@ export function describeInstant(epoch: number, zone: string): string {
  * Every actionable job is paused and all browser identities are archival only.
  */
 export function parseNativeRestore(input: string): State {
-  if (typeof input !== 'string' || new TextEncoder().encode(input).byteLength > LIMIT)
-    throw new Error('Backup files must be at most 16 MiB.');
+  if (
+    typeof input !== 'string' ||
+    input.length > ARCHIVE_FILE_LIMIT ||
+    new Blob([input]).size > ARCHIVE_FILE_LIMIT
+  )
+    throw new Error('Backup files must be at most 256 MiB.');
   let root: unknown;
   try {
     root = JSON.parse(input);
   } catch {
     throw new Error('This backup is not valid JSON.');
   }
-  safeShape(root);
+  checkArchiveDepth(root);
   if (!record(root) || root.format !== 'snoozer' || root.version !== 1 || !record(root.state))
     throw new Error('Choose a complete version 1 Snoozer backup.');
   validateState(root.state);
-  const next = structuredClone(root.state);
+  return pauseRestoredState(root.state);
+}
+
+// File size bounds total work. Native backups can contain many shallow records.
+function checkArchiveDepth(value: unknown, depth = 0): void {
+  if (depth > 128) throw new Error('Backup metadata is too deeply nested.');
+  if (!value || typeof value !== 'object') return;
+  for (const key in value)
+    if (Object.hasOwn(value, key))
+      checkArchiveDepth((value as Record<string, unknown>)[key], depth + 1);
+}
+
+// The caller owns this detached state from JSON or an IndexedDB read.
+export function pauseRestoredState(next: State): State {
+  const restoredMessage = 'Restored from a complete backup. Review before activating.';
   const pause = (job: Job): void => {
     const journal = {
       status: job.status,
@@ -412,12 +440,37 @@ export function parseNativeRestore(input: string): State {
       startupSession: job.startupSession,
       error: job.error,
     };
-    job.provenance = { prior: job.provenance, restoredJournal: journal };
+    const prior = job.provenance;
+    if (
+      job.status !== 'paused' ||
+      job.error !== restoredMessage ||
+      job.occurrence ||
+      job.capture ||
+      job.startupSession
+    ) {
+      if (
+        record(prior) &&
+        record(prior.restoredJournal) &&
+        Object.keys(prior).every((key) =>
+          ['prior', 'restoredJournal', 'earlierJournals'].includes(key),
+        ) &&
+        (prior.earlierJournals === undefined || Array.isArray(prior.earlierJournals))
+      ) {
+        if (JSON.stringify(prior.restoredJournal) !== JSON.stringify(journal))
+          job.provenance = {
+            ...prior,
+            earlierJournals: [...(prior.earlierJournals ?? []), prior.restoredJournal],
+            restoredJournal: journal,
+          };
+      } else {
+        job.provenance = { prior, restoredJournal: journal };
+      }
+    }
     job.status = 'paused';
     delete job.capture;
     delete job.occurrence;
     delete job.startupSession;
-    job.error = 'Restored from a complete backup. Review before activating.';
+    job.error = restoredMessage;
   };
   next.jobs.forEach(pause);
   next.trash.forEach((entry) => pause(entry.job));

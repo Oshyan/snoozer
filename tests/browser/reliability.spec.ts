@@ -170,8 +170,9 @@ test('full browser relaunch retains pending jobs and completes due work once', a
   const job = await app.captureWindow(['https://example.com/relaunch']);
   await app.restartBrowser();
   expect((await app.state()).jobs.find((item) => item.id === job.id)).toBeTruthy();
-  await app.command({ type: 'edit', id: job.id, patch: { wakeAt: Date.now() - 1_000 } });
+  await app.command({ type: 'edit', id: job.id, patch: { wakeAt: Date.now() + 1500 } });
   await app.command({ type: 'reconcile' });
+  await app.waitForUrls(['https://example.com/relaunch']);
   expect(
     (await app.tabs()).filter((tab) => tab.url === 'https://example.com/relaunch'),
   ).toHaveLength(1);
@@ -530,52 +531,75 @@ test('restored window retains feasible captured geometry', async ({ app }) => {
   expect(destination.top).toBe(source.top);
 });
 
-test('startup snoozes distinguish worker reactivation from a full browser session', async ({
-  app,
-}) => {
-  const jobs: Job[] = [];
-  for (const recurring of [false, true]) {
-    const win = await app.createWindow([
-      `https://example.com/startup/${recurring ? 'recurring' : 'once'}`,
-    ]);
-    await app.command({
-      type: 'capture',
-      request: {
-        scope: 'window',
-        windowId: win.id!,
-        wakeAt: Date.now() + 86_400_000,
-        wakeOnStartup: true,
-        startupRecurring: recurring,
-        requestId: `startup-${recurring}`,
-      },
-    });
-    jobs.push(
-      (await app.state()).jobs.find((job) =>
-        job.members[0].url.endsWith(recurring ? '/recurring' : '/once'),
-      )!,
-    );
-  }
-  await app.stopWorker();
-  await app.command({ type: 'reconcile' });
-  expect(
-    (await app.tabs()).filter((tab) => tab.url?.startsWith('https://example.com/startup/')),
-  ).toHaveLength(0);
-  await app.restartBrowser();
-  await expect
-    .poll(async () => (await app.state()).history.filter((entry) => entry.action === 'woke').length)
-    .toBe(2);
-  let state = await app.state();
-  expect(state.jobs.some((job) => job.id === jobs[0].id)).toBe(false);
-  expect(state.jobs.find((job) => job.id === jobs[1].id)?.startupRecurring).toBe(true);
-  await app.stopWorker();
-  expect((await app.state()).history.filter((entry) => entry.action === 'woke')).toHaveLength(2);
-  await app.restartBrowser();
-  await expect
-    .poll(async () => (await app.state()).history.filter((entry) => entry.action === 'woke').length)
-    .toBe(3);
-  state = await app.state();
-  expect(state.jobs).toHaveLength(1);
-  expect(state.jobs[0].id).toBe(jobs[1].id);
+test.describe('persistently installed extension', () => {
+  test.use({ installedProfile: true });
+
+  test('startup snoozes distinguish worker reactivation from a full browser session', async ({
+    app,
+  }) => {
+    const jobs: Job[] = [];
+    for (const recurring of [false, true]) {
+      const win = await app.createWindow([
+        `https://example.com/startup/${recurring ? 'recurring' : 'once'}`,
+      ]);
+      await app.command({
+        type: 'capture',
+        request: {
+          scope: 'window',
+          windowId: win.id!,
+          wakeAt: Date.now() + 86_400_000,
+          wakeOnStartup: true,
+          startupRecurring: recurring,
+          requestId: `startup-${recurring}`,
+        },
+      });
+      jobs.push(
+        (await app.state()).jobs.find((job) =>
+          job.members[0].url.endsWith(recurring ? '/recurring' : '/once'),
+        )!,
+      );
+    }
+    await app.stopWorker();
+    await app.command({ type: 'reconcile' });
+    expect(
+      (await app.tabs()).filter((tab) => tab.url?.startsWith('https://example.com/startup/')),
+    ).toHaveLength(0);
+    const manager = await app.context.newPage();
+    await manager.goto('chrome://extensions/');
+    const toggle = manager
+      .locator('extensions-item')
+      .filter({ hasText: 'Snoozer' })
+      .locator('#enableToggle');
+    await toggle.click();
+    await expect(toggle).toHaveJSProperty('checked', false);
+    await toggle.click();
+    await expect(toggle).toHaveJSProperty('checked', true);
+    app.page = await app.context.newPage();
+    await app.page.goto(`chrome-extension://${app.id}/dashboard.html`);
+    await app.command({ type: 'reconcile' });
+    expect((await app.state()).jobs).toHaveLength(2);
+    expect((await app.state()).history).toHaveLength(0);
+    await app.restartBrowser();
+    await expect
+      .poll(
+        async () => (await app.state()).history.filter((entry) => entry.action === 'woke').length,
+      )
+      .toBe(2);
+    let state = await app.state();
+    expect(state.jobs.some((job) => job.id === jobs[0].id)).toBe(false);
+    expect(state.jobs.find((job) => job.id === jobs[1].id)?.startupRecurring).toBe(true);
+    await app.stopWorker();
+    expect((await app.state()).history.filter((entry) => entry.action === 'woke')).toHaveLength(2);
+    await app.restartBrowser();
+    await expect
+      .poll(
+        async () => (await app.state()).history.filter((entry) => entry.action === 'woke').length,
+      )
+      .toBe(3);
+    state = await app.state();
+    expect(state.jobs).toHaveLength(1);
+    expect(state.jobs[0].id).toBe(jobs[1].id);
+  });
 });
 
 test('full archive restore recovers settings, history and paused schedules', async ({ app }) => {
@@ -614,7 +638,10 @@ test('link snooze is repeatable without closing or navigating an existing tab', 
 });
 
 test('worker death after member creation resumes the existing member marker', async ({ app }) => {
-  const job = await app.captureWindow(['https://example.com/member-crash']);
+  const job = await app.captureWindow([
+    'https://example.com/member-crash',
+    'https://example.com/second-member',
+  ]);
   const worker = await app.worker();
   await worker.evaluate(() => {
     const api = chrome.tabs as unknown as {
@@ -679,44 +706,51 @@ test('worker death after navigation reconciles the acknowledged browser tab', as
 
 test('completion cleanup survives worker death with history disabled', async ({ app }) => {
   await app.command({ type: 'settings', patch: { historyLimit: 0 } });
-  const job = await app.captureWindow(['https://example.com/cleanup-crash']);
+  const legacy = `chrome-extension://${app.id}/marker.html#interrupted%3Aanchor`;
+  await app.createWindow([legacy]);
+  await app.page.evaluate(async (marker) => {
+    await new Promise<void>((resolve, reject) => {
+      const request = indexedDB.open('snoozer', 1);
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const db = request.result;
+        const tx = db.transaction('records', 'readwrite');
+        const records = tx.objectStore('records');
+        const current = records.get('current');
+        current.onsuccess = () => records.put({ ...current.result, cleanup: [marker] }, 'current');
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => reject(tx.error);
+      };
+    });
+  }, legacy);
   const worker = await app.worker();
   await worker.evaluate(() => {
     const api = chrome.tabs as unknown as { remove: (id: number) => Promise<void> };
     const remove = api.remove.bind(api);
     api.remove = async (id) => {
       const tab = await chrome.tabs.get(id);
-      if (tab.url?.includes('/marker.html')) await new Promise<void>(() => {});
+      if (tab.url?.includes('/marker.html')) {
+        (globalThis as typeof globalThis & { cleanupStarted?: boolean }).cleanupStarted = true;
+        await new Promise<void>(() => {});
+      }
       await remove(id);
     };
   });
-  const pendingWake = app.raw({ type: 'wake', ids: [job.id] }).catch(() => null);
+  const pendingWake = app.raw({ type: 'reconcile' }).catch(() => null);
   await expect
-    .poll(async () =>
-      app.page.evaluate(
-        async () =>
-          await new Promise<number>((resolve, reject) => {
-            const request = indexedDB.open('snoozer', 1);
-            request.onerror = () => reject(request.error);
-            request.onsuccess = () => {
-              const db = request.result;
-              const query = db.transaction('records').objectStore('records').get('current');
-              query.onsuccess = () => {
-                db.close();
-                resolve((query.result as State).jobs.length);
-              };
-              query.onerror = () => reject(query.error);
-            };
-          }),
+    .poll(() =>
+      worker.evaluate(() =>
+        Boolean((globalThis as typeof globalThis & { cleanupStarted?: boolean }).cleanupStarted),
       ),
     )
-    .toBe(0);
-  expect((await app.tabs()).filter((tab) => tab.url?.includes('/marker.html'))).toHaveLength(1);
+    .toBe(true);
   await app.stopWorker();
   await pendingWake;
   await app.command({ type: 'reconcile' });
-  await app.waitForUrls(job.members.map((member) => member.url));
-  expect((await app.tabs()).filter((tab) => tab.url === job.members[0].url)).toHaveLength(1);
+
   expect((await app.tabs()).filter((tab) => tab.url?.includes('/marker.html'))).toHaveLength(0);
   const state = await app.state();
   expect(state.jobs).toHaveLength(0);

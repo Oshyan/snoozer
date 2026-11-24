@@ -1,12 +1,28 @@
 # Testing Snoozer
 
+## Release 0.1.33
+
+The release passed 230 unit tests and 99 disposable-profile tests in Chrome for Testing 158.0.8127.36. The browser regressions cover a stale dashboard edit after an occurrence is consumed, hourly device-zone travel, a moved whole-window restore placeholder, a 17 MiB archive restored through the file picker, and concurrent wake commands followed by a worker restart.
+
+The backup tests round-trip 15,000 schedules through both JSON and IndexedDB snapshots and repeat a one-job export and restore 50 times. An independent native-Chrome comparison matched all 5,760 calendar cases and three hourly daylight-saving transition checks.
+
+## Bulk Wake now recovery
+
+The bulk-wake browser tests stop the worker after the full selection commits, after the first destination is saved, and between completed jobs. The destination test waits for Chrome's own alarm to restart processing. Each case checks duplicate URLs across independent tabs and a pinned window, one history entry per job, early recurring deadlines, paused status, and replay of the original request.
+
 ## Running checks
 
 Run `npm ci`, then `npm run typecheck` and `npm test`. Bump the package version before building changed code with `npm run build`. Install the browser with `npx playwright install chromium`, then run `npm run test:browser`.
 
-Browser tests load the actual packaged `dist` extension in a fresh temporary persistent profile for each case. Profiles are closed and removed after each case. They never load the normal user profile, real exports, credentials, browsing data, or live schedules. Fixtures use invented example.com URLs and local HTML files created inside each disposable profile. Response interception supplies synthetic HTML where the browser exposes the navigation to the harness. No local web server is needed.
+Browser tests load the actual packaged `dist` extension in a fresh temporary persistent profile for each case. Profiles are closed and removed after each case. They never load the normal user profile, real exports, credentials, browsing data, or live schedules. Fixtures use invented example.com URLs and local HTML files created inside each disposable profile. Response interception supplies synthetic HTML where the browser exposes the navigation to the harness. The Chrome history regression starts its own loopback server for deterministic page titles and visits. A separate test-only extension reads Chrome’s history and Recently Closed lists and reopens the result. Snoozer ships without either permission.
 
 `SNOOZER_BROWSER_EXECUTABLE` optionally selects an independently installed Chrome for Testing executable. This is useful for qualifying the current stable release independently of the milestone bundled with Playwright. Keep local executable paths in the shell or an ignored local file. Each browser test attaches the actual user agent to its results.
+
+## Slow sites and worker restarts
+
+On November 24, 2026, Snoozer 0.1.29 passed the recurring-window regression in disposable Chrome for Testing 158.0.8127.36. A loopback server held the first response headers for at least 17 seconds. A real alarm started the wake, the second page opened, and the test stopped and restarted the worker while the first request was pending. Each destination received one request and gained one Chrome history visit. Recently Closed stayed the same during the wake. The window kept its original restored tab IDs, an unrelated copy of the same URL stayed open, and the series recorded one occurrence and the expected next scheduled time.
+
+The suite also closes a delivered tab while its sibling loads, replaces a pending navigation, and exercises immediate and delayed redirects. A late change to another address leaves the saved occurrence in Recovery. The ordinary history cases explicitly close and reopen a restored tab and window using Chrome’s session API, then verify the original URLs and titles. Only the test observer has history and sessions access.
 
 ## Verified browser baseline
 

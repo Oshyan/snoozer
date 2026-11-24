@@ -1,3 +1,4 @@
+import { ARCHIVE_FILE_LIMIT, IMPORT_FILE_LIMIT } from '../core/model';
 import { Temporal } from '@js-temporal/polyfill';
 import type {
   Command,
@@ -9,10 +10,13 @@ import type {
   Recurrence,
   Response,
   Settings,
+  WallChoice,
   State,
 } from '../core/model';
 import {
   nextOccurrence,
+  chosenWake,
+  withinCutoff,
   presetTime,
   resolveCustomSchedule,
   resolveTimezone,
@@ -25,6 +29,8 @@ import {
 } from './popup-shortcuts';
 import { iconForShortcut, shortcutIcon } from './shortcut-icons';
 import { groupMatchingSchedules } from './schedule-groups';
+import { miniCalendar, distanceBand } from './mini-calendar';
+import { commandTooltip, updateToolbarTooltip } from './command-tooltip';
 
 const root = document.querySelector<HTMLDivElement>('#app')!;
 const popup = document.body.dataset.view === 'popup';
@@ -187,11 +193,6 @@ function localValue(ms: number, zone: string): string {
     .toString()
     .slice(0, 16);
 }
-function localInstant(value: string, zone: string): number {
-  return Temporal.PlainDateTime.from(value).toZonedDateTime(resolveTimezone(zone), {
-    disambiguation: 'compatible',
-  }).epochMilliseconds;
-}
 function recurrenceLabel(rule?: Recurrence, includeTimezone = true): string {
   if (!rule) return 'One time';
   const zone = includeTimezone
@@ -266,17 +267,37 @@ function timezonePicker(value: string): HTMLSelectElement {
   );
 }
 
+function dateShortcuts(pick: (days: number) => void): HTMLDivElement {
+  const row = group('schedule-quick-dates');
+  for (const [days, name] of [
+    [0, 'Today'],
+    [1, 'Tomorrow'],
+    [7, 'In a week'],
+  ] as const)
+    row.append(button(name, () => pick(days), 'small'));
+  return row;
+}
+
+interface ScheduleChoice {
+  wallChoice?: WallChoice;
+  wakeAt: number;
+  recurrence?: Recurrence;
+  wakeOnStartup: boolean;
+  startupRecurring: boolean;
+}
+
 function scheduleForm(
   initial?: Job,
   template?: { rule?: Recurrence },
+  onDate?: (today: Temporal.PlainDate, selected?: Temporal.PlainDate) => void,
+  onValidity?: (valid: boolean) => void,
 ): {
   element: HTMLDivElement;
-  read: () => {
-    wakeAt: number;
-    recurrence?: Recurrence;
-    wakeOnStartup: boolean;
-    startupRecurring: boolean;
-  };
+  preview: HTMLParagraphElement;
+  pickDate: (day: Temporal.PlainDate) => void;
+  pickRelativeDate: (days: number) => void;
+  read: () => ScheduleChoice;
+  refresh: () => ScheduleChoice | undefined;
 } {
   const rule = template?.rule ?? initial?.recurrence;
   const trigger = select(
@@ -299,6 +320,7 @@ function scheduleForm(
   );
   const date = input('date', originalWhen.slice(0, 10));
   const clock = input('time', originalWhen.slice(11));
+  if (onDate) clock.value = state.settings.morning;
   date.required = clock.required = true;
   const wallTime = () => `${date.value}T${clock.value}`;
   const repeat = checkbox('Repeat this snooze', Boolean(rule || template));
@@ -306,7 +328,7 @@ function scheduleForm(
     [
       ['hourly', 'Hourly'],
       ['daily', 'Daily'],
-      ['weekly', 'Selected weekdays / weekly'],
+      ['weekly', 'Weekly'],
       ['monthly', 'Monthly'],
       ['yearly', 'Yearly'],
       ['interval', 'Every number of days'],
@@ -317,7 +339,7 @@ function scheduleForm(
   time.required = true;
   const timeSource = select(
     [
-      ['custom', 'Use this exact time'],
+      ['custom', 'Exact time'],
       ['morning', 'Follow morning default'],
       ['evening', 'Follow evening default'],
     ],
@@ -368,15 +390,25 @@ function scheduleForm(
     anchored = label('Starting date', anchor),
     minuteField = label('Minute past the hour', minute),
     timeField = label('Time', time);
+  const lastDate = label('Last date (optional)', until);
+  until.title = 'The schedule includes this date.';
+  until.setAttribute('aria-description', until.title);
   const fields = group(
     'recurrence-fields',
-    timeSourceField,
-    group('grid2', label('Pattern', frequency), timeField, minuteField),
+    group(
+      'recurrence-controls',
+      label('Pattern', frequency),
+      timeSourceField,
+      timeField,
+      minuteField,
+      monthlyDates,
+      yearly,
+      monthly,
+      every,
+      anchored,
+      lastDate,
+    ),
     daySet,
-    monthlyDates,
-    group('grid2', monthly, yearly),
-    group('grid2', every, anchored),
-    label('Last date (optional, inclusive)', until),
     node(
       'p',
       'Month-end dates clamp to the last day. A missing daylight-saving time shifts forward; repeated times use the earlier occurrence.',
@@ -384,6 +416,8 @@ function scheduleForm(
     ),
   );
   const preview = node('p', '', 'date-preview');
+  preview.setAttribute('aria-live', 'polite');
+  preview.setAttribute('aria-atomic', 'true');
   if (importedCutoff !== undefined)
     fields.append(
       group(
@@ -416,6 +450,8 @@ function scheduleForm(
       r.intervalDays = Number(interval.value);
       r.anchorDate = anchor.value;
     }
+    if (rule?.missingMonthDay && r.frequency === 'monthly')
+      r.missingMonthDay = rule.missingMonthDay;
     if (until.value) r.until = until.value;
     if (importedCutoff !== undefined && keepCutoff.input.checked) r.untilInstant = importedCutoff;
     return r;
@@ -429,7 +465,56 @@ function scheduleForm(
       timeZone: resolveTimezone(zone.value),
       ...(zone.value !== 'local' ? { timeZoneName: 'short' as const } : {}),
     }).format(ms);
-  const update = (): void => {
+  const read = (): ScheduleChoice => {
+    const now = Date.now();
+    if (trigger.value !== 'calendar')
+      return {
+        wakeAt: now + 60000,
+        wakeOnStartup: true,
+        startupRecurring: trigger.value === 'startup-recurring',
+      };
+    const recurrence = readRule();
+    let wakeAt: number;
+    if (recurrence && !initial) {
+      const invalid = fields.querySelector<HTMLInputElement>('input:enabled:invalid');
+      if (invalid) throw new Error(invalid.validationMessage);
+      if (recurrence.frequency === 'hourly' && !minute.value)
+        throw new Error('Enter a minute from 0 through 59.');
+      const next = nextOccurrence(recurrence, now, state.settings);
+      if (next === null)
+        throw new Error('This recurrence has no future occurrence. Adjust its days or last date.');
+      wakeAt = next;
+    } else if (initial && wallTime() === originalWhen && zone.value === originalZone) {
+      wakeAt = initial.wakeAt;
+    } else {
+      if (!date.value || !clock.value) throw new Error('Choose a wake date and time.');
+      if (!date.validity.valid) throw new Error(date.validationMessage);
+      if (!clock.validity.valid) throw new Error(clock.validationMessage);
+      wakeAt = chosenWake(wallTime(), zone.value, now);
+    }
+    if (
+      initial &&
+      recurrence &&
+      (initial.wakeAt !== wakeAt ||
+        initial.recurrence?.until !== recurrence.until ||
+        initial.recurrence?.untilInstant !== recurrence.untilInstant ||
+        initial.recurrence?.timezone !== recurrence.timezone) &&
+      !withinCutoff(recurrence, wakeAt)
+    )
+      throw new Error('The next wake must be on or before the schedule’s end.');
+    const explicit = !recurrence || initial;
+    const changed = !initial || wallTime() !== originalWhen || zone.value !== originalZone;
+    return {
+      wakeAt,
+      recurrence,
+      wakeOnStartup: false,
+      startupRecurring: false,
+      ...(explicit && changed ? { wallChoice: { value: wallTime(), zone: zone.value } } : {}),
+    };
+  };
+  let expiryTimer: number | undefined;
+  const update = (): ScheduleChoice | undefined => {
+    window.clearTimeout(expiryTimer);
     fields.hidden = !repeat.input.checked || trigger.value !== 'calendar';
     const startup = trigger.value !== 'calendar';
     repeat.label.hidden = startup || Boolean(template);
@@ -452,64 +537,68 @@ function scheduleForm(
       control.disabled =
         Boolean(control.closest('[hidden]')) || (control === time && followsDefault);
     }
-    if (trigger.value !== 'calendar') {
-      preview.textContent =
-        trigger.value === 'startup'
-          ? 'Opens once after the next full browser restart.'
-          : 'Opens after each full browser restart. Worker restarts do not count.';
-      return;
-    }
+    let message: string;
+    let selectedDay: Temporal.PlainDate | undefined;
+    let value: ScheduleChoice | undefined;
     try {
-      const r = readRule();
-      const next = initial
-        ? wallTime() === originalWhen && zone.value.trim() === originalZone
-          ? initial.wakeAt
-          : localInstant(wallTime(), zone.value)
-        : r
-          ? nextOccurrence(r, Date.now(), state.settings)
-          : localInstant(wallTime(), zone.value);
-      preview.textContent =
-        next === null ? 'No future occurrence within this rule.' : `Next: ${previewTime(next)}`;
-      if (r && next !== null) {
-        const following = nextOccurrence(r, Math.max(next, Date.now()), state.settings);
-        preview.textContent +=
-          following === null
-            ? ' · No later occurrence.'
-            : ` · Following: ${previewTime(following)}`;
+      if (!calendar.hidden && date.value) selectedDay = Temporal.PlainDate.from(date.value);
+      const choice = read();
+      if (choice.wakeOnStartup) {
+        message = choice.startupRecurring
+          ? 'Opens after each full browser restart. Worker restarts do not count.'
+          : 'Opens once after the next full browser restart.';
+      } else {
+        const next = choice.wakeAt;
+        selectedDay = Temporal.Instant.fromEpochMilliseconds(next)
+          .toZonedDateTimeISO(resolveTimezone(zone.value))
+          .toPlainDate();
+        message = `Next: ${previewTime(next)}`;
+        if (choice.recurrence) {
+          const following = nextOccurrence(
+            choice.recurrence,
+            Math.max(next, Date.now()),
+            state.settings,
+          );
+          message +=
+            following === null
+              ? ' · No later occurrence.'
+              : ` · Following: ${previewTime(following)}`;
+        }
+        if (onValidity && next > Date.now()) {
+          // An untouched draft can expire while the popup is open.
+          expiryTimer = window.setTimeout(
+            () => {
+              if (element.isConnected) update();
+            },
+            Math.min(next - Date.now(), 2_147_483_647),
+          );
+        }
       }
-    } catch {
-      preview.textContent = 'Enter a valid date, time, and timezone to preview.';
+      value = choice;
+    } catch (error) {
+      message = error instanceof Error ? error.message : 'Choose a valid schedule.';
     }
+    if (preview.textContent !== message) preview.textContent = message;
+    preview.classList.toggle('error', !value);
+    onDate?.(Temporal.Now.plainDateISO(resolveTimezone(zone.value)), selectedDay);
+    onValidity?.(Boolean(value));
+    return value;
   };
-  const quickDates = group('schedule-quick-dates');
-  for (const [days, name] of [
-    [0, 'Today'],
-    [1, 'Tomorrow'],
-    [7, 'In a week'],
-  ] as const) {
-    quickDates.append(
-      button(
-        name,
-        () => {
-          const now = Temporal.Now.zonedDateTimeISO(resolveTimezone(zone.value));
-          date.value = now.toPlainDate().add({ days }).toString();
-          if (days === 0 && (!clock.value || localInstant(wallTime(), zone.value) <= Date.now())) {
-            const later = now.add({ hours: 1 });
-            clock.value = later.toPlainDate().equals(now.toPlainDate())
-              ? later.toPlainTime().toString().slice(0, 5)
-              : '23:59';
-          }
-          update();
-        },
-        'small',
-      ),
-    );
-  }
+  const pickDate = (day: Temporal.PlainDate) => {
+    if (onDate) {
+      trigger.value = 'calendar';
+      repeat.input.checked = false;
+    }
+    date.value = day.toString();
+    update();
+  };
+  const pickRelativeDate = (days: number) =>
+    pickDate(Temporal.Now.plainDateISO(resolveTimezone(zone.value)).add({ days }));
   const calendar = group(
     'schedule-calendar',
-    quickDates,
     group('schedule-pair', label('Wake date', date), label('Wake time', clock)),
   );
+  if (!onDate) calendar.prepend(dateShortcuts(pickRelativeDate));
   const zoneField = label('Time zone', zone);
   // Carry the chosen clock time into a newly enabled recurrence.
   let recurrenceInitialized = Boolean(rule || template);
@@ -520,11 +609,14 @@ function scheduleForm(
       recurrenceInitialized = true;
     }
   });
+  const behavior = template
+    ? zoneField
+    : group('schedule-pair', label('Wake trigger', trigger), zoneField);
   const element = group(
     'stack compact schedule-form',
-    calendar,
-    template ? zoneField : group('schedule-pair', label('Wake trigger', trigger), zoneField),
-    repeat.label,
+    ...(onDate
+      ? [group('popup-schedule-fields', calendar, behavior, repeat.label)]
+      : [calendar, behavior, repeat.label]),
     fields,
     preview,
   );
@@ -532,26 +624,11 @@ function scheduleForm(
   update();
   return {
     element,
-    read: () => {
-      if (trigger.value !== 'calendar')
-        return {
-          wakeAt: Date.now() + 60000,
-          recurrence: undefined,
-          wakeOnStartup: true,
-          startupRecurring: trigger.value === 'startup-recurring',
-        };
-      const recurrence = readRule();
-      const wakeAt =
-        recurrence && !initial
-          ? nextOccurrence(recurrence, Date.now(), state.settings)
-          : initial && wallTime() === originalWhen && zone.value.trim() === originalZone
-            ? initial.wakeAt
-            : localInstant(wallTime(), zone.value.trim());
-      if (wakeAt === null)
-        throw new Error('This recurrence has no future occurrence. Adjust its days or last date.');
-      if (!Number.isFinite(wakeAt)) throw new Error('Enter a valid wake time.');
-      return { wakeAt, recurrence, wakeOnStartup: false, startupRecurring: false };
-    },
+    preview,
+    pickDate,
+    pickRelativeDate,
+    read,
+    refresh: update,
   };
 }
 
@@ -575,7 +652,11 @@ function shortcutDate(date: Temporal.PlainDate, title: string, showYear: boolean
 }
 
 async function renderPopup(): Promise<void> {
-  const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const [[active], commands] = await Promise.all([
+    chrome.tabs.query({ active: true, currentWindow: true }),
+    chrome.commands.getAll(),
+  ]);
+  void updateToolbarTooltip(commands);
   const windowId = active?.windowId ?? (await chrome.windows.getCurrent()).id;
   if (windowId === undefined) throw new Error('Open Snoozer in a normal browser window.');
   let scope: 'tab' | 'selected' | 'window' = 'tab';
@@ -584,6 +665,7 @@ async function renderPopup(): Promise<void> {
   const main = node('main', '', 'popup');
   const manage = node('a', 'Scheduled tabs', 'button small');
   manage.href = chrome.runtime.getURL('dashboard.html');
+  manage.title = commandTooltip('Scheduled tabs', commands, 'open-dashboard');
   manage.target = '_blank';
   manage.rel = 'noopener';
   const settingsLink = node('a', 'Settings', 'button small');
@@ -600,7 +682,6 @@ async function renderPopup(): Promise<void> {
       keyPanel.hidden = !keyPanel.hidden;
       keyToggle.setAttribute('aria-expanded', String(!keyPanel.hidden));
       if (keyPanel.hidden) return;
-      const commands = await chrome.commands.getAll();
       const list = node('dl');
       for (const command of commands) {
         const name =
@@ -626,6 +707,7 @@ async function renderPopup(): Promise<void> {
   main.append(group('header', node('h1', 'Snoozer', 'wordmark'), actions), keyPanel);
   const context = node('p', active?.title ?? '', 'tab-context');
   context.title = context.textContent ?? '';
+  context.setAttribute('aria-label', 'Tab title: ' + context.title);
   const scopePicker = select(
     [
       ['tab', 'This tab'],
@@ -642,6 +724,7 @@ async function renderPopup(): Promise<void> {
   });
   context.hidden = !active?.title;
   main.append(group('capture-context', scopePicker, context, bundle.label));
+  let captureCompleted = false;
   const captureRequests = new Map<string, string>();
   const capture = async (
     wakeAt: number,
@@ -650,12 +733,15 @@ async function renderPopup(): Promise<void> {
     startupRecurring = false,
     preset?: string,
     customSchedule?: CustomSchedule,
+    wallChoice?: WallChoice,
   ): Promise<void> => {
     if (wakeAt <= Date.now()) throw new Error('Choose a wake time in the future.');
     const request = {
       scope,
       windowId,
       tabId: active?.id,
+      derivedWake: Boolean(recurrence),
+      wallChoice,
       bundle: scope === 'selected' && bundle.input.checked,
       wakeAt,
       recurrence,
@@ -682,10 +768,13 @@ async function renderPopup(): Promise<void> {
       feedback(
         `Saved for ${wakeOnStartup ? 'the next browser startup' : formatTime(wakeAt)}.${typeof data.excluded === 'number' && data.excluded ? ` ${data.excluded} ineligible tabs were left open.` : ''}${typeof data.warning === 'string' ? ` ${data.warning}` : ''}`,
       );
+    captureCompleted = true;
     main.querySelectorAll<HTMLButtonElement>('.preset, .capture-submit').forEach((b) => {
       b.disabled = true;
     });
   };
+  let repeatLast: HTMLButtonElement | undefined;
+  let repeatDescription = '';
   if (state.lastSnooze) {
     const repeatRequestIds = new Map<string, string>();
     const repeatLastButton = button(
@@ -715,6 +804,7 @@ async function renderPopup(): Promise<void> {
           feedback(
             `Last schedule applied.${typeof data.excluded === 'number' && data.excluded ? ` ${data.excluded} ineligible tabs were left open.` : ''}${typeof data.warning === 'string' ? ` ${data.warning}` : ''}`,
           );
+        captureCompleted = true;
         main.querySelectorAll<HTMLButtonElement>('.preset,.capture-submit').forEach((b) => {
           b.disabled = true;
         });
@@ -737,15 +827,64 @@ async function renderPopup(): Promise<void> {
             ? recurrenceLabel(last.recurrence)
             : `About ${Math.round(last.delayMs / 60000)} minutes from now`;
     }
+    repeatLast = repeatLastButton;
+    repeatDescription = repeatLastButton.title;
     actions.append(repeatLastButton);
   }
+  const custom = node('details', '', 'custom-schedule');
+  let schedule: ReturnType<typeof scheduleForm> | undefined;
+  const calendar = miniCalendar(
+    Temporal.Now.plainDateISO(resolveTimezone(state.settings.timezone)),
+    (day) => {
+      custom.open = true;
+      ensureForm().pickDate(day);
+      calendar.focusDay();
+      revealDateFields();
+    },
+  );
   const choices = group('presets');
   const overflow = node('details', '', 'more-times');
   const additional = group('presets');
   overflow.append(node('summary', 'More times'), additional);
   const cards = new Map<string, HTMLButtonElement>();
   const titles = new Map<ShortcutId, string>();
+  const updateShortcutTooltips = () => {
+    const tomorrow = cards.get('tomorrow');
+    if (tomorrow)
+      tomorrow.title = commandTooltip(
+        'Tomorrow',
+        commands,
+        scope === 'selected' ? undefined : `snooze-${scope}-tomorrow`,
+      );
+    if (repeatLast)
+      repeatLast.title = commandTooltip(
+        repeatDescription,
+        commands,
+        scope === 'tab' ? 'repeat-last' : undefined,
+      );
+  };
+  scopePicker.addEventListener('change', updateShortcutTooltips);
+  let shortcutTimer: number | undefined;
   const drawChoices = () => {
+    window.clearTimeout(shortcutTimer);
+    const expiry = new Map<HTMLButtonElement, number>();
+    const expire = () => {
+      let soonest = Infinity;
+      for (const [card, at] of expiry) {
+        if (at > Date.now()) {
+          soonest = Math.min(soonest, at);
+          continue;
+        }
+        card.disabled = true;
+        card.title = 'This wake time has passed.';
+        card.querySelector('small')!.textContent = 'Time has passed';
+        expiry.delete(card);
+        calendar.preview();
+      }
+      if (Number.isFinite(soonest))
+        shortcutTimer = window.setTimeout(expire, Math.min(soonest - Date.now(), 2_147_483_647));
+    };
+    let focusedPreview: (() => void) | undefined;
     cards.clear();
     titles.clear();
     const zone = resolveTimezone(state.settings.timezone);
@@ -792,6 +931,24 @@ async function renderPopup(): Promise<void> {
           .toZonedDateTimeISO(displayZone)
           .toPlainDate();
         const sameDay = today.equals(date);
+        b.dataset.distance = distanceBand(today.until(date).days);
+        expiry.set(b, scheduledAt);
+        const showPreview = () => {
+          if (!b.disabled) calendar.preview(date, today);
+        };
+        b.addEventListener('pointerenter', showPreview);
+        b.addEventListener('pointerleave', () => {
+          if (focusedPreview) focusedPreview();
+          else calendar.preview();
+        });
+        b.addEventListener('focus', () => {
+          focusedPreview = showPreview;
+          showPreview();
+        });
+        b.addEventListener('blur', () => {
+          focusedPreview = undefined;
+          calendar.preview();
+        });
         const clock = new Intl.DateTimeFormat(undefined, {
           timeZone: displayZone,
           hour: 'numeric',
@@ -830,11 +987,15 @@ async function renderPopup(): Promise<void> {
       cards.set(key, b);
     }
     const pinned: readonly ShortcutId[] = state.settings.popupShortcuts ?? defaultPopupShortcuts;
-    choices.replaceChildren(...pinned.map((key) => cards.get(key)!));
+    const primary = pinned.slice(0, 6);
+    choices.replaceChildren(...primary.map((key) => cards.get(key)!));
     choices.hidden = !pinned.length;
     additional.replaceChildren(
+      ...pinned.slice(primary.length).map((key) => cards.get(key)!),
       ...all.filter(([key]) => !pinned.includes(key)).map(([key]) => cards.get(key)!),
     );
+    updateShortcutTooltips();
+    expire();
     overflow.hidden = !additional.childElementCount;
     if (!pinned.length) overflow.open = true;
   };
@@ -848,10 +1009,11 @@ async function renderPopup(): Promise<void> {
     customize.focus();
   };
   const customize = button(
-    'Customize shortcuts',
+    'Customize',
     () => {
       if (!panel.hidden) return closeEditor();
       panel.hidden = false;
+      calendar.preview();
       customize.setAttribute('aria-expanded', 'true');
       const expectedShortcuts = {
         popupShortcuts: [...(state.settings.popupShortcuts ?? defaultPopupShortcuts)],
@@ -880,28 +1042,88 @@ async function renderPopup(): Promise<void> {
   );
   customize.setAttribute('aria-label', 'Customize shortcuts');
   customize.setAttribute('aria-expanded', 'false');
-  main.append(group('quick-heading', node('h2', 'Quick snooze'), customize), panel, choices);
-  const custom = node('details', '', 'custom-schedule');
+  const quick = group(
+    'quick-column',
+    group('quick-heading', node('h2', 'Quick snooze'), customize),
+    choices,
+    overflow,
+  );
+  overflow.addEventListener('toggle', () => {
+    if (overflow.open && custom.open && quick.scrollHeight > quick.clientHeight)
+      quick.scrollTop += overflow.getBoundingClientRect().top - quick.getBoundingClientRect().top;
+  });
+  function revealDateFields(): void {
+    // Chrome sizes its toolbar bubble after the disclosure opens. Only scroll the portion
+    // of the one-time form actually covered by the pinned confirmation.
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        if (
+          !custom.open ||
+          !schedule ||
+          !schedule.element.getClientRects().length ||
+          schedule.element.querySelector('.recurrence-fields:not([hidden])')
+        )
+          return;
+        const footerTop = footer.getBoundingClientRect().top;
+        const overlap = schedule.element.getBoundingClientRect().bottom + 6 - footerTop;
+        if (footerTop > 0 && overlap > 0) window.scrollBy(0, Math.ceil(overlap));
+      }),
+    );
+  }
+  const confirmation = group('schedule-confirmation');
+  const footer = group('popup-footer', confirmation, status);
   custom.append(node('summary', 'Custom date or recurring snooze'));
-  custom.addEventListener('toggle', () => {
-    if (!custom.open || custom.querySelector('form')) return;
+  function ensureForm(): ReturnType<typeof scheduleForm> {
+    if (schedule) return schedule;
     const form = node('form', '', 'stack');
-    const schedule = scheduleForm();
-    form.append(schedule.element);
+    form.id = 'popup-schedule';
     const submit = node('button', 'Snooze with this schedule', 'primary capture-submit');
     submit.type = 'submit';
-    form.append(submit);
+    submit.setAttribute('form', form.id);
+    let saving = false;
+    const draft = scheduleForm(undefined, undefined, calendar.sync, (valid) => {
+      submit.disabled = !valid || saving || captureCompleted;
+    });
+    schedule = draft;
+    form.append(draft.element);
+    draft.preview.id = 'schedule-preview';
+    submit.setAttribute('aria-describedby', draft.preview.id);
+    confirmation.append(draft.preview, submit);
     form.addEventListener('submit', (e) => {
       e.preventDefault();
+      const value = draft.refresh();
+      if (!value || submit.disabled) return;
+      saving = submit.disabled = true;
       void run(async () => {
-        const value = schedule.read();
-        await capture(value.wakeAt, value.recurrence, value.wakeOnStartup, value.startupRecurring);
-      }, submit);
+        try {
+          await capture(
+            value.wakeAt,
+            value.recurrence,
+            value.wakeOnStartup,
+            value.startupRecurring,
+            undefined,
+            undefined,
+            value.wallChoice,
+          );
+        } finally {
+          saving = false;
+          draft.refresh();
+        }
+      });
     });
     custom.append(form);
+    return draft;
+  }
+  custom.addEventListener('toggle', () => {
+    if (custom.open) ensureForm();
   });
-  overflow.name = custom.name = 'snooze-options';
-  main.append(group('popup-options', overflow, custom));
+  const quickDates = dateShortcuts((days) => {
+    custom.open = true;
+    ensureForm().pickRelativeDate(days);
+    revealDateFields();
+  });
+  calendar.element.append(quickDates);
+  main.append(group('snooze-layout', quick, group('date-column', calendar.element, custom)), panel);
   const recovery = state.jobs.filter((j) => j.status === 'recovery').length;
   if (recovery) {
     const link = node('a', `${recovery} need recovery`);
@@ -909,7 +1131,7 @@ async function renderPopup(): Promise<void> {
     link.target = '_blank';
     main.append(link);
   }
-  main.append(status);
+  main.append(footer);
   root.replaceChildren(main);
 }
 
@@ -1398,7 +1620,11 @@ function editJob(job: Job, content: HTMLElement): void {
   const title = input('text', job.title);
   title.required = true;
   title.maxLength = 500;
-  const schedule = scheduleForm(job);
+  const save = node('button', 'Save changes', 'primary');
+  save.type = 'submit';
+  const schedule = scheduleForm(job, undefined, undefined, (valid) => {
+    save.disabled = !valid;
+  });
   const members = job.members.map((member) => {
     const memberTitle = input('text', member.title);
     const url = input('url', member.url);
@@ -1422,8 +1648,6 @@ function editJob(job: Job, content: HTMLElement): void {
     form.append(
       node('p', 'Changes update the saved template. Already-open windows are not changed.', 'hint'),
     );
-  const save = node('button', 'Save changes', 'primary');
-  save.type = 'submit';
   form.append(
     group(
       'row',
@@ -1456,6 +1680,8 @@ function editJob(job: Job, content: HTMLElement): void {
       await send({
         type: 'edit',
         id: job.id,
+        expectedRevision: job.revision,
+        wallChoice: value.wallChoice,
         patch: {
           title: title.value.trim(),
           wakeAt: value.wakeAt,
@@ -1567,14 +1793,42 @@ function renderHistory(content: HTMLElement): void {
           );
           const save = node('button', 'Create snooze', 'primary');
           save.type = 'submit';
-          form.append(save);
+          const warning = node('p', '', 'date-preview error');
+          warning.setAttribute('aria-live', 'polite');
+          let expiry: number | undefined;
+          const validate = () => {
+            window.clearTimeout(expiry);
+            try {
+              const at = chosenWake(when.value, state.settings.timezone);
+              save.disabled = false;
+              warning.hidden = true;
+              expiry = window.setTimeout(
+                () => {
+                  if (form.isConnected) validate();
+                },
+                Math.min(at - Date.now(), 2_147_483_647),
+              );
+              return at;
+            } catch (error) {
+              warning.textContent =
+                error instanceof Error ? error.message : 'Choose a valid wake time.';
+              warning.hidden = false;
+              save.disabled = true;
+            }
+          };
+          when.addEventListener('input', validate);
+          form.append(warning, save);
+          validate();
           form.addEventListener('submit', (e) => {
             e.preventDefault();
+            const at = validate();
+            if (at === undefined) return;
             void run(async () => {
               await send({
                 type: 'resnooze',
                 id: entry.id,
-                wakeAt: localInstant(when.value, state.settings.timezone),
+                wakeAt: at,
+                wallChoice: { value: when.value, zone: state.settings.timezone },
               });
               editorOpen = false;
               section = 'pending';
@@ -1605,13 +1859,58 @@ function renderHistory(content: HTMLElement): void {
 }
 
 function download(data: unknown, name: string): void {
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = node('a');
   a.href = url;
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function archiveFileForm(): HTMLFormElement {
+  const archiveForm = node('form', '', 'editor');
+  const file = input('file');
+  file.accept = '.json,application/json';
+  file.required = true;
+  const ack = checkbox(
+    'I exported the recovery data and want to replace it from this Snoozer archive.',
+  );
+  const submit = node('button', 'Restore archive paused', 'danger');
+  submit.type = 'submit';
+  archiveForm.append(
+    node('h2', 'Restore an independent backup'),
+    node(
+      'p',
+      'Choose a complete Snoozer export. This replaces the current data, including settings and history. Restored schedules stay paused for review.',
+      'hint',
+    ),
+    label('Snoozer archive', file),
+    ack.label,
+    submit,
+  );
+  archiveForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    void run(async () => {
+      if (!ack.input.checked)
+        throw new Error('Export the recovery data and confirm replacement first.');
+      const chosen = file.files?.[0];
+      if (!chosen) throw new Error('Choose a Snoozer archive.');
+      if (chosen.size > ARCHIVE_FILE_LIMIT)
+        throw new Error('Backup files must be at most 256 MiB.');
+      const url = URL.createObjectURL(chosen);
+      try {
+        await send({
+          type: 'restore-archive-file',
+          token: url.slice(url.lastIndexOf('/') + 1),
+        });
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+      location.reload();
+    }, submit);
+  });
+  return archiveForm;
 }
 
 function renderData(content: HTMLElement): void {
@@ -1704,7 +2003,9 @@ function renderData(content: HTMLElement): void {
     ),
   );
   const backupList = group('stack');
-  content.append(backupList);
+  const archive = node('details');
+  archive.append(node('summary', 'Restore a complete Snoozer backup'), archiveFileForm());
+  content.append(backupList, archive);
   const form = node('form', '', 'editor');
   form.append(node('h2', 'Import snoozes'));
   const file = input('file');
@@ -1734,8 +2035,10 @@ function renderData(content: HTMLElement): void {
     void run(async () => {
       const chosen = file.files?.[0];
       if (!chosen) return;
-      if (chosen.size > 10 * 1024 * 1024)
-        throw new Error('This file is larger than 10 MB. Split or inspect it before importing.');
+      if (chosen.size > IMPORT_FILE_LIMIT)
+        throw new Error(
+          'Additive imports support files up to 16 MiB. For a complete Snoozer export, use “Restore a complete Snoozer backup”.',
+        );
       text.value = await chosen.text();
       dataDraft = true;
       approvedText = undefined;
@@ -2281,40 +2584,7 @@ function renderStartupRecovery(error: unknown): void {
   );
   main.append(backups, status);
   root.replaceChildren(main);
-  const archiveForm = node('form', '', 'editor');
-  const file = input('file');
-  file.accept = '.json,application/json';
-  file.required = true;
-  const ack = checkbox(
-    'I exported the recovery data and want to replace it from this Snoozer archive.',
-  );
-  const submit = node('button', 'Restore archive paused', 'danger');
-  submit.type = 'submit';
-  archiveForm.append(
-    node('h2', 'Restore an independent backup'),
-    node(
-      'p',
-      'Choose a complete Snoozer export. This replaces the current data, including settings and history. Restored schedules stay paused for review.',
-      'hint',
-    ),
-    label('Snoozer archive', file),
-    ack.label,
-    submit,
-  );
-  archiveForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    void run(async () => {
-      if (!ack.input.checked)
-        throw new Error('Export the recovery data and confirm replacement first.');
-      const chosen = file.files?.[0];
-      if (!chosen) throw new Error('Choose a Snoozer archive.');
-      if (chosen.size > 10 * 1024 * 1024)
-        throw new Error('This archive is larger than 10 MB. Inspect it before restoring.');
-      await send({ type: 'restore-archive', text: await chosen.text() });
-      location.reload();
-    }, submit);
-  });
-  main.insertBefore(archiveForm, status);
+  main.insertBefore(archiveFileForm(), status);
 }
 void start().catch((error) => {
   feedback(error instanceof Error ? error.message : String(error), true);

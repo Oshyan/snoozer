@@ -1,4 +1,4 @@
-import type { Job, Member } from '../core/model';
+import { eligibleUrl, matchesDestination, type Job, type Member } from '../core/model';
 export interface Browser {
   session(): Promise<string>;
   fileAccessAllowed(): Promise<boolean>;
@@ -13,7 +13,15 @@ export interface Browser {
     bounds?: Job['bounds'],
   ): Promise<{ windowId: number; tabId: number }>;
   createTab(windowId: number, url: string): Promise<number>;
-  navigate(id: number, member: Member): Promise<void>;
+  navigate(id: number, member: Member, marker: string): Promise<void>;
+  confirmNavigation(
+    id: number,
+    windowId: number,
+    marker: string,
+    destination: string,
+    justRequested: boolean,
+  ): Promise<boolean>;
+  watchPending?(ids: number[]): void;
   find(url: string): Promise<chrome.tabs.Tab[]>;
   finish(job: Job, ids: number[]): Promise<void>;
   sound?(): Promise<void>;
@@ -22,6 +30,36 @@ export interface Browser {
   marker(token: string): string;
 }
 export class ChromeBrowser implements Browser {
+  private pending = new Set<number>();
+  constructor(private readonly navigationChanged?: () => void) {}
+  private readonly changed = (id: number, change: { url?: string; status?: string }) => {
+    if ((change.url || change.status === 'complete') && this.pending.has(id))
+      this.navigationChanged?.();
+  };
+  private readonly removed = (id: number) => {
+    if (this.pending.has(id)) this.navigationChanged?.();
+  };
+  watchPending(ids: number[]) {
+    if (!this.navigationChanged) return;
+    const previous = this.pending;
+    this.pending = new Set(ids);
+    if (!ids.length && previous.size) {
+      chrome.tabs.onUpdated.removeListener(this.changed);
+      chrome.tabs.onRemoved.removeListener(this.removed);
+    } else if (ids.length && !previous.size) {
+      chrome.tabs.onUpdated.addListener(this.changed);
+      chrome.tabs.onRemoved.addListener(this.removed);
+    }
+    // Cover a commit between the engine's snapshot and installing the listener.
+    for (const id of this.pending) {
+      if (!previous.has(id))
+        void this.tab(id)
+          .then((tab) => {
+            if (this.pending.has(id) && !tab?.pendingUrl) this.navigationChanged?.();
+          })
+          .catch(() => {}); // The watchdog also checks these tabs.
+    }
+  }
   fileAccessAllowed() {
     return chrome.extension.isAllowedFileSchemeAccess();
   }
@@ -85,20 +123,99 @@ export class ChromeBrowser implements Browser {
     if (tab.id === undefined) throw new Error('Chrome did not acknowledge the new tab.');
     return tab.id;
   }
-  async navigate(id: number, member: Member) {
+  private async waitForTab(
+    id: number,
+    ready: (tab: chrome.tabs.Tab) => boolean,
+    failure: string,
+    snapshotAfterMs?: number,
+  ) {
+    const result = Promise.withResolvers<boolean>();
+    const check = (tab: chrome.tabs.Tab) => {
+      try {
+        if (ready(tab)) result.resolve(true);
+      } catch (error) {
+        result.reject(error);
+      }
+    };
+    const updated = (tabId: number, _change: unknown, tab: chrome.tabs.Tab) => {
+      if (tabId === id) check(tab);
+    };
+    const removed = (tabId: number) => {
+      if (tabId === id) result.reject(new Error('The destination tab was closed.'));
+    };
+    chrome.tabs.onUpdated.addListener(updated);
+    chrome.tabs.onRemoved.addListener(removed);
+    const timer = setTimeout(
+      () =>
+        snapshotAfterMs === undefined ? result.reject(new Error(failure)) : result.resolve(false),
+      snapshotAfterMs ?? 15000,
+    );
+    try {
+      // Subscribe before the snapshot to cover a commit between the two.
+      chrome.tabs.get(id).then(check, result.reject);
+      return await result.promise;
+    } finally {
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(updated);
+      chrome.tabs.onRemoved.removeListener(removed);
+    }
+  }
+  async confirmNavigation(
+    id: number,
+    windowId: number,
+    marker: string,
+    destination: string,
+    justRequested: boolean,
+  ) {
+    const committed = (tab: chrome.tabs.Tab, immediate: boolean) => {
+      if (tab.windowId !== windowId)
+        throw new Error('The destination tab moved to another window.');
+      if (matchesDestination(tab.url, destination)) return true;
+      if (tab.url && eligibleUrl(tab.url)) {
+        if (immediate) return true; // An immediate redirect during the original request.
+        throw new Error(
+          'The tab reached a different address while loading. Review it before completing this wake.',
+        );
+      }
+      return false;
+    };
+    if (justRequested && (await this.waitForTab(id, (tab) => committed(tab, true), '', 200)))
+      return true;
+    const tab = await this.tab(id);
+    if (!tab) throw new Error('The destination tab was closed.');
+    if (committed(tab, false)) return true;
+    if (tab.url === marker && matchesDestination(tab.pendingUrl, destination)) return false;
+    throw new Error(
+      'Chrome has no confirmed or pending destination. Check the tab before resuming.',
+    );
+  }
+  async navigate(id: number, member: Member, marker: string) {
     if (new URL(member.url).protocol === 'file:' && !(await this.fileAccessAllowed()))
       throw new Error(
         'Enable “Allow access to file URLs” in Snoozer’s Chrome extension details, then resume recovery.',
       );
+    // A second navigation can be superseded by the initial load of a new
+    // background tab, even when tabs.update resolves with the destination pending.
+    await this.waitForTab(
+      id,
+      (tab) => {
+        if (tab.pendingUrl && tab.pendingUrl !== marker)
+          throw new Error('The destination tab changed before it was ready.');
+        return tab.url === marker && tab.status === 'complete';
+      },
+      'Chrome has not finished preparing the destination tab.',
+    );
     await chrome.tabs.update(id, { url: member.url, pinned: member.pinned });
   }
   async find(url: string) {
     return (await this.tabs()).filter((t) => t.url === url || t.pendingUrl === url);
   }
   async finish(job: Job, ids: number[]) {
+    const windowId = job.occurrence!.windowId!;
+    const present = new Set((await this.tabs(windowId)).map((tab) => tab.id));
     const groups = new Map<string, { meta: NonNullable<Member['group']>; ids: number[] }>();
     job.members.forEach((m, i) => {
-      if (m.group && !m.pinned) {
+      if (m.group && !m.pinned && present.has(ids[i])) {
         const entry = groups.get(m.group.id) ?? { meta: m.group, ids: [] };
         entry.ids.push(ids[i]);
         groups.set(m.group.id, entry);
@@ -107,7 +224,7 @@ export class ChromeBrowser implements Browser {
     for (const { meta, ids: members } of groups.values()) {
       const groupId = await chrome.tabs.group({
         tabIds: members as [number, ...number[]],
-        createProperties: { windowId: (await chrome.tabs.get(members[0])).windowId },
+        createProperties: { windowId },
       });
       await chrome.tabGroups.update(groupId, {
         title: meta.title,
@@ -116,7 +233,8 @@ export class ChromeBrowser implements Browser {
       });
     }
     const active = job.members.findIndex((m) => m.active);
-    if (active >= 0) await chrome.tabs.update(ids[active], { active: true });
+    if (active >= 0 && present.has(ids[active]))
+      await chrome.tabs.update(ids[active], { active: true });
   }
   async sound() {
     if (!(await chrome.offscreen.hasDocument()))
@@ -137,6 +255,11 @@ export class ChromeBrowser implements Browser {
     else await chrome.alarms.create('due', { when: Math.max(Date.now() + 1000, when) });
   }
   marker(token: string) {
-    return chrome.runtime.getURL('marker.html') + '#' + encodeURIComponent(token);
+    // Chrome normalizes about: URLs to lowercase when opening a tab.
+    // Escape capitals as well, so imported member IDs keep their identity.
+    const encoded = encodeURIComponent(token).replace(/[A-Z]|%[0-9A-F]{2}/g, (c) =>
+      c.startsWith('%') ? c.toLowerCase() : '%' + c.charCodeAt(0).toString(16),
+    );
+    return 'about:blank#' + chrome.runtime.getURL('marker.html') + '#' + encoded;
   }
 }

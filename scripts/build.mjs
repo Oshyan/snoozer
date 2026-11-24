@@ -9,6 +9,7 @@ await build({
   entryPoints: {
     background: 'src/background.ts',
     app: 'src/ui/app.ts',
+    marker: 'src/ui/marker.ts',
     offscreen: 'src/ui/offscreen.ts',
   },
   bundle: true,

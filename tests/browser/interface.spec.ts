@@ -137,7 +137,7 @@ test('representative popup and dashboard visual captures', async ({ app }, testI
   });
   for (const theme of ['light', 'dark'] as const) {
     await app.command({ type: 'settings', patch: { theme } });
-    await popup.setViewportSize({ width: 400, height: 600 });
+    await popup.setViewportSize({ width: 580, height: 600 });
     await popup.goto(`chrome-extension://${app.id}/popup.html`);
     await expect(popup.getByRole('heading', { name: 'Snoozer', exact: true })).toBeVisible();
     const main = popup.getByRole('main');

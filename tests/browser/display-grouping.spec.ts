@@ -1,4 +1,5 @@
 import { test, expect } from './harness';
+import type { State } from '../../src/core/model';
 
 const wakeAt = Date.parse('2040-01-15T15:00:00Z');
 const records = () =>
@@ -95,7 +96,61 @@ test('display grouping preserves independent jobs, schedules and wake destinatio
     .locator('.bulk-actions')
     .getByRole('button', { name: 'Wake now', exact: true })
     .click();
-  await app.waitForUrls(['https://example.com/group-one', 'https://example.com/group-two']);
+  try {
+    await app.waitForUrls(['https://example.com/group-one', 'https://example.com/group-two']);
+  } catch (failure) {
+    // Read the committed journal directly. Sending a runtime message here could
+    // restart the worker and change the very state we need to diagnose.
+    testInfo.setTimeout(testInfo.timeout + 75_000);
+    try {
+      for (const delay of [0, 65_000]) {
+        if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+        const evidence = await app.page.evaluate(
+          async (ids) => {
+            const db = await new Promise<IDBDatabase>((resolve, reject) => {
+              const open = indexedDB.open('snoozer', 1);
+              open.onsuccess = () => resolve(open.result);
+              open.onerror = () => reject(open.error);
+            });
+            try {
+              const state = await new Promise<State>((resolve, reject) => {
+                const current = db.transaction('records').objectStore('records').get('current');
+                current.onsuccess = () => resolve(current.result);
+                current.onerror = () => reject(current.error);
+              });
+              return {
+                at: Date.now(),
+                jobs: state.jobs.filter((job) => ids.includes(job.id)),
+                wakes: state.history.filter(
+                  (entry) => entry.action === 'woke' && ids.includes(entry.job.id),
+                ),
+                tabs: (await chrome.tabs.query({})).map(
+                  ({ id, windowId, url, pendingUrl, status }) => ({
+                    id,
+                    windowId,
+                    url,
+                    pendingUrl,
+                    status,
+                  }),
+                ),
+              };
+            } finally {
+              db.close();
+            }
+          },
+          oneTime.map((job) => job.id),
+        );
+        await testInfo.attach(delay ? 'wake-after-watchdog-interval' : 'wake-at-timeout', {
+          body: JSON.stringify(evidence),
+          contentType: 'application/json',
+        });
+        if (!evidence.jobs.length) break;
+      }
+    } catch (error) {
+      testInfo.annotations.push({ type: 'wake diagnostics', description: String(error) });
+    }
+    throw failure;
+  }
   await expect
     .poll(
       async () =>

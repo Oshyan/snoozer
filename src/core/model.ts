@@ -1,3 +1,5 @@
+export const IMPORT_FILE_LIMIT = 16 * 1024 * 1024;
+export const ARCHIVE_FILE_LIMIT = 256 * 1024 * 1024;
 export type Recurrence = {
   frequency: 'hourly' | 'daily' | 'weekly' | 'monthly' | 'yearly' | 'interval';
   time: string;
@@ -11,6 +13,7 @@ export type Recurrence = {
   anchorDate?: string;
   until?: string;
   untilInstant?: number;
+  missingMonthDay?: 'skip';
 };
 export type Member = {
   id: string;
@@ -25,9 +28,16 @@ export type Member = {
     collapsed: boolean;
   };
 };
+// Legacy pages used the raw member ID after the colon. New journals keep
+// member IDs in their own namespace, including an imported ID named "anchor".
+export function restoreMemberToken(marker: string, occurrence: string, member: string): string {
+  return marker.startsWith('about:blank#')
+    ? occurrence + ':member:' + member
+    : occurrence + ':' + member;
+}
 export type Progress = {
   memberId: string;
-  phase: 'pending' | 'creating' | 'created' | 'navigating' | 'done';
+  phase: 'pending' | 'creating' | 'created' | 'navigating' | 'loading' | 'done';
   tabId?: number;
   marker: string;
 };
@@ -37,9 +47,10 @@ export type Occurrence = {
   consume: boolean;
   returnStatus?: 'paused' | 'scheduled';
   session: string;
-  phase: 'opening' | 'restoring' | 'finalizing';
+  phase: 'queued' | 'opening' | 'restoring' | 'finalizing';
   windowId?: number;
   anchorId?: number;
+  layoutApplied?: boolean;
   anchor: string;
   progress: Progress[];
 };
@@ -50,6 +61,7 @@ export type Job = {
   kind: 'tab' | 'window';
   members: Member[];
   wakeAt: number;
+  deadlineBasis?: { date: string; time: string; zone: string };
   createdAt: number;
   updatedAt: number;
   status: 'capturing' | 'scheduled' | 'paused' | 'restoring' | 'recovery';
@@ -151,6 +163,8 @@ export type State = {
   quarantine: { source: string; raw: unknown; reason: string }[];
   lastSnooze?: LastSchedule;
   cleanup?: CleanupEntry[];
+  browserStartup?: string;
+  deadlineVersion?: 1;
 };
 export const defaultSettings = (): Settings => ({
   popupShortcuts: [...defaultPopupShortcuts],
@@ -178,6 +192,7 @@ export const defaultSettings = (): Settings => ({
 });
 export const emptyState = (): State => ({
   schema: 1,
+  deadlineVersion: 1,
   revision: 0,
   jobs: [],
   history: [],
@@ -188,6 +203,10 @@ export const emptyState = (): State => ({
   quarantine: [],
   cleanup: [],
 });
+// Chrome canonicalizes host case, omitted slashes and default ports.
+export function matchesDestination(actual: string | undefined, saved: string): boolean {
+  return actual !== undefined && (actual === saved || actual === new URL(saved).href);
+}
 export const eligibleUrl = (url: string): boolean => {
   try {
     const parsed = new URL(url);
@@ -200,7 +219,10 @@ export const eligibleUrl = (url: string): boolean => {
     return false;
   }
 };
+export type WallChoice = { value: string; zone: string };
 export type CaptureRequest = {
+  wallChoice?: WallChoice;
+  derivedWake?: boolean;
   scope: 'tab' | 'selected' | 'window';
   windowId: number;
   tabId?: number;
@@ -231,12 +253,14 @@ export type Command =
   | { type: 'undo'; ids: string[] }
   | {
       type: 'edit';
+      expectedRevision?: number;
+      wallChoice?: WallChoice;
       id: string;
       patch: Partial<
         Pick<Job, 'title' | 'wakeAt' | 'members' | 'wakeOnStartup' | 'startupRecurring'>
       > & { recurrence?: Recurrence | null };
     }
-  | { type: 'resnooze'; id: string; wakeAt: number }
+  | { type: 'resnooze'; id: string; wakeAt: number; wallChoice?: WallChoice }
   | {
       type: 'settings';
       patch: Partial<Settings>;
@@ -251,12 +275,17 @@ export type Command =
   | { type: 'import'; text: string; allowDuplicates?: boolean }
   | { type: 'activate'; ids: string[] }
   | { type: 'recover'; id: string; action: 'resume' | 'complete' | 'retry' }
-  | { type: 'reconcile' }
+  | { type: 'reconcile'; browserStarted?: boolean }
   | { type: 'backups' }
   | { type: 'restore-backup'; index: number; token?: string }
-  | { type: 'restore-archive'; text: string };
+  | { type: 'restore-archive'; text: string }
+  | { type: 'restore-archive-file'; token: string };
 export type Response = { ok: true; state?: State; data?: unknown } | { ok: false; error: string };
-export type ImportConflict = { incomingId: string; existingId: string; title: string };
+export type ImportConflict = {
+  incomingId: string;
+  existingId: string;
+  title: string;
+};
 export type ImportPreview = {
   batchId: string;
   format: string;

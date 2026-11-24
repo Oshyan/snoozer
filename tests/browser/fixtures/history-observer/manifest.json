@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "Disposable history observer",
+  "version": "1",
+  "permissions": ["history", "sessions", "tabs"],
+  "background": {
+    "service_worker": "observe.js"
+  }
+}

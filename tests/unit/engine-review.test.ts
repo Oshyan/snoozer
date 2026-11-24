@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { Engine } from '../../src/core/engine';
-import { emptyState, type State, type Job, type Member } from '../../src/core/model';
+import { eligibleUrl, emptyState, type State, type Job, type Member } from '../../src/core/model';
 import type { Store } from '../../src/platform/store';
 import type { Browser } from '../../src/platform/browser';
 class Memory implements Store {
@@ -72,6 +72,10 @@ class BrowserFixture implements Browser {
   async find(url: string) {
     return (await this.tabs()).filter((t) => t.url === url);
   }
+  async confirmNavigation(id: number) {
+    if (!eligibleUrl(this.items.get(id)?.url ?? '')) throw new Error('Navigation did not commit');
+    return true;
+  }
   async finish() {}
   async notify() {}
   async alarm() {}
@@ -106,7 +110,12 @@ const setup = (j: Job) => {
 describe('independent reliability review', () => {
   it('missing created marker after browser restart enters visible recovery without changing browser state', async () => {
     const { store, browser, engine } = setup(job());
-    store.fail = 6;
+    const save = store.save.bind(store);
+    store.save = async (state) => {
+      if (state.jobs[0]?.occurrence?.progress[0]?.phase === 'navigating')
+        throw new Error('Stop before navigation intent is saved');
+      await save(state);
+    };
     await engine.dispatch({ type: 'reconcile' });
     expect(store.state.jobs[0].occurrence?.progress[0].phase).toBe('created');
     const memberId = store.state.jobs[0].occurrence!.progress[0].tabId!;
@@ -127,7 +136,7 @@ describe('independent reliability review', () => {
     expect(browser.opened).toBe(0);
     expect(store.state.jobs[0].startupSession).toBe('first');
     browser.sessionId = 'second';
-    await engine.dispatch({ type: 'reconcile' });
+    await engine.dispatch({ type: 'reconcile', browserStarted: true });
     expect(browser.opened).toBe(1);
   });
   it('wake now on a paused recurring series preserves the paused schedule', async () => {
@@ -209,4 +218,134 @@ describe('late browser effects and checkpoint interruptions', () => {
     expect(browser.opened).toBe(1);
     expect(store.state.jobs).toHaveLength(0);
   });
+});
+
+describe('overlapping wake intents', () => {
+  for (const order of [
+    [false, true],
+    [true, false],
+    [true, true],
+    [false, false],
+  ]) {
+    it('coalesces ' + order.join(' then ') + ' without losing either intent', async () => {
+      const original = now + 86_400_000;
+      const { store, browser, engine } = setup(
+        job({
+          wakeAt: original,
+          recurrence: { frequency: 'daily', time: '12:00', timezone: 'UTC' },
+        }),
+      );
+      const commands = order.map((consume, i) => ({
+        type: 'wake' as const,
+        ids: ['job'],
+        requestId: 'wake-' + i,
+        consume,
+      }));
+      expect((await Promise.all(commands.map((c) => engine.dispatch(c)))).every((r) => r.ok)).toBe(
+        true,
+      );
+      const restarted = new Engine(store, browser, () => now);
+      for (const c of commands) expect((await restarted.dispatch(c)).ok).toBe(true);
+      expect(store.state.jobs[0].wakeAt).toBe(original + (order.includes(true) ? 86_400_000 : 0));
+      expect(browser.opened).toBe(1);
+      expect(store.state.history).toHaveLength(1);
+    });
+  }
+  it('preserves pause and retires an exhausted series after upgrading an early wake', async () => {
+    for (const ends of [false, true]) {
+      const original = now + 86_400_000;
+      const { store, browser, engine } = setup(
+        job({
+          status: 'paused',
+          wakeAt: original,
+          recurrence: {
+            frequency: 'daily',
+            timezone: 'UTC',
+            time: '12:00',
+            ...(ends ? { untilInstant: original } : {}),
+          },
+        }),
+      );
+      expect(
+        (
+          await Promise.all(
+            [false, true, true].map((consume, i) =>
+              engine.dispatch({
+                type: 'wake',
+                ids: ['job'],
+                consume,
+                requestId: 'wake-' + i,
+              }),
+            ),
+          )
+        ).every((r) => r.ok),
+      ).toBe(true);
+      expect(store.state.jobs.map((j) => [j.status, j.wakeAt])).toEqual(
+        ends ? [] : [['paused', original + 86_400_000]],
+      );
+      expect(browser.opened).toBe(1);
+    }
+  });
+});
+
+describe('floating hourly deadline after travel', () => {
+  const saved = Date.parse('2027-01-06T15:15:00Z');
+  const rule = {
+    frequency: 'hourly' as const,
+    time: '00:15',
+    timezone: 'local',
+  };
+  const cases = [
+    ['America/New_York', 'America/Los_Angeles', '14:16', '15:15'],
+    ['America/Los_Angeles', 'America/New_York', '14:16', '15:15'],
+    ['America/New_York', 'Asia/Kolkata', '14:20', '14:45'],
+    ['America/New_York', 'Asia/Kathmandu', '14:40', '15:30'],
+    ['America/New_York', 'Asia/Kolkata', '16:20', '15:15'],
+    ['America/New_York', 'Asia/Kolkata', '08:00', '14:45'],
+  ] as const;
+  for (const [from, to, reference, expected] of cases) {
+    it(from + ' to ' + to + ' at ' + reference, async () => {
+      const { reboundDeadline } = await import('../../src/core/recurrence');
+      const clock = (time: string) => Date.parse('2027-01-06T' + time + ':00Z');
+      const basis = {
+        zone: from,
+        time: from === 'America/New_York' ? '10:15' : '07:15',
+        date: '2027-01-06',
+      };
+      const j = job({ wakeAt: saved, deadlineBasis: basis, recurrence: rule });
+      const rebased = reboundDeadline(j, emptyState().settings, to, clock(reference))!;
+      expect(rebased.wakeAt).toBe(clock(expected));
+      expect(
+        reboundDeadline(
+          { ...j, wakeAt: rebased.wakeAt, deadlineBasis: rebased.basis },
+          emptyState().settings,
+          to,
+          clock(reference),
+        ),
+      ).toBeUndefined();
+    });
+  }
+});
+
+it('persists an explicit advance while an earlier wake is still loading', async () => {
+  const original = now + 86_400_000;
+  const { store, browser, engine } = setup(job({
+    wakeAt: original, recurrence: {frequency: 'daily', time: '12:00', timezone: 'UTC'}
+  }));
+  let committed = false;
+  browser.confirmNavigation = async () => committed;
+  const ordinary = {type: 'wake' as const, ids: ['job'], requestId: 'extra'};
+  expect((await engine.dispatch(ordinary)).ok).toBe(true);
+  expect(store.state.jobs[0].occurrence?.consume).toBe(false);
+  const explicit = {...ordinary, consume: true, requestId: 'consume'};
+  const restarted = new Engine(store, browser, () => now);
+  expect((await restarted.dispatch(explicit)).ok).toBe(true);
+  expect(store.state.jobs[0].occurrence?.consume).toBe(true);
+  committed = true;
+  const resumed = new Engine(store, browser, () => now);
+  expect((await resumed.dispatch({type:'reconcile'})).ok).toBe(true);
+  for(const command of [ordinary,explicit]) expect((await resumed.dispatch(command)).ok).toBe(true);
+  expect(store.state.jobs[0].wakeAt).toBe(original+86_400_000);
+  expect(store.state.history).toHaveLength(1);
+  expect(browser.opened).toBe(1);
 });

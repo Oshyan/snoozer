@@ -16,21 +16,23 @@ Snooze tabs on a repeat schedule or bring a whole window back with its tab order
 
 ## Detailed description
 
-Put an article away until Friday, bring up your planning notes every Monday, or set aside a whole research window until you need it again. When that window wakes, it opens in its own window with the tabs in order, the pins in place, and the groups together.
+Point to “Next week” and Snoozer’s mini-calendar lights up the day your tab will return. Have a different day in mind? Click it on the calendar, choose a time, and snooze.
 
-Choose a time right from the toolbar. Each shortcut shows when the tab will wake. Create your own shortcuts, give them names like “Friday reading,” and put the ones you use most at the front.
+Each shortcut shows its wake time. A colored bar gives you a quick sense of how far away that is. Create shortcuts like “Friday reading” or “In three days,” choose their icons, and put your favorites first.
 
-Snooze a single tab, a link, selected tabs, or a whole window. Set a date, choose the next browser startup, or repeat on selected weekdays, monthly dates, or another interval. You can wake a recurring tab early and still keep its next scheduled wake.
+Snooze a tab, a link, selected tabs, or a whole window. A snoozed window comes back in its own window with the tab order, pins, active tab, and Chrome groups preserved.
 
-Switching from another snoozer? Preview a supported export from Tab Snooze Continued, Delayo, Snooooze, or Snoozz Local. Snoozer carries over the repeat schedules the file describes. Imported tabs start paused so you can check them before they wake.
+Bring your planning notes back every Monday, on selected dates each month, or when Chrome next starts. Open a recurring tab early for an extra visit and keep its next scheduled wake.
 
-Snoozer saves your chosen tab titles, addresses, and schedules in your Chrome profile. If Chrome was closed at wake time, Snoozer checks for missed snoozes when it starts again. If a restore is interrupted and the result is uncertain, Recovery lets you inspect it before trying again.
+Switching from another snoozer? Preview an export from Tab Snooze Continued, Delayo, Snooooze, or Snoozz Local. Check the wake times and supported repeat schedules before activating them.
+
+Snoozer saves tab titles, addresses, and schedules in your Chrome profile. It catches up when Chrome reopens. If a restore is interrupted and Snoozer can’t tell whether a tab opened, Recovery lets you inspect it before trying again.
 
 ## Listing assets
 
-1. [A window with its three example tabs](screenshots/01-window.png)
-2. [A named reading shortcut](screenshots/02-shortcuts.png)
-3. [A weekday repeat schedule](screenshots/03-recurring.png)
+1. [A custom shortcut highlights its wake day on the mini-calendar](screenshots/01-calendar.png)
+2. [A snoozed window with its three example tabs](screenshots/02-window.png)
+3. [A weekday schedule and its next two wakes](screenshots/03-recurring.png)
 4. [Previewing an imported repeat schedule](screenshots/04-import.png)
 
 The [store icon](../../public/icons/128.png) and [small promotional tile](promo-tile.png) accompany the screenshots. See the [privacy policy](../../PRIVACY.md) and [reviewer fields](reviewer-fields.md).

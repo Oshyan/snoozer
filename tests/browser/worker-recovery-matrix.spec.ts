@@ -7,7 +7,7 @@ const boundaries = [
   'after destination',
   'between members',
   'after navigation',
-  'before cleanup',
+  'before finalization',
 ] as const;
 type Boundary = (typeof boundaries)[number];
 const duplicate = 'https://example.com/recovery/same';
@@ -121,9 +121,9 @@ async function interrupt(app: ExtensionHarness, boundary: Exclude<Boundary, 'wai
           boundary === 'before destination'
             ? occurrence?.phase === 'opening'
             : boundary === 'between members'
-              ? occurrence?.progress[0].phase === 'done' &&
-                occurrence.progress[1].phase === 'pending'
-              : Boolean(state.cleanup?.length && state.history.length === 1);
+              ? occurrence?.progress[0].phase === 'loading' &&
+                occurrence.progress[1].phase === 'created'
+              : occurrence?.phase === 'finalizing';
         if (shouldStop) this.transaction.oncomplete = reached;
         return request;
       };
@@ -162,8 +162,9 @@ for (const recurring of [false, true]) {
         expect(await inventory(app)).toEqual(controls);
       }
       const waitForBoundary = boundary === 'waiting' ? undefined : await interrupt(app, boundary);
-      const due = Date.now() - 1000;
+      const due = Date.now() + 750;
       await app.command({ type: 'edit', id: job.id, patch: { wakeAt: due } });
+      await expect.poll(() => Date.now()).toBeGreaterThanOrEqual(due);
       const waking = app.raw({ type: 'reconcile' }).catch(() => undefined);
       if (waitForBoundary) {
         await waitForBoundary();

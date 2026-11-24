@@ -1,0 +1,172 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { test, expect } from './harness';
+
+test.use({ observeHistory: true });
+
+for (const scenario of [
+  'worker restart',
+  'close delivered tab',
+  'replace pending navigation',
+  'late redirect',
+] as const) {
+  test('slow window wake during ' + scenario, async ({ app }) => {
+    const release = Promise.withResolvers<void>();
+    let delay = false;
+    let firstSlowRequestAt = 0;
+    const requests: string[] = [];
+    const server = createServer(async (req, res) => {
+      if (delay) requests.push(req.url!);
+      if (delay && req.url === '/') {
+        firstSlowRequestAt ||= Date.now();
+        await release.promise;
+        if (scenario === 'late redirect') {
+          res.writeHead(302, { Location: '/login' }).end();
+          return;
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html' }).end('<title>Example reading</title>');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+      const slow = base + '/',
+        fast = base + '/fast';
+      const urls = scenario === 'close delivered tab' ? [fast, slow] : [slow, fast];
+      const job = await app.captureWindow(urls, true);
+      // Include an independent tab already open at the same URL.
+      const control = await app.createWindow([slow]);
+      // An extension page keeps the observer available when the test stops all workers.
+      const observerWorker = app.context
+        .serviceWorkers()
+        .find((w) => w.url().endsWith('/observe.js'))!;
+      const observer = await app.context.newPage();
+      await observer.goto(new URL('observe.html', observerWorker.url()).href);
+      const originals = (await app.tabs()).map((t) => t.id!);
+      const windows = async () =>
+        app.page.evaluate(async () => (await chrome.windows.getAll()).map((w) => w.id!));
+      const originalWindows = await windows();
+      const closed = () => observer.evaluate(() => chrome.sessions.getRecentlyClosed());
+      const visits = (url: string) =>
+        observer.evaluate(async (url) => (await chrome.history.getVisits({ url })).length, url);
+      await expect.poll(async () => (await closed()).length).toBeGreaterThan(0);
+      const before = await closed(),
+        fastVisits = await visits(fast),
+        slowVisits = await visits(slow);
+      delay = true;
+      // Allow the real due alarm to start a scheduled (consuming) occurrence.
+      const due = Date.now() + 2000;
+      await app.command({
+        type: 'edit',
+        id: job.id,
+        patch: {
+          wakeAt: due,
+          members: job.members.map((m) => (m.url === slow ? { ...m, url: base } : m)),
+        },
+      });
+      const restored = async () => (await app.tabs()).filter((t) => !originals.includes(t.id!));
+      await expect.poll(async () => (await restored()).map((t) => t.url)).toContain(fast);
+      const loading = (await app.state()).jobs[0];
+      expect(loading.status).toBe('restoring');
+      const occurrence = loading.occurrence!;
+      const slowId = occurrence.progress[urls.indexOf(slow)].tabId!;
+      expect(occurrence.progress[urls.indexOf(fast)].phase).toBe('done');
+      expect(occurrence.progress[urls.indexOf(slow)].phase).toBe('loading');
+      expect((await restored()).map((t) => t.id)).toEqual(occurrence.progress.map((p) => p.tabId));
+      const destination = occurrence.windowId!;
+      expect((await windows()).filter((id) => !originalWindows.includes(id))).toEqual([
+        destination,
+      ]);
+
+      if (scenario === 'worker restart') {
+        await app.stopWorker();
+        // Pass the old deadline while the fast sibling is usable, and prove that
+        // state reads, reconcile, and another worker wake do not reissue any GET.
+        await expect.poll(() => firstSlowRequestAt).toBeGreaterThan(0);
+        const wait = firstSlowRequestAt + 17_000 - Date.now();
+        if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+        await app.command({ type: 'reconcile' });
+        expect((await app.state()).jobs[0].occurrence).toEqual(occurrence);
+        expect(await closed()).toEqual(before);
+      } else if (scenario === 'close delivered tab') {
+        await app.page.evaluate((id) => chrome.tabs.remove(id), occurrence.progress[0].tabId!);
+      } else if (scenario === 'replace pending navigation') {
+        await app.page.evaluate(async ({ id, url }) => chrome.tabs.update(id, { url }), {
+          id: slowId,
+          url: base + '/different',
+        });
+        await expect
+          .poll(async () => (await restored()).map((t) => t.url))
+          .toContain(base + '/different');
+      }
+      release.resolve();
+      if (scenario === 'replace pending navigation' || scenario === 'late redirect') {
+        await expect.poll(async () => (await app.state()).jobs[0].status).toBe('recovery');
+        expect((await app.state()).history).toHaveLength(0);
+        expect((await app.state()).jobs[0].wakeAt).toBe(due);
+        return;
+      }
+
+      await expect.poll(async () => (await app.state()).jobs[0].status).toBe('scheduled');
+      const finished = await app.state();
+      expect(finished.history.map((h) => [h.id, h.job.wakeAt])).toEqual([[occurrence.id, due]]);
+      expect(finished.jobs[0].recurrence).toEqual(job.recurrence);
+      const tomorrow = new Date(finished.history[0].at);
+      tomorrow.setUTCHours(9, 0, 0, 0);
+      if (tomorrow.getTime() <= finished.history[0].at)
+        tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+      expect(finished.jobs[0].wakeAt).toBe(tomorrow.getTime());
+      expect(finished.jobs[0].occurrence).toBeUndefined();
+      await app.stopWorker();
+      await app.command({ type: 'reconcile' });
+      expect((await app.state()).jobs).toEqual(finished.jobs);
+      expect((await app.state()).history).toEqual(finished.history);
+      expect((await windows()).filter((id) => !originalWindows.includes(id))).toEqual([
+        destination,
+      ]);
+      expect((await restored()).map((t) => t.id)).toEqual(
+        scenario === 'worker restart' ? occurrence.progress.map((p) => p.tabId) : [slowId],
+      );
+      expect((await restored()).map((t) => t.url)).toEqual(
+        scenario === 'worker restart' ? urls : [slow],
+      );
+      expect((await app.tabs()).find((t) => t.id === control.tabs![0].id)?.url).toBe(slow);
+      expect(requests.filter((p) => p === '/')).toHaveLength(1);
+      expect(requests.filter((p) => p === '/fast')).toHaveLength(1);
+      expect(await visits(fast)).toBe(fastVisits + 1);
+      expect(await visits(slow)).toBe(slowVisits + 1);
+      const history = await observer.evaluate(() =>
+        chrome.history.search({ text: '', maxResults: 1000 }),
+      );
+      expect(
+        history.filter((h) => h.url?.startsWith('about:blank') || h.url?.includes('/marker.html')),
+      ).toEqual([]);
+      if (scenario === 'worker restart') expect(await closed()).toEqual(before);
+    } finally {
+      release.resolve();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+}
+
+test('an immediate server redirect completes the original wake', async ({ app }) => {
+  let redirect = false;
+  const server = createServer((req, res) => {
+    if (redirect && req.url === '/article') res.writeHead(302, { Location: '/edition' }).end();
+    else res.writeHead(200, { 'Content-Type': 'text/html' }).end('<title>Example edition</title>');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+    const job = await app.captureWindow([base + '/article']);
+    redirect = true;
+    await app.command({ type: 'wake', ids: [job.id] });
+    await app.waitForUrls([base + '/edition']);
+    expect((await app.state()).history.map((h) => h.job.id)).toEqual([job.id]);
+    expect((await app.state()).jobs).toHaveLength(0);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

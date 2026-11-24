@@ -19,10 +19,15 @@ export class ExtensionHarness {
   constructor(
     readonly profile: string,
     readonly desktop: 'default' | 'wide' | 'narrow' = 'default',
+    readonly observeHistory = false,
+    readonly installedProfile = false,
   ) {}
 
   async launch(): Promise<void> {
-    const extensionPath = resolve('dist');
+    const extensionPath = [
+      resolve('dist'),
+      ...(this.observeHistory ? [resolve('tests/browser/fixtures/history-observer')] : []),
+    ].join(',');
     // The constrained-display test needs a reproducible physical work area even on a wide monitor.
     const headless = this.desktop === 'narrow' || process.env.SNOOZER_HEADED !== '1';
     const screenArgs =
@@ -38,12 +43,37 @@ export class ExtensionHarness {
         : {}),
       headless,
       viewport: null,
+      ...(this.installedProfile ? { ignoreDefaultArgs: ['--disable-extensions'] } : {}),
       args: [
         ...screenArgs,
-        `--disable-extensions-except=${extensionPath}`,
-        `--load-extension=${extensionPath}`,
+        ...(this.installedProfile
+          ? ['--enable-unsafe-extension-debugging']
+          : [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`]),
       ],
     });
+    // Install once so a relaunch dispatches Chrome's real profile startup event.
+    if (this.installedProfile && !this.id) {
+      const manager = await this.context.newPage();
+      await manager.goto('chrome://extensions/');
+      const devMode = manager.locator('#devMode');
+      if (!(await devMode.evaluate((el) => (el as HTMLInputElement).checked)))
+        await devMode.click();
+      const browser = this.context.browser()!;
+      const cdp = await browser.newBrowserCDPSession();
+      try {
+        await cdp.send('Extensions.loadUnpacked', { path: resolve('dist') });
+        // Chrome's manager reloads this as a regular unpacked install that
+        // survives a browser restart after the debugging connection closes.
+        await manager
+          .locator('extensions-item')
+          .filter({ hasText: 'Snoozer' })
+          .locator('#dev-reload-button')
+          .click();
+      } finally {
+        await cdp.detach();
+        await manager.close();
+      }
+    }
     await this.context.route('https://example.com/**', (route) =>
       route.fulfill({
         status: 200,
@@ -61,8 +91,11 @@ export class ExtensionHarness {
 
   async worker(): Promise<Worker> {
     return (
-      this.context.serviceWorkers()[0] ??
-      (await this.context.waitForEvent('serviceworker', { timeout: 30_000 }))
+      this.context.serviceWorkers().find((worker) => worker.url().endsWith('/background.js')) ??
+      (await this.context.waitForEvent('serviceworker', {
+        predicate: (worker) => worker.url().endsWith('/background.js'),
+        timeout: 30_000,
+      }))
     );
   }
 
@@ -204,11 +237,18 @@ export function syntheticJob(index: number, overrides: Partial<Job> = {}): Job {
   };
 }
 
-export const test = base.extend<{ app: ExtensionHarness; desktop: 'default' | 'wide' | 'narrow' }>({
+export const test = base.extend<{
+  app: ExtensionHarness;
+  desktop: 'default' | 'wide' | 'narrow';
+  observeHistory: boolean;
+  installedProfile: boolean;
+}>({
   desktop: ['default', { option: true }],
-  app: async ({ desktop }, use, testInfo) => {
+  observeHistory: [false, { option: true }],
+  installedProfile: [false, { option: true }],
+  app: async ({ desktop, observeHistory, installedProfile }, use, testInfo) => {
     const profile = await mkdtemp(join(tmpdir(), 'snoozer-browser-test-'));
-    const app = new ExtensionHarness(profile, desktop);
+    const app = new ExtensionHarness(profile, desktop, observeHistory, installedProfile);
     try {
       await app.launch();
       await testInfo.attach('browser-version', {

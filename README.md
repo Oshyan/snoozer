@@ -10,14 +10,46 @@ Some of the problems were pretty basic: a snoozed tab that never woke up, or an 
 
 So I built Snoozer. Individual tabs, whole windows, and repeat schedules, backed by unit and browser tests, recovery, and backups. Importing existing snoozes, including their repeat schedules, was a requirement from the start. Switching tools shouldn't mean rebuilding everything by hand.
 
-## What it does
+The biggest improvement for me over the other snoozers I’ve used is the little calendar in the popup. I can point at “Next week” and see exactly which day it means, or just click the day I want.
 
-- Snooze a tab, a link, a selection of tabs, or a whole window. A snoozed window wakes in its own window, with tab order, pins, and groups preserved.
-- Pick a wake time from the popup, repeat the last schedule, or create, name, and reorder your own shortcuts.
-- Set a one-time date, a repeat rule in a chosen time zone, or a wake at browser startup. If Chrome was closed when a snooze came due, Snoozer checks it when Chrome returns.
-- Find, edit, pause, or wake snoozes from **Scheduled tabs**. If a restore was interrupted and Snoozer can’t tell which tabs opened, **Recovery** lets you inspect what happened before retrying.
+## Snoozer’s strongest differentiators
 
-Snoozer stores its data in your Chrome profile. It has no account or telemetry. Its backup files include tab titles and URLs, so keep them somewhere private. See the [privacy policy](PRIVACY.md).
+- **Quick-pick mini-calendar.** Hover or focus a shortcut to see its wake day. Click a date to set the time.
+- **Visual snooze distance.** Color and bar length show at a glance whether a tab returns in hours, days, or months.
+- **Exact button previews.** See the wake time on the button, with the weekday and date for later days.
+- **Custom quick shortcuts.** Name your own delays, weekday picks, and recurring schedules. Choose their icons and order.
+- **Whole-window restore.** Get the window back in its own window, with tab order, pins, active tab, and Chrome groups preserved.
+- **Flexible multi-tab snoozing.** Wake selected tabs independently or bring them back together in one window.
+- **Reliable local wake times.** Daily snoozes set to device time follow you across time zones without the duplicate wakes we found in two popular snooze extensions.
+- **Recovery after interruption.** Snoozer saves before closing tabs, resumes known progress, and flags uncertain restores before opening another copy.
+- **Migration with repeat schedules.** Preview imports from four other snoozers and activate supported schedules when ready.
+- **Two ways to wake early.** Open a recurring tab for an extra visit or explicitly use up its next occurrence.
+- **Display-only grouping.** Collapse matching schedules into one row while the tabs continue to wake independently.
+
+## Additional Features
+
+- Snooze a link without opening it first.
+- Repeat the last schedule from the toolbar or keyboard.
+- Repeat hourly, daily, weekly, monthly, yearly, or every N days.
+- Select multiple weekdays or multiple dates in a month.
+- Follow device time or keep a recurring snooze in a named time zone.
+- Wake tabs at the next browser startup or every startup.
+- Catch up a missed recurring snooze once when Chrome returns.
+- Search by title or URL, and wake, pause, activate, or delete snoozes in batches.
+- Undo recent deletions, re-snooze from history, or restore a backup.
+- Snooze local files with Chrome’s file-access permission.
+- Choose light, dark, or system appearance, with optional wake notifications and sound.
+- Keep snoozes in the Chrome profile with no account or telemetry.
+
+Backup files include tab titles and URLs, so keep them somewhere private. See the [privacy policy](PRIVACY.md).
+
+## Why does Snoozer briefly open a blank tab?
+
+Opening a saved URL directly works well for an uninterrupted wake. Now say you already have an article open, and a snoozed window contains two more copies. If Chrome opens one and then stops Snoozer’s background worker, the address alone can’t tell Snoozer whether it already created that copy.
+
+Snoozer gives each new tab a unique temporary address, records the tab ID Chrome assigns it, and opens the saved page in that same tab. If the worker stops between those steps, Snoozer can pick up where it left off. For a repeating window, it also saves which tabs have opened and advances the schedule once the occurrence is complete.
+
+The tradeoff is an extra navigation per tab. One slow site can keep its wake pending while the other pages are already usable. If Chrome restarts mid-restore, or a pending tab lands elsewhere and Snoozer can’t tell why, **Recovery** lets you review what opened before deciding whether to retry.
 
 ## Install from source
 

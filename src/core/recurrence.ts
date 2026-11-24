@@ -1,5 +1,5 @@
 import { Temporal } from '@js-temporal/polyfill';
-import type { CustomSchedule, Recurrence, Settings } from './model';
+import type { CustomSchedule, Job, Recurrence, Settings } from './model';
 
 export const resolveTimezone = (zone: string): string =>
   zone === 'local' ? Intl.DateTimeFormat().resolvedOptions().timeZone : zone;
@@ -61,6 +61,11 @@ export function validateRecurrence(value: unknown): asserts value is Recurrence 
       throw new Error('Intervals need a starting date and 1–3660 days.');
     validateDate(value.anchorDate);
   }
+  if (
+    value.missingMonthDay !== undefined &&
+    (value.frequency !== 'monthly' || value.missingMonthDay !== 'skip')
+  )
+    throw new Error('Invalid missing month day policy.');
   if (value.until !== undefined) validateDate(value.until);
   if (value.untilInstant !== undefined && !integer(value.untilInstant, 0, 8.64e15))
     throw new Error('Invalid absolute recurrence cutoff.');
@@ -82,6 +87,112 @@ export function wallTime(date: string, time: string, timezone: string): number {
     .toPlainDateTime(Temporal.PlainTime.from(time))
     .toZonedDateTime(resolveTimezone(timezone), { disambiguation: 'compatible' }).epochMilliseconds;
 }
+export function calendarDayBounds(now: number, zone: string): [number, number] {
+  const start = Temporal.Instant.fromEpochMilliseconds(now)
+    .toZonedDateTimeISO(resolveTimezone(zone))
+    .startOfDay();
+  return [start.epochMilliseconds, start.add({ days: 1 }).startOfDay().epochMilliseconds];
+}
+
+export function chosenWake(value: string, zone: string, now = Date.now()): number {
+  if (!value) throw new Error('Choose a wake date and time.');
+  const wall = Temporal.PlainDateTime.from(value);
+  const resolved = wall.toZonedDateTime(resolveTimezone(zone));
+  if (!resolved.toPlainDateTime().equals(wall))
+    throw new Error('That time does not exist on this date in the selected time zone.');
+  validateChosenInstant(resolved.epochMilliseconds, now);
+  return resolved.epochMilliseconds;
+}
+
+export function validateChosenInstant(wakeAt: number, now: number): void {
+  if (!Number.isSafeInteger(wakeAt) || wakeAt <= now || wakeAt > 8.64e15)
+    throw new Error('Choose a wake time in the future.');
+}
+
+export function withinCutoff(rule: Recurrence, instant: number, nominalDate?: string): boolean {
+  if (rule.untilInstant !== undefined && instant > rule.untilInstant) return false;
+  if (!rule.until) return true;
+  const day =
+    nominalDate ??
+    Temporal.Instant.fromEpochMilliseconds(instant)
+      .toZonedDateTimeISO(resolveTimezone(rule.timezone))
+      .toPlainDate()
+      .toString();
+  return Temporal.PlainDate.compare(day, rule.until) <= 0;
+}
+
+export function deadlineBasis(
+  rule: Recurrence,
+  wakeAt: number,
+  settings: Settings,
+): Job['deadlineBasis'] {
+  if (rule.timezone !== 'local' && !rule.timeSource) return undefined;
+  const zone = resolveTimezone(rule.timezone);
+  const local = Temporal.Instant.fromEpochMilliseconds(wakeAt).toZonedDateTimeISO(zone);
+  const time =
+    rule.frequency === 'hourly'
+      ? local.toPlainTime().toString().slice(0, 5)
+      : rule.timeSource
+        ? settings[rule.timeSource]
+        : rule.time;
+  let day = local.toPlainDate();
+  // A missing late-evening clock time may have resolved on the following date.
+  if (rule.frequency !== 'hourly') {
+    const previous = day.subtract({ days: 1 });
+    if (wallTime(previous.toString(), time, zone) === wakeAt) day = previous;
+  }
+  return { date: day.toString(), time, zone };
+}
+
+function nextHourly(local: Temporal.ZonedDateTime, minute: number): Temporal.ZonedDateTime {
+  let cursor = local;
+  for (;;) {
+    const minutes = (minute - cursor.minute + 60) % 60 || 60;
+    const instant =
+      cursor.epochMilliseconds - cursor.second * 1000 - cursor.millisecond + minutes * 60000;
+    const change = cursor.getTimeZoneTransition('next');
+    if (!change || change.epochMilliseconds > instant) {
+      return Temporal.Instant.fromEpochMilliseconds(instant).toZonedDateTimeISO(cursor.timeZoneId);
+    }
+    if (change.minute === minute && change.second === 0) {
+      return change;
+    }
+    cursor = change;
+  }
+}
+
+export function reboundDeadline(job: Job, settings: Settings, deviceZone: string, now: number) {
+  const basis = job.deadlineBasis,
+    rule = job.recurrence;
+  if (!basis || !rule) return;
+  const zone = rule.timezone === 'local' ? deviceZone : rule.timezone;
+  const time = rule.timeSource ? settings[rule.timeSource] : basis.time;
+  if (basis.zone === zone && basis.time === time) return;
+  if (rule.frequency === 'hourly') {
+    let local = Temporal.Instant.fromEpochMilliseconds(job.wakeAt).toZonedDateTimeISO(zone);
+    const minute = Number(rule.time.slice(3));
+    // Keep an overdue occurrence for catch-up, and an aligned future instant even in a fold.
+    // A deliberately advanced series must not regain an already-consumed hour.
+    if (job.wakeAt > now && local.minute !== minute) {
+      const after = Math.max(now, job.wakeAt - 3_600_000);
+      local = nextHourly(
+        Temporal.Instant.fromEpochMilliseconds(after).toZonedDateTimeISO(zone),
+        minute,
+      );
+    }
+    return {
+      wakeAt: local.epochMilliseconds,
+      basis: {
+        date: local.toPlainDate().toString(),
+        time: local.toPlainTime().toString().slice(0, 5),
+        zone,
+      },
+    };
+  }
+  const wakeAt = wallTime(basis.date, time, zone);
+  return { wakeAt, basis: { ...basis, time, zone } };
+}
+
 /** Strictly after `after`. Gaps move forward, folds use the earlier instant. */
 export function effectiveRecurrence(rule: Recurrence, settings: Settings): Recurrence {
   validateRecurrence(rule);
@@ -103,7 +214,9 @@ export function nextOccurrence(
   const local = Temporal.Instant.fromEpochMilliseconds(Math.trunc(after)).toZonedDateTimeISO(
     resolveTimezone(rule.timezone),
   );
-  const today = local.toPlainDate();
+  // A previous civil date can still produce a future instant across a midnight gap.
+  const today =
+    rule.frequency === 'hourly' ? local.toPlainDate() : local.toPlainDate().subtract({ days: 1 });
   const end = rule.until ? Temporal.PlainDate.from(rule.until) : undefined;
   const at = (date: Temporal.PlainDate): number | null => {
     if (end && Temporal.PlainDate.compare(date, end) > 0) return null;
@@ -116,15 +229,7 @@ export function nextOccurrence(
   };
   if (end && Temporal.PlainDate.compare(today, end) > 0) return null;
   if (rule.frequency === 'hourly') {
-    const minute = Number(rule.time.split(':')[1]);
-    let candidate = local.with({
-      minute,
-      second: 0,
-      millisecond: 0,
-      microsecond: 0,
-      nanosecond: 0,
-    });
-    if (candidate.epochMilliseconds <= after) candidate = candidate.add({ hours: 1 });
+    const candidate = nextHourly(local, Number(rule.time.slice(3)));
     if (end && Temporal.PlainDate.compare(candidate.toPlainDate(), end) > 0) return null;
     return rule.untilInstant !== undefined && candidate.epochMilliseconds > rule.untilInstant
       ? null
@@ -136,9 +241,13 @@ export function nextOccurrence(
           ? today.with({ day: 1 }).add({ months: step })
           : Temporal.PlainDate.from({ year: today.year + step, month: rule.month!, day: 1 });
       const days = rule.frequency === 'monthly' ? (rule.days ?? [rule.day!]) : [rule.day!];
-      for (const day of [...new Set(days.map((d) => Math.min(d, base.daysInMonth)))].sort(
-        (a, b) => a - b,
-      )) {
+      for (const day of [
+        ...new Set(
+          days
+            .filter((d) => rule.missingMonthDay !== 'skip' || d <= base.daysInMonth)
+            .map((d) => Math.min(d, base.daysInMonth)),
+        ),
+      ].sort((a, b) => a - b)) {
         const candidate = at(base.with({ day }));
         if (candidate === null) return null;
         if (candidate > after) return candidate;
@@ -154,7 +263,7 @@ export function nextOccurrence(
       if (candidate > after) return candidate;
     }
   } else {
-    for (let offset = 0; offset <= 7; offset++) {
+    for (let offset = 0; offset <= 8; offset++) {
       const date = today.add({ days: offset });
       if (rule.frequency === 'weekly' && !rule.weekdays!.includes(date.dayOfWeek % 7)) continue;
       const candidate = at(date);

@@ -169,3 +169,29 @@ it('rejects a stale backup selection after its indexed snapshot changes', async 
   await expect(db.restore(0, token)).rejects.toThrow(/changed|refresh|stale/i);
   expect((await db.load()).jobs[0].title).toBe('Third');
 });
+
+it('round-trips a large collection through complete JSON and local snapshots', async () => {
+  const { parseNativeRestore } = await import('../../src/core/migration');
+  const state = emptyState();
+  state.jobs = Array.from({ length: 15000 }, (_, i) => ({
+    ...job(),
+    id: 'example-' + i,
+    recurrence: { frequency: 'daily' as const, time: '10:00', timezone: 'UTC' },
+  }));
+  const db = new Database();
+  await db.save(state);
+  const text = JSON.stringify({
+    format: 'snoozer',
+    version: 1,
+    state: await db.load(),
+  });
+  expect(Buffer.byteLength(text)).toBeLessThan(16 * 1024 * 1024);
+  const restored = parseNativeRestore(text);
+  expect(restored.jobs.map((j) => j.id)).toEqual(state.jobs.map((j) => j.id));
+  expect(restored.jobs.every((j) => j.status === 'paused' && j.recurrence?.time === '10:00')).toBe(
+    true,
+  );
+  await db.save(emptyState(), true);
+  const result = await db.restore(0);
+  expect(result.jobs).toEqual(restored.jobs);
+});

@@ -229,7 +229,8 @@ small {
   z-index: 10;
   overflow-wrap: anywhere;
 }
-.status.error {
+.status.error,
+.date-preview.error {
   color: var(--danger);
 }
 .status:empty {
@@ -541,8 +542,7 @@ body[data-view='popup'] {
   display: flex;
   align-items: center;
   gap: var(--space-sm);
-  border-top: 1px solid var(--line);
-  padding-top: var(--space-sm);
+  justify-content: space-between;
 }
 .quick-heading h2 {
   font-weight: 650;
@@ -554,7 +554,7 @@ body[data-view='popup'] {
 }
 .presets {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(126px, 100%), 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
 }
 .preset {
@@ -754,16 +754,9 @@ body[data-view='popup'] {
   padding: var(--space-xs) 0;
 }
 
-.popup:has(.custom-schedule[open]) > :is(.presets, .quick-heading, .shortcut-panel),
-.popup-options:has(.custom-schedule[open]) .more-times,
-.popup:has(.shortcut-panel:not([hidden])) > :is(.presets, .popup-options) {
-  display: none;
-}
-
 .capture-context,
 .popup-links,
-.preset-name,
-.popup-options {
+.preset-name {
   display: flex;
   align-items: center;
 }
@@ -823,20 +816,6 @@ body[data-view='popup'] {
   flex: none;
   color: var(--accent);
 }
-.popup-options {
-  align-items: start;
-  flex-wrap: wrap;
-  column-gap: var(--space-lg);
-  border-top: 1px solid var(--line);
-  padding-top: var(--space-xs);
-}
-.popup-options > details[open] {
-  flex: 1 0 100%;
-  min-width: 0;
-}
-.popup-options > details > summary {
-  font-size: 0.87rem;
-}
 .key-reference {
   border-block-end: 1px solid var(--line);
   padding-bottom: 8px;
@@ -859,5 +838,283 @@ body[data-view='popup'] {
   .capture-context {
     align-items: flex-start;
     gap: var(--space-sm);
+  }
+}
+
+.capture-context .tab-context {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 0.96rem;
+  font-weight: 600;
+}
+.tab-context::before {
+  content: '';
+  flex: none;
+  width: 13px;
+  height: 10px;
+  border: 1.5px solid var(--muted);
+  border-radius: 3px 3px 2px 2px;
+  background: linear-gradient(var(--muted), var(--muted)) 0 2px / 100% 1px no-repeat;
+}
+.snooze-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+  gap: var(--space-md);
+  border-top: 1px solid var(--line);
+  padding-top: var(--space-sm);
+}
+.quick-column,
+.date-column {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+  gap: var(--space-sm);
+}
+.date-column {
+  border-inline-start: 1px solid var(--line);
+  padding-inline-start: var(--space-md);
+}
+.popup:has(.shortcut-panel:not([hidden])) .snooze-layout {
+  display: none;
+}
+.preset[data-distance] {
+  position: relative;
+  background: color-mix(in oklab, var(--cue) 8%, var(--surface));
+  padding-top: 9px;
+}
+.preset[data-distance]::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto auto 8px;
+  width: var(--length);
+  height: 3px;
+  border-radius: 0 0 2px 2px;
+  background: var(--cue);
+}
+[data-distance='today'] {
+  --cue: oklch(58% 0.11 160);
+  --length: 10px;
+}
+[data-distance='soon'] {
+  --cue: oklch(60% 0.11 118);
+  --length: 20%;
+}
+[data-distance='week'] {
+  --cue: oklch(62% 0.11 82);
+  --length: 38%;
+}
+[data-distance='month'] {
+  --cue: oklch(60% 0.12 53);
+  --length: 62%;
+}
+[data-distance='later'] {
+  --cue: oklch(57% 0.13 26);
+  --length: calc(100% - 16px);
+}
+.preset[data-distance]:is(:hover, :focus-visible) {
+  border-color: var(--cue);
+  background: color-mix(in oklab, var(--cue) 16%, var(--surface));
+}
+.month-heading {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 30px;
+}
+.month-heading h2 {
+  flex: 1;
+  font-size: 1.08rem;
+}
+.month-heading button,
+.month-grid button {
+  min-height: 26px;
+  padding: 0;
+  background: transparent;
+  border: 1px solid transparent;
+}
+.month-heading button {
+  width: 26px;
+  font-size: 1.3rem;
+  line-height: 1;
+}
+.month-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.month-grid > span {
+  color: var(--muted);
+  font-size: 0.76rem;
+  padding-block: 4px;
+}
+.month-grid button {
+  font-size: 0.88rem;
+  font-weight: 500;
+  border-radius: 5px;
+}
+.month-grid .adjacent {
+  color: var(--muted);
+}
+.mini-calendar button:disabled {
+  cursor: default;
+  opacity: 0.46;
+}
+.month-grid [aria-current='date'] {
+  color: var(--accent);
+  border-color: var(--accent);
+  font-weight: 700;
+}
+.month-grid button[aria-pressed='true'] {
+  background: var(--tint);
+  color: var(--accent);
+  border-color: var(--accent);
+  font-weight: 700;
+}
+.month-grid button.preview-day {
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+.mini-calendar button:enabled:hover {
+  background: var(--tint);
+  color: var(--ink);
+}
+.custom-schedule {
+  border-top: 1px solid var(--line);
+  padding-top: 4px;
+  font-size: 0.88rem;
+}
+/* Give the open form the width of both columns. Keep the calendar and shortcuts in place. */
+.snooze-layout:has(.custom-schedule[open]) .date-column {
+  display: contents;
+}
+.custom-schedule[open] {
+  grid-column: 1 / -1;
+}
+.custom-schedule :is(input, select):not([type='checkbox']) {
+  padding: 5px 6px;
+}
+.mini-calendar .schedule-quick-dates {
+  margin-top: 5px;
+  gap: 4px;
+}
+.mini-calendar .schedule-quick-dates button {
+  flex: 1 1 auto;
+  min-height: 26px;
+  padding: 3px 5px;
+}
+.popup-schedule-fields {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+.popup-schedule-fields :is(.schedule-calendar, .schedule-pair) {
+  display: contents;
+}
+.popup-schedule-fields label {
+  max-width: 100%;
+  min-width: 0;
+}
+.popup-schedule-fields :is(input:not([type='checkbox']), select) {
+  min-height: 33px;
+  width: auto;
+  max-width: 100%;
+}
+.popup-schedule-fields > .check:has(:checked) {
+  min-height: 33px;
+}
+.popup-schedule-fields select {
+  field-sizing: content;
+}
+@media (min-width: 395px) {
+  .snooze-layout:has(.custom-schedule[open]) {
+    grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+  }
+  .snooze-layout:has(.custom-schedule[open]) .mini-calendar {
+    border-inline-start: 1px solid var(--line);
+    padding-inline-start: var(--space-md);
+  }
+  .snooze-layout:has(.custom-schedule[open]) .quick-column {
+    /* The calendar sets the row height, so browsing extra presets cannot move the form. */
+    contain: size;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  @media (min-width: 501px) {
+    .snooze-layout:has(.custom-schedule[open]) .quick-column:has(> .presets > :nth-child(5)) {
+      min-height: 273px;
+    }
+  }
+}
+@media (max-width: 500px) {
+  .snooze-layout:has(.custom-schedule[open]) {
+    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1fr);
+  }
+  .custom-schedule .recurrence-controls {
+    column-gap: var(--space-xs);
+  }
+  .popup-schedule-fields > .check:not(:has(:checked)) {
+    order: -1;
+    flex-basis: 100%;
+  }
+  .snooze-layout:has(.custom-schedule[open]) .presets {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 394px) {
+  .snooze-layout:has(.custom-schedule[open]) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .snooze-layout:has(.custom-schedule[open]) .quick-column {
+    display: none;
+  }
+}
+.schedule-confirmation {
+  display: none;
+}
+.popup-footer {
+  display: contents;
+}
+.popup:has(.custom-schedule[open]):has(.shortcut-panel[hidden]) > .popup-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: block;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+  padding-block: var(--space-sm);
+}
+.popup:has(.custom-schedule[open]):has(.shortcut-panel[hidden]) .schedule-confirmation {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+}
+html:has(.custom-schedule[open]) {
+  scroll-padding-block-end: 5rem;
+}
+.schedule-confirmation .capture-submit {
+  flex: none;
+}
+.schedule-confirmation .date-preview {
+  margin: 0;
+}
+@media (max-width: 500px) {
+  .snooze-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .presets {
+    grid-template-columns: repeat(2, minmax(0, 150px));
+  }
+  .date-column {
+    border-inline-start: 0;
+    border-top: 1px solid var(--line);
+    padding: var(--space-sm) 0 0;
+  }
+  .mini-calendar {
+    max-width: 290px;
   }
 }

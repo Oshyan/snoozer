@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { nextOccurrence } from '../../src/core/recurrence';
 import { parseImport } from '../../src/core/migration';
 import { emptyState } from '../../src/core/model';
 const legacy = (patch = {}) => ({
@@ -459,4 +460,49 @@ describe('bounded legacy window assembly', () => {
       },
     ]);
   });
+});
+
+it('imports only waiting Snoozz records and skips absent monthly dates', async () => {
+  const row = {
+    url: 'https://example.com/monthly',
+    title: 'Example',
+    wakeUpTime: Date.parse('2027-02-15T09:00Z'),
+    timeCreated: Date.parse('2027-01-01T00:00Z'),
+    repeat: { type: 'monthly', monthly: [15, 31], time: [9, 0] },
+  };
+  const preview = await parseImport(
+    JSON.stringify([row, { ...row, opened: row.wakeUpTime }, { ...row, deleted: true }]),
+    'UTC',
+  );
+  expect(preview.jobs).toHaveLength(1);
+  expect(preview.quarantine).toHaveLength(2);
+  expect(nextOccurrence(preview.jobs[0].recurrence!, row.wakeUpTime)).toBe(
+    Date.parse('2027-03-15T09:00Z'),
+  );
+});
+
+it('repeated full restore keeps source metadata and journal depth stable', async () => {
+  const { parseNativeRestore } = await import('../../src/core/migration');
+  const state = emptyState();
+  const [job] = (await parse([legacy()])).jobs;
+  state.jobs = [job];
+  const file = (state: ReturnType<typeof emptyState>) =>
+    JSON.stringify({ format: 'snoozer', version: 1, state });
+  const first = parseNativeRestore(file(state));
+  let current = first;
+  for (let i = 0; i < 50; i++) current = parseNativeRestore(file(current));
+  expect(current).toEqual(first);
+  // A genuine new recovery journal survives subsequent full restores too.
+  current.jobs[0].status = 'capturing';
+  current.jobs[0].capture = {
+    session: 'new',
+    sources: [{ id: 7, url: job.members[0].url, closed: false }],
+  };
+  const next = parseNativeRestore(file(current));
+  expect(next.jobs[0].provenance).toMatchObject({
+    prior: job.provenance,
+    earlierJournals: [{ status: 'paused' }],
+    restoredJournal: { status: 'capturing', capture: current.jobs[0].capture },
+  });
+  expect(parseNativeRestore(file(next))).toEqual(next);
 });

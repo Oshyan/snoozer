@@ -209,7 +209,8 @@ export function createShortcutEditor(
   legend.textContent = 'Customize shortcuts';
   const hint = document.createElement('p');
   hint.className = 'hint';
-  hint.textContent = 'Check shortcuts to show them first. Click an icon to change it.';
+  hint.textContent =
+    'The first six checked shortcuts appear under Quick snooze. The rest appear in More times. Click an icon to change it.';
   const list = document.createElement('div');
   list.className = 'shortcut-editor-list';
   const actions = document.createElement('div');

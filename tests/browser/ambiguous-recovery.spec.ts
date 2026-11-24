@@ -31,7 +31,7 @@ test('an ambiguous destination stays visible in Recovery and resumes once the du
     };
   });
   const wake = app.raw({ type: 'wake', ids: [job.id] }).catch(() => null);
-  const markerUrl = `chrome-extension://${app.id}/marker.html#`;
+  const markerUrl = `about:blank#chrome-extension://${app.id}/marker.html#`;
   const markers = async () => (await tabs()).filter((tab) => tab.url?.startsWith(markerUrl));
   await expect.poll(async () => (await markers()).length).toBe(1);
   const [anchor] = await markers();
@@ -131,7 +131,7 @@ for (const missing of ['anchor', 'member']) {
     const pending = app.raw({ type: 'wake', ids: [job.id] }).catch(() => null);
     const markers = async () =>
       (await app.tabs()).filter((tab) =>
-        tab.url?.startsWith(`chrome-extension://${app.id}/marker.html#`),
+        tab.url?.startsWith(`about:blank#chrome-extension://${app.id}/marker.html#`),
       );
     await expect.poll(async () => (await markers()).length).toBe(2);
     const markerTabs = await markers();

@@ -1,5 +1,44 @@
 import { test, expect } from './harness';
 
+test('keyboard tooltips follow the assigned command and selected scope', async ({ app }) => {
+  await app.captureWindow(['https://example.com/prior-shortcut']);
+  const popup = await app.context.newPage();
+  await popup.addInitScript(() => {
+    Object.defineProperty(chrome.commands, 'getAll', {
+      value: async () => [
+        { name: '_execute_action', shortcut: 'Alt+Shift+Y' },
+        { name: 'open-dashboard', shortcut: 'Ctrl+Shift+9' },
+        { name: 'snooze-tab-tomorrow', shortcut: 'Alt+T' },
+        { name: 'snooze-window-tomorrow', shortcut: 'Alt+W' },
+        { name: 'repeat-last', shortcut: 'Alt+R' },
+      ],
+    });
+  });
+  await popup.goto(`chrome-extension://${app.id}/popup.html`);
+  await expect(popup.getByRole('link', { name: 'Scheduled tabs' })).toHaveAttribute(
+    'title',
+    /Ctrl\+Shift\+9/,
+  );
+  await expect
+    .poll(() => popup.evaluate(() => chrome.action.getTitle({})))
+    .toBe('Snoozer (Alt+Shift+Y)');
+  const tomorrow = popup.locator('[data-preset="tomorrow"]');
+  const repeat = popup.getByRole('button', { name: 'Repeat last' });
+  const scope = popup.getByLabel('Tabs to snooze');
+  await expect(tomorrow).toHaveAttribute('title', /Alt\+T/);
+  await expect(repeat).toHaveAttribute('title', /.+ \(Alt\+R\)/);
+  await scope.selectOption('window');
+  await expect(tomorrow).toHaveAttribute('title', /Alt\+W/);
+  await expect(repeat).not.toHaveAttribute('title', /Alt\+R/);
+  await scope.selectOption('selected');
+  await expect(tomorrow).toHaveAttribute('title', 'Tomorrow');
+  await expect(
+    popup
+      .getByRole('region', { name: 'Choose a wake date' })
+      .getByRole('button', { name: 'Tomorrow', exact: true }),
+  ).not.toHaveAttribute('title', /Alt/);
+});
+
 test('shortcuts show the wake time before capture, expose additional times, and save the displayed time', async ({
   app,
 }) => {

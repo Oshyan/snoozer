@@ -17,6 +17,7 @@ function recurrenceKey(rule: Recurrence | undefined): unknown {
     rule.anchorDate,
     rule.until,
     rule.untilInstant,
+    rule.missingMonthDay,
   ];
 }
 

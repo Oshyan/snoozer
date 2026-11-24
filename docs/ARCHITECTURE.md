@@ -30,15 +30,21 @@ Root: schema version, revision, jobs, history, trash, settings, import/request l
 ## Reliability invariants
 
 1. Validate and commit capture intent before any original tab closes. Persist source identity and each closure result. Failure before commit closes nothing.
-2. One queue controls capture, alarms, manual wake, edit, delete, import, and recovery. Capture, link and manual-wake requests support replay protection within a bounded durable ledger; manual-wake claims are committed with occurrence intent. Concurrent automatic/manual triggers also share a completion guard.
-3. Persist browser-operation intent before each create/navigate. Use extension-owned marker URLs containing opaque occurrence/member IDs, never user data. Markers allow reconciliation of interrupted creation before real navigation.
-4. One window occurrence creates one destination anchor. Members restore in order to that destination; the anchor is removed only after finalization is committed. No arbitrary blank tab is removed.
+2. One queue controls capture, alarms, manual wake, edit, delete, import, and recovery. Capture, link and manual-wake requests support replay protection within a bounded durable ledger; one transaction saves all selected manual-wake claims, their original statuses, and their consumption decisions. A queued occurrence can start after a restart. Once destination creation has been requested, recovery requires evidence of its outcome. Concurrent automatic/manual triggers also share a completion guard.
+3. Persist browser-operation intent before each create/navigate. Stage each destination at a namespaced blank URL carrying its recovery identity. Persist its Chrome tab ID before navigating to the saved URL. The ordinary-wake browser tests check that Chrome records the destination and omits the blank marker. Wait for the staged tab to finish its local load before issuing navigation. Observe each accepted request while dispatching the remaining window members. Journal progress through the single writer. A request still pending at the expected URL stays in progress across worker stops. Only the corresponding tabs trigger navigation checks, with the alarm as a fallback. An immediate eligible landing can be a redirect. A different address after the initial observation window needs review because the Tabs API cannot distinguish a late redirect from a user navigating elsewhere.
+4. The first staged tab identifies the destination window and becomes its first restored page. Successful wakes create one tab per member and close zero tabs. Older journals with a separate extension-page anchor retain their original cleanup behavior.
 5. A failed persistence acknowledgement halts processing. Reload durable state before any subsequent work. Completed browser effects must never be undone by resetting to an old due record.
 6. On restart, reconcile marker identity and same-session IDs. Missing or ambiguous effects enter explicit recovery. Never infer identity from URL alone. Across browser sessions, old IDs are not trusted.
 7. Advance recurrence and commit history atomically. Alarm/notification failures cannot reverse completion. Early wake does not end a series.
 8. Corruption is preserved before repair. Never silently replace invalid primary state with an empty state. Previous snapshots are offered for explicit recovery because automatic rollback can resurrect completed occurrences.
 9. No exactly-once claim across arbitrary crashes: browser effects and IndexedDB cannot participate in one transaction. Uncertain outcomes remain recoverable and require an explicit choice.
 10. Restrict capture to HTTP(S) pages and local file URLs without a network host; excluded pages remain open with a count/reason. No host permissions or content scripts are added. Local file capture checks Chrome’s file-access setting before committing or closing sources; restoration checks again and retains the occurrence in Recovery if access is denied. Incognito capture is rejected. Import unsupported URLs into quarantine without losing their source record.
+
+### Scheduled instants and civil time
+
+A floating recurrence or one linked to a morning or evening default records the civil date, effective clock time and resolved zone of its generated next wake. Reconciliation and settings changes rebind that occurrence before deciding whether it is due. Explicit first instants stay fixed. On upgrade, a matching prior completion can identify an already generated deadline; ambiguous legacy deadlines keep their saved instant. In-flight restores retain their occurrence identity.
+
+Browser-startup triggers use a generation persisted on Chrome’s profile startup event. Worker and extension session IDs serve separately to identify in-flight browser effects. Re-enabling or updating the extension during a browser session does not consume a startup snooze.
 
 ## Migration
 

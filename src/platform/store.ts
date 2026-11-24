@@ -1,6 +1,6 @@
 import { emptyState, type State } from '../core/model';
 import { validateState } from '../core/validation';
-import { parseNativeRestore } from '../core/migration';
+import { pauseRestoredState } from '../core/migration';
 export interface Store {
   load(): Promise<State>;
   save(state: State, forceBackup?: boolean): Promise<void>;
@@ -134,9 +134,7 @@ export class Database implements Store {
     if (token !== undefined && token !== `${backup.at}:${backup.state.revision}`)
       throw new Error('The recovery snapshot list changed. Refresh it and choose again.');
     validateState(backup.state);
-    const next = parseNativeRestore(
-      JSON.stringify({ format: 'snoozer', version: 1, state: backup.state }),
-    );
+    const next = pauseRestoredState(backup.state);
     next.revision++;
     await this.save(next, true);
     return next;

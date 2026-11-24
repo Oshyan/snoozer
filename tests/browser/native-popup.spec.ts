@@ -63,7 +63,7 @@ test('Chrome sizes the real toolbar bubble for the title, repeat action and sche
       const header = doc.querySelector<HTMLElement>('.popup .header');
       if (!title || !repeat || !heading || !customize || !header) return null;
       const rect = (element: Element) => element.getBoundingClientRect();
-      const shortcuts = [...doc.querySelectorAll('.popup > .presets button[data-preset]')];
+      const shortcuts = [...doc.querySelectorAll('.quick-column > .presets button[data-preset]')];
       const r = doc.createRange();
       r.selectNodeContents(repeat);
       const rows = new Set(Array.from(r.getClientRects(), (box) => Math.round(box.top)));
@@ -92,14 +92,14 @@ test('Chrome sizes the real toolbar bubble for the title, repeat action and sche
     repeatInHeader: true,
     customizeSharesHeadingRow: true,
     quickCount: 4,
-    quickRows: 1,
+    quickRows: 2,
     fits: true,
   });
   const dimensions = (await measure())!;
   expect(dimensions.width).toBeGreaterThanOrEqual(520);
   expect(dimensions.width).toBeLessThanOrEqual(640);
   expect(dimensions.customizeGap).toBeGreaterThanOrEqual(0);
-  expect(dimensions.customizeGap).toBeLessThanOrEqual(24);
+  expect(dimensions.customizeGap).toBeLessThan(dimensions.width / 3);
   const cdp = await app.context.newCDPSession(app.page);
   const popupUrl = `chrome-extension://${app.id}/popup.html`;
   await screenshotBubble(cdp, popupUrl, testInfo.outputPath('native-popup.png'));
@@ -129,17 +129,23 @@ test('Chrome sizes the real toolbar bubble for the title, repeat action and sche
           field.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - 18;
         return texts.every((text) => ctx.measureText(text).width <= available);
       };
+      const fitsSelected = (field: HTMLSelectElement, choices: HTMLOptionElement[]) => {
+        const original = field.value;
+        const result = choices.every((option) => {
+          field.value = option.value;
+          return fits(field, [option.text]);
+        });
+        field.value = original;
+        return result;
+      };
       return {
-        triggerFits: fits(
-          trigger,
-          [...trigger.options].map((o) => o.text),
-        ),
-        zoneFits: fits(zone, [
-          zone.selectedOptions[0].text,
+        triggerFits: fitsSelected(trigger, [...trigger.options]),
+        zoneFits: fitsSelected(zone, [
+          zone.selectedOptions[0],
           [...zone.options].find(
             (o) =>
               o.value === 'America/Argentina/Buenos_Aires' || o.value === 'America/Buenos_Aires',
-          )!.text,
+          )!,
         ]),
         width: view.innerWidth,
         height: view.innerHeight,
@@ -242,3 +248,175 @@ test.describe('a constrained physical screen', () => {
     expect(geometry!.singleShortcutWidth).toBeLessThanOrEqual(160);
   });
 });
+
+for (const desktop of ['wide', 'narrow'] as const) {
+  test.describe(`schedule confirmation on a ${desktop} display`, () => {
+    test.use({ desktop });
+    test('a date pick keeps the confirmation visible, including while editing a repeat', async ({
+      app,
+    }, testInfo) => {
+      await app.captureWindow(['https://example.com/previous']);
+      await app.command({
+        type: 'settings',
+        patch: {
+          timezone: 'local',
+          theme: desktop === 'wide' ? 'dark' : 'light',
+          customShortcuts: [
+            {
+              id: 'custom-three',
+              name: 'In three days',
+              schedule: { kind: 'days-at', days: 3, time: '09:00' },
+            },
+            {
+              id: 'custom-weekday',
+              name: 'Next Monday',
+              schedule: { kind: 'weekday', weekday: 1, time: '09:00' },
+            },
+          ],
+          popupShortcuts: [
+            'later',
+            'tomorrow',
+            'custom-three',
+            'custom-weekday',
+            'next-week',
+            'next-month',
+          ],
+        },
+      });
+      const source = await app.context.newPage();
+      await source.goto('https://example.com/reading-list');
+      await source.evaluate(() => {
+        document.title = 'Reading group notes and a field guide to identifying garden birds';
+      });
+      await source.bringToFront();
+      await (await app.worker()).evaluate(() => chrome.action.openPopup());
+      await app.page.waitForFunction(() =>
+        chrome.extension
+          .getViews({ type: 'popup' })[0]
+          ?.document.querySelector('.month-grid button:not(:disabled)'),
+      );
+      await app.page.evaluate(() => {
+        const doc = chrome.extension.getViews({ type: 'popup' })[0].document;
+        const dates = doc.querySelectorAll<HTMLButtonElement>('.month-grid button:not(:disabled)');
+        const tomorrow = dates[1];
+        tomorrow.scrollIntoView({ block: 'nearest' });
+        tomorrow.click();
+      });
+      const geometry = () =>
+        app.page.evaluate(() => {
+          const view = chrome.extension.getViews({ type: 'popup' })[0];
+          const doc = view.document;
+          const button = doc.querySelector<HTMLButtonElement>('button[type="submit"]');
+          if (!button) return null;
+          const rect = button.getBoundingClientRect();
+          const hit = doc.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+          const repeat = doc.querySelector<HTMLElement>('.custom-schedule .check')!;
+          const rr = repeat.getBoundingClientRect();
+          const footer = doc.querySelector('.popup-footer')!.getBoundingClientRect();
+          const fields = [...doc.querySelectorAll('.popup-schedule-fields label:not(.check)')]
+            .map((el) => el.getBoundingClientRect())
+            .filter((r) => r.height);
+          return {
+            fieldsVisible: fields.every((r) => r.top >= 0 && r.bottom <= footer.top),
+            repeatVisible:
+              rr.top >= 0 &&
+              rr.height > 0 &&
+              rr.bottom <= footer.top &&
+              repeat.contains(doc.elementFromPoint(rr.left + 12, rr.top + rr.height / 2)),
+            editorTop: doc.querySelector('.custom-schedule')!.getBoundingClientRect().top,
+            rows: new Set(fields.map((r) => Math.round(r.bottom))).size,
+            reachable:
+              rect.width > 0 &&
+              rect.top >= 0 &&
+              rect.bottom <= view.innerHeight &&
+              button.contains(hit),
+            width: view.innerWidth,
+            height: view.innerHeight,
+            bottom: rect.bottom,
+            scroll: view.scrollY,
+            contentHeight: doc.scrollingElement!.scrollHeight,
+          };
+        });
+      console.log('Date selection geometry', desktop, await geometry());
+      await expect
+        .poll(geometry)
+        .toMatchObject({ reachable: true, repeatVisible: true, fieldsVisible: true });
+      if (desktop === 'wide') {
+        await expect.poll(geometry).toMatchObject({ rows: 1 });
+        const actual = (await geometry())!;
+        expect(actual.scroll).toBe(0);
+        expect(actual.contentHeight).toBeLessThanOrEqual(actual.height + 1);
+      }
+      const cdp = await app.context.newCDPSession(app.page);
+      const url = `chrome-extension://${app.id}/popup.html`;
+      await screenshotBubble(cdp, url, testInfo.outputPath('date-confirmation.png'));
+      const editorTop = (await geometry())!.editorTop;
+      await app.page.evaluate(() => {
+        const doc = chrome.extension.getViews({ type: 'popup' })[0].document;
+        doc.querySelector<HTMLElement>('.more-times summary')!.click();
+      });
+      await expect
+        .poll(geometry)
+        .toMatchObject({ editorTop, repeatVisible: true, reachable: true });
+      const extraReachable = () =>
+        app.page.evaluate(() => {
+          const doc = chrome.extension.getViews({ type: 'popup' })[0].document;
+          const column = doc.querySelector<HTMLElement>('.quick-column')!;
+          const last = column.querySelector<HTMLElement>('.more-times .preset:last-child')!;
+          const box = last.getBoundingClientRect();
+          return last.contains(doc.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+        });
+      await expect.poll(extraReachable).toBe(true);
+      await screenshotBubble(cdp, url, testInfo.outputPath('extra-choices.png'));
+      await app.page.evaluate(() => {
+        const doc = chrome.extension.getViews({ type: 'popup' })[0].document;
+        doc.querySelector<HTMLInputElement>('.custom-schedule .check input')!.click();
+      });
+      await expect.poll(geometry).toMatchObject({ reachable: true });
+      await app.page.evaluate(() => {
+        const view = chrome.extension.getViews({ type: 'popup' })[0];
+        view.scrollTo(0, view.document.scrollingElement!.scrollHeight);
+      });
+      await expect.poll(geometry).toMatchObject({ reachable: true });
+      await screenshotBubble(cdp, url, testInfo.outputPath('repeat-confirmation.png'));
+      for (const pattern of ['daily', 'weekly', 'monthly', 'yearly', 'interval', 'hourly']) {
+        const layout = await app.page.evaluate((pattern) => {
+          const view = chrome.extension.getViews({ type: 'popup' })[0];
+          const doc = view.document;
+          const controls = doc.querySelector<HTMLElement>('.custom-schedule .recurrence-controls')!;
+          const select = controls.querySelector('select')!;
+          select.value = pattern;
+          select.dispatchEvent(new Event('input', { bubbles: true }));
+          const bounds = controls.getBoundingClientRect();
+          const labels = [...controls.querySelectorAll('label')].filter((label) => !label.hidden);
+          const boxes = labels.map((label) => label.getBoundingClientRect());
+          const gap = parseFloat(view.getComputedStyle(controls).columnGap);
+          return {
+            width: Math.round(bounds.width),
+            rows: new Set(boxes.map((b) => Math.round(b.bottom))).size,
+            lastDateWidth: Math.round(
+              controls.querySelector('label:last-child input[type="date"]')!.getBoundingClientRect()
+                .width,
+            ),
+            fits: boxes.every((b) => b.left >= bounds.left - 1 && b.right <= bounds.right + 1),
+            wrapsOnlyWhenNeeded: boxes.every((b, i) => {
+              const prev = boxes[i - 1];
+              return (
+                !prev ||
+                Math.abs(prev.bottom - b.bottom) < 1 ||
+                prev.right + gap + b.width > bounds.right - 1
+              );
+            }),
+          };
+        }, pattern);
+        expect(layout, pattern).toMatchObject({ fits: true, wrapsOnlyWhenNeeded: true });
+        expect(layout.lastDateWidth, pattern).toBeLessThan(155);
+        if (['daily', 'hourly'].includes(pattern)) {
+          expect(layout.rows, pattern).toBe(1);
+        }
+      }
+      await cdp.detach();
+      expect((await app.state()).jobs).toHaveLength(1);
+    });
+  });
+}

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { Engine } from '../../src/core/engine';
-import { emptyState, type State, type Job, type Member } from '../../src/core/model';
+import { eligibleUrl, emptyState, type State, type Job, type Member } from '../../src/core/model';
 import type { Store } from '../../src/platform/store';
 import type { Browser } from '../../src/platform/browser';
 class Memory implements Store {
@@ -103,6 +103,10 @@ class FakeBrowser implements Browser {
   async find(url: string) {
     return (await this.tabs()).filter((t) => t.url === url);
   }
+  async confirmNavigation(id: number) {
+    if (!eligibleUrl(this.items.get(id)?.url ?? '')) throw new Error('Navigation did not commit');
+    return true;
+  }
   async finish() {}
   async notify() {
     if (this.notifyFails) throw new Error('notify failed');
@@ -150,6 +154,19 @@ const capture = (tabId: number, scope: 'tab' | 'window' = 'tab') => ({
   request: { scope, windowId: 1, tabId, wakeAt: now + 10000, requestId: 'capture-one' },
 });
 describe('durable engine invariants', () => {
+  it('twenty pending sites leave capacity for newly due jobs and idle checks do not write state', async () => {
+    const { store, browser, engine } = setup(Array.from({ length: 21 }, (_, i) => job(i)));
+    browser.confirmNavigation = async (id) =>
+      browser.items.get(id)?.url === 'https://example.com/20';
+    await engine.dispatch({ type: 'reconcile' });
+    expect(store.state.jobs.filter((j) => j.status === 'restoring')).toHaveLength(20);
+    await engine.dispatch({ type: 'reconcile' });
+    expect(store.state.history.map((h) => h.job.id)).toEqual(['job20']);
+    const writes = store.writes;
+    await engine.dispatch({ type: 'reconcile' });
+    expect(store.writes).toBe(writes);
+    expect(browser.opens).toBe(21);
+  });
   it('requires explicit overlap review for changed exports while exact replay stays inert', async () => {
     const { engine, store } = setup();
     const text = JSON.stringify([
@@ -508,14 +525,17 @@ describe('durable engine invariants', () => {
     ]);
     await engine.dispatch({ type: 'reconcile' });
     expect(browser.opens).toBe(0);
-    browser.sessionId = 'session-two';
+    browser.sessionId = 'extension-reloaded';
     await engine.dispatch({ type: 'reconcile' });
+    expect(browser.opens).toBe(0);
+    browser.sessionId = 'session-two';
+    await engine.dispatch({ type: 'reconcile', browserStarted: true });
     expect(browser.opens).toBe(1);
     expect(store.state.jobs[0].startupSession).toBe('session-two');
     await engine.dispatch({ type: 'reconcile' });
     expect(browser.opens).toBe(1);
     browser.sessionId = 'session-three';
-    await engine.dispatch({ type: 'reconcile' });
+    await engine.dispatch({ type: 'reconcile', browserStarted: true });
     expect(browser.opens).toBe(2);
   });
   it('leaves excluded URLs untouched during window capture', async () => {
@@ -699,4 +719,237 @@ it('repeats the saved custom clock rule after its shortcut was removed, and reje
   ).toBe(true);
   expect(store.state.jobs.at(-1)?.wakeAt).toBe(Date.parse('2030-01-04T10:00:00Z'));
   expect(store.state.lastSnooze?.customSchedule).toEqual(schedule);
+});
+
+it.each([
+  ['America/New_York', 'America/Los_Angeles', '14:00', '17:00'],
+  ['America/Los_Angeles', 'America/New_York', '17:00', '14:00'],
+])(
+  'a pending device-time wake follows travel %s to %s exactly once',
+  async (from, to, oldHour, newHour) => {
+    const original = process.env.TZ;
+    try {
+      process.env.TZ = from;
+      let now = Date.parse(`2030-01-09T${oldHour}Z`);
+      const { store, browser } = setup([
+        job(1, {
+          wakeAt: now,
+          recurrence: { frequency: 'daily', time: '09:00', timezone: 'local' },
+        }),
+      ]);
+      const first = new Engine(store, browser, () => now);
+      await first.dispatch({ type: 'reconcile' });
+      expect(browser.opens).toBe(1);
+      process.env.TZ = to;
+      const restarted = new Engine(store, browser, () => now);
+      now = Date.parse('2030-01-10T12:00Z');
+      await restarted.dispatch({ type: 'reconcile' });
+      expect(store.state.jobs[0].wakeAt).toBe(Date.parse(`2030-01-10T${newHour}Z`));
+      for (const clock of ['14:00', '17:00']) {
+        now = Date.parse(`2030-01-10T${clock}Z`);
+        await restarted.dispatch({ type: 'reconcile' });
+      }
+      expect(browser.opens).toBe(2);
+      expect(store.state.jobs[0].wakeAt).toBe(Date.parse(`2030-01-11T${newHour}Z`));
+    } finally {
+      if (original === undefined) delete process.env.TZ;
+      else process.env.TZ = original;
+    }
+  },
+);
+it.each(['08:00', '10:00'])(
+  'linked morning changes the next occurrence once to %s',
+  async (time) => {
+    let now = Date.parse('2030-01-09T09:00Z');
+    const fixed = Date.parse('2030-02-01T09:00Z');
+    const rule = {
+      frequency: 'daily',
+      time: '09:00',
+      timeSource: 'morning',
+      timezone: 'UTC',
+    } as const;
+    const { store, browser } = setup([
+      job(1, { wakeAt: now, recurrence: rule }),
+      job(2, { wakeAt: fixed, recurrence: rule }),
+    ]);
+    const engine = new Engine(store, browser, () => now);
+    await engine.dispatch({ type: 'reconcile' });
+    now = Date.parse('2030-01-10T07:00Z');
+    await engine.dispatch({ type: 'settings', patch: { morning: time } });
+    expect(browser.alarmAt).toBe(Date.parse(`2030-01-10T${time}Z`));
+    const restarted = new Engine(store, browser, () => now);
+    for (const hour of ['08:00', '09:00', '10:00']) {
+      now = Date.parse(`2030-01-10T${hour}Z`);
+      await restarted.dispatch({ type: 'reconcile' });
+    }
+    expect(browser.opens).toBe(2);
+    expect(store.state.jobs[1].wakeAt).toBe(fixed);
+  },
+);
+
+it('allows title changes on overdue records, rejects new past dates and dates beyond inclusive ends', async () => {
+  const due = Date.parse('2030-04-02T09:00Z'),
+    old = job(1, {
+      wakeAt: due,
+      status: 'paused',
+      recurrence: { frequency: 'daily', time: '09:00', timezone: 'UTC', until: '2030-04-02' },
+    });
+  const { store, browser } = setup([old]);
+  const engine = new Engine(store, browser, () => due + 60000);
+  expect(
+    (await engine.dispatch({ type: 'edit', id: old.id, patch: { title: 'New title' } })).ok,
+  ).toBe(true);
+  for (const at of [due - 60000, Date.parse('2030-04-03T00:00Z')])
+    expect((await engine.dispatch({ type: 'edit', id: old.id, patch: { wakeAt: at } })).ok).toBe(
+      false,
+    );
+  expect(
+    (
+      await engine.dispatch({
+        type: 'edit',
+        id: old.id,
+        patch: { wakeAt: Date.parse('2030-04-02T23:59Z') },
+      })
+    ).ok,
+  ).toBe(true);
+});
+
+describe('bulk manual wake acceptance and replay', () => {
+  const rule = { frequency: 'daily' as const, time: '09:00', timezone: 'UTC' };
+  const later = now + 86_400_000;
+  const batch = { type: 'wake' as const, ids: ['job0', 'job1', 'job2'], requestId: 'batch' };
+  const sample = () =>
+    setup([
+      job(0, { status: 'paused' }),
+      job(1, { wakeAt: later, recurrence: rule }),
+      job(2, { status: 'paused', wakeAt: later, recurrence: rule }),
+    ]);
+
+  it('rejects an ineligible selection atomically and allows retry after a failed acceptance write', async () => {
+    const { store, browser, engine } = sample();
+    const before = structuredClone(store.state.jobs);
+    expect((await engine.dispatch({ ...batch, consume: 'false' as unknown as boolean })).ok).toBe(
+      false,
+    );
+    expect(store.state.jobs).toEqual(before);
+    expect(store.state.requests).toEqual({});
+    store.state.jobs[2].status = 'recovery';
+    expect((await engine.dispatch(batch)).ok).toBe(false);
+    expect(store.state.requests).toEqual({});
+    expect(store.state.jobs.slice(0, 2)).toEqual(before.slice(0, 2));
+    store.state.jobs[2].status = 'paused';
+    store.fail = store.writes + 1;
+    expect((await engine.dispatch(batch)).ok).toBe(false);
+    expect(store.state.requests).toEqual({});
+    expect(store.state.jobs).toEqual(before);
+    expect(browser.counter).toBe(10);
+    store.fail = Infinity;
+    expect((await engine.dispatch(batch)).ok).toBe(true);
+    expect(browser.opens).toBe(3);
+  });
+
+  it.each([false, true])(
+    'recovers a committed selection with lost acknowledgement (consume = %s)',
+    async (consume) => {
+      const { store, browser, engine } = sample();
+      const save = store.save.bind(store);
+      store.save = async (s) => {
+        await save(s);
+        if (s.jobs.every((j) => j.occurrence?.phase === 'queued'))
+          throw new Error('lost acknowledgement');
+      };
+      const command = { ...batch, consume };
+      expect((await engine.dispatch(command)).ok).toBe(false);
+      expect(browser.opens).toBe(0);
+      expect(store.state.jobs.map((j) => j.occurrence?.consume)).toEqual([
+        consume,
+        consume,
+        consume,
+      ]);
+      expect(Object.keys(store.state.requests)).toHaveLength(3);
+      store.save = save;
+      browser.sessionId = 'next-browser-session';
+      const restarted = new Engine(store, browser, () => now);
+      expect((await restarted.dispatch(command)).ok).toBe(true);
+      expect((await restarted.dispatch({ type: 'reconcile' })).ok).toBe(true);
+      expect(store.state.jobs.map((j) => j.status)).toEqual(['scheduled', 'paused']);
+      for (const j of store.state.jobs) {
+        if (consume) expect(j.wakeAt).toBeGreaterThan(later);
+        else expect(j.wakeAt).toBe(later);
+        expect(j.occurrence).toBeUndefined();
+      }
+      await restarted.dispatch(command);
+      expect(browser.opens).toBe(3);
+      expect(store.state.history).toHaveLength(3);
+    },
+  );
+
+  it('freezes each consumption decision at acceptance even if another deadline passes during recovery', async () => {
+    const { store, browser, engine } = sample();
+    store.state.jobs[0].status = 'scheduled';
+    store.state.jobs[0].recurrence = rule;
+    store.state.jobs[1].wakeAt = now + 1000;
+    store.state.jobs[2].wakeAt = now - 1;
+    store.state.settings.historyLimit = 0;
+    const save = store.save.bind(store);
+    store.save = async (s) => {
+      await save(s);
+      if (s.jobs.every((j) => j.occurrence?.phase === 'queued')) throw new Error('interrupted');
+    };
+    await engine.dispatch(batch);
+    expect(store.state.jobs.map((j) => j.occurrence?.consume)).toEqual([true, false, false]);
+    store.save = save;
+    const fresh = new Engine(store, browser, () => now + 2000);
+    await fresh.dispatch({ type: 'reconcile' });
+    const [due, crossed, paused] = store.state.jobs;
+    expect(due.wakeAt).toBeGreaterThan(now + 2000);
+    expect(crossed.wakeAt).toBe(now + 1000);
+    expect(paused).toMatchObject({ status: 'paused', wakeAt: now - 1 });
+    expect(browser.opens).toBe(3);
+    // A real scheduled occurrence fell due in the meantime. Only it can still fire.
+    await fresh.dispatch({ type: 'reconcile' });
+    await fresh.dispatch(batch);
+    expect(browser.opens).toBe(4);
+    expect(store.state.jobs[1].wakeAt).toBeGreaterThan(now + 2000);
+    expect(store.state.history).toEqual([]);
+  });
+  it('leaves an ambiguous destination in Recovery while completing the rest of a committed batch', async () => {
+    const { store, browser, engine } = sample();
+    const save = store.save.bind(store);
+    store.save = async (s) => {
+      await save(s);
+      if (s.jobs[0]?.occurrence?.phase === 'opening')
+        throw new Error('stopped at the creation boundary');
+    };
+    await engine.dispatch(batch);
+    expect(browser.opens).toBe(0);
+    store.save = save;
+    const restarted = new Engine(store, browser, () => now);
+    expect((await restarted.dispatch({ type: 'reconcile' })).ok).toBe(true);
+    expect(store.state.jobs.map((j) => j.status)).toEqual(['recovery', 'scheduled', 'paused']);
+    expect(browser.opens).toBe(2);
+    await restarted.dispatch(batch);
+    expect(browser.opens).toBe(2);
+    expect((await restarted.dispatch({ type: 'recover', id: 'job0', action: 'retry' })).ok).toBe(
+      true,
+    );
+    expect(browser.opens).toBe(3);
+    expect(new Set(store.state.history.map((h) => h.job.id)).size).toBe(3);
+  });
+
+  it('remembers a due recurring job already satisfied by an overlapping alarm when the batch is replayed', async () => {
+    const { store, browser, engine } = sample();
+    store.state.jobs[1].wakeAt = now - 1;
+    const [alarm, manual] = await Promise.all([
+      engine.dispatch({ type: 'reconcile' }),
+      engine.dispatch(batch),
+    ]);
+    expect(alarm.ok && manual.ok).toBe(true);
+    expect(browser.opens).toBe(3);
+    const advanced = store.state.jobs[0].wakeAt;
+    expect(advanced).toBeGreaterThan(now);
+    await new Engine(store, browser, () => now).dispatch(batch);
+    expect(browser.opens).toBe(3);
+    expect(store.state.jobs[0].wakeAt).toBe(advanced);
+  });
 });

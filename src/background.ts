@@ -1,10 +1,10 @@
 import { Engine } from './core/engine';
-import type { Command } from './core/model';
-import { presetTime } from './core/recurrence';
+import { ARCHIVE_FILE_LIMIT, type Response, type Command } from './core/model';
+import { presetTime, calendarDayBounds } from './core/recurrence';
 import { Database } from './platform/store';
 import { ChromeBrowser } from './platform/browser';
-import { Temporal } from '@js-temporal/polyfill';
-const engine = new Engine(new Database(), new ChromeBrowser());
+import { updateToolbarTooltip } from './ui/command-tooltip';
+const engine = new Engine(new Database(), new ChromeBrowser(() => scheduleNavigationCheck()));
 let broadcastRevision = -1;
 const signal = async () => {
   const r = await engine.dispatch({ type: 'state' });
@@ -14,18 +14,10 @@ const signal = async () => {
       mode = s.settings.badge ?? 'hidden';
     if (mode === 'total') badge = String(s.jobs.length || '');
     else if (mode === 'today') {
-      const zone =
-        s.settings.timezone === 'local'
-          ? Intl.DateTimeFormat().resolvedOptions().timeZone
-          : s.settings.timezone;
-      const today = Temporal.Now.zonedDateTimeISO(zone).startOfDay();
-      const tomorrow = today.add({ days: 1 });
+      const [today, tomorrow] = calendarDayBounds(Date.now(), s.settings.timezone);
       const count = s.jobs.filter(
         (j) =>
-          j.status === 'scheduled' &&
-          !j.wakeOnStartup &&
-          j.wakeAt >= today.epochMilliseconds &&
-          j.wakeAt < tomorrow.epochMilliseconds,
+          j.status === 'scheduled' && !j.wakeOnStartup && j.wakeAt >= today && j.wakeAt < tomorrow,
       ).length;
       badge = count ? String(count) : '';
     }
@@ -40,13 +32,59 @@ const signal = async () => {
   }
 };
 const reconcile = () => void engine.dispatch({ type: 'reconcile' }).then(signal);
+// Coalesce tab events while the single writer is already checking destinations.
+let navigationCheckQueued = false;
+let navigationChangedAgain = false;
+function scheduleNavigationCheck() {
+  if (navigationCheckQueued) {
+    navigationChangedAgain = true;
+    return;
+  }
+  navigationCheckQueued = true;
+  void engine
+    .dispatch({ type: 'reconcile' })
+    .then(signal)
+    .finally(() => {
+      navigationCheckQueued = false;
+      if (navigationChangedAgain) {
+        navigationChangedAgain = false;
+        scheduleNavigationCheck();
+      }
+    });
+}
+async function dispatchMessage(command: Command): Promise<Response> {
+  if (command?.type !== 'restore-archive-file') return engine.dispatch(command);
+  // Only dereference a dashboard-created Blob in this extension's own origin.
+  if (
+    typeof command.token !== 'string' ||
+    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(command.token)
+  )
+    return { ok: false, error: 'Choose the backup file again.' };
+  try {
+    const response = await fetch('blob:' + chrome.runtime.getURL(command.token));
+    const blob = await response.blob();
+    if (!response.ok || blob.size > ARCHIVE_FILE_LIMIT)
+      throw new Error('Choose a Snoozer archive of at most 256 MiB.');
+    const result = await engine.dispatch({
+      type: 'restore-archive',
+      text: await blob.text(),
+    });
+    return result.ok ? { ok: true } : result;
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
 chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
   if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL(''))) {
     respond({ ok: false, error: 'Untrusted command source' });
     return false;
   }
   if (['sound', 'state-changed'].includes((message as { type?: string })?.type ?? '')) return false;
-  void engine.dispatch(message as Command).then((result) => {
+  void dispatchMessage(message as Command).then((result) => {
     respond(result);
     if (!['state', 'preview-import', 'export', 'backups'].includes((message as Command)?.type))
       void signal();
@@ -100,7 +138,9 @@ async function quickSnooze(
   await signal();
 }
 chrome.alarms.onAlarm.addListener(reconcile);
-chrome.runtime.onStartup.addListener(reconcile);
+chrome.runtime.onStartup.addListener(
+  () => void engine.dispatch({ type: 'reconcile', browserStarted: true }).then(signal),
+);
 chrome.runtime.onInstalled.addListener(() => {
   void chrome.contextMenus.removeAll().then(() => {
     chrome.contextMenus.create({
@@ -159,4 +199,5 @@ chrome.commands.onCommand.addListener((command) => {
 chrome.notifications.onClicked.addListener(
   () => void chrome.tabs.create({ url: chrome.runtime.getURL('dashboard.html') }),
 );
+void chrome.commands.getAll().then(updateToolbarTooltip);
 reconcile();

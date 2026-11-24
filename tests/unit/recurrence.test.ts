@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { Temporal } from '@js-temporal/polyfill';
 import {
   nextOccurrence,
+  calendarDayBounds,
   presetTime,
   validateRecurrence,
   wallTime,
@@ -285,4 +286,35 @@ describe('absolute imported recurrence cutoffs', () => {
   });
   it('rejects nonfinite absolute cutoffs', () =>
     expect(() => validateRecurrence({ ...daily, untilInstant: Infinity })).toThrow());
+});
+
+it.each([
+  ['Australia/Lord_Howe', '2027-04-03T14:00Z', '00:00', '2027-04-03T15:30Z'],
+  ['Pacific/Chatham', '2027-04-03T13:15Z', '00:45', '2027-04-03T14:00Z'],
+])(
+  'matches the first real hourly minute through a transition in %s',
+  (timezone, after, time, expected) => {
+    expect(nextOccurrence({ frequency: 'hourly', time, timezone }, epoch(after))).toBe(
+      epoch(expected),
+    );
+  },
+);
+it('includes a Saturday wake shifted into Sunday by a midnight gap, even on its inclusive last date', () => {
+  const next = nextOccurrence(
+    {
+      frequency: 'weekly',
+      weekdays: [6],
+      time: '23:30',
+      timezone: 'America/Nuuk',
+      until: '2027-03-27',
+    },
+    epoch('2027-03-28T01:01Z'),
+  );
+  expect(next).toBe(epoch('2027-03-28T01:30Z'));
+});
+
+it('the Today badge ends at the next midnight after a day which began at 01:00', () => {
+  const [start, end] = calendarDayBounds(epoch('2027-09-05T18:00Z'), 'America/Santiago');
+  expect(start).toBe(epoch('2027-09-05T04:00Z'));
+  expect(end).toBe(epoch('2027-09-06T03:00Z'));
 });
