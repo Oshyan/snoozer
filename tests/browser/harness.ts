@@ -21,11 +21,12 @@ export class ExtensionHarness {
     readonly desktop: 'default' | 'wide' | 'narrow' = 'default',
     readonly observeHistory = false,
     readonly installedProfile = false,
+    readonly extensionDirectory = resolve('dist'),
   ) {}
 
   async launch(): Promise<void> {
     const extensionPath = [
-      resolve('dist'),
+      this.extensionDirectory,
       ...(this.observeHistory ? [resolve('tests/browser/fixtures/history-observer')] : []),
     ].join(',');
     // The constrained-display test needs a reproducible physical work area even on a wide monitor.
@@ -61,7 +62,7 @@ export class ExtensionHarness {
       const browser = this.context.browser()!;
       const cdp = await browser.newBrowserCDPSession();
       try {
-        await cdp.send('Extensions.loadUnpacked', { path: resolve('dist') });
+        await cdp.send('Extensions.loadUnpacked', { path: this.extensionDirectory });
         // Chrome's manager reloads this as a regular unpacked install that
         // survives a browser restart after the debugging connection closes.
         await manager

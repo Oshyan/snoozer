@@ -1,3 +1,4 @@
+import { sendCommand } from '../platform/command-port';
 import { ARCHIVE_FILE_LIMIT, IMPORT_FILE_LIMIT } from '../core/model';
 import { Temporal } from '@js-temporal/polyfill';
 import type {
@@ -154,6 +155,7 @@ async function send(command: Command): Promise<Extract<Response, { ok: true }>> 
       type: 'wake',
       ids: [...command.ids].sort(),
       consume: command.consume ?? false,
+      expectedWakeAt: command.expectedWakeAt,
     });
     const requestId = pendingWakeRequests.get(wakeKey) ?? crypto.randomUUID();
     pendingWakeRequests.set(wakeKey, requestId);
@@ -161,7 +163,7 @@ async function send(command: Command): Promise<Extract<Response, { ok: true }>> 
   }
   let response: Response | undefined;
   try {
-    response = (await chrome.runtime.sendMessage(outgoing)) as Response | undefined;
+    response = (await sendCommand(outgoing)) as Response | undefined;
   } catch {
     throw new Error(
       'Snoozer could not confirm the outcome. Check Scheduled tabs and Recovery before retrying; the operation may already have been saved.',
@@ -651,11 +653,30 @@ function shortcutDate(date: Temporal.PlainDate, title: string, showYear: boolean
   return label;
 }
 
+async function popupTarget(): Promise<chrome.tabs.Tab | undefined> {
+  const key = new URLSearchParams(location.search).get('chooser');
+  if (key === null) return (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+  // A restored or copied chooser URL must never reuse a previous session's tab IDs.
+  if (!/^chooser-[0-9a-f-]{36}$/.test(key))
+    throw new Error('Open Snoozer again on the selected tab.');
+  const binding = (await chrome.storage.session.get(key))[key];
+  await chrome.storage.session.remove(key);
+  if (
+    !binding ||
+    typeof binding !== 'object' ||
+    !('tabId' in binding) ||
+    typeof binding.tabId !== 'number' ||
+    !('windowId' in binding)
+  )
+    throw new Error('This chooser expired. Open Snoozer again on the selected tab.');
+  const target = await chrome.tabs.get(binding.tabId).catch(() => undefined);
+  if (!target || target.windowId !== binding.windowId)
+    throw new Error('The selected tab closed or moved. Open Snoozer again on that tab.');
+  return target;
+}
+
 async function renderPopup(): Promise<void> {
-  const [[active], commands] = await Promise.all([
-    chrome.tabs.query({ active: true, currentWindow: true }),
-    chrome.commands.getAll(),
-  ]);
+  const [active, commands] = await Promise.all([popupTarget(), chrome.commands.getAll()]);
   void updateToolbarTooltip(commands);
   const windowId = active?.windowId ?? (await chrome.windows.getCurrent()).id;
   if (windowId === undefined) throw new Error('Open Snoozer in a normal browser window.');
@@ -1656,7 +1677,7 @@ function editJob(job: Job, content: HTMLElement): void {
         ? [
             button('Open and consume next occurrence', async () => {
               await mutate(
-                { type: 'wake', ids: [job.id], consume: true },
+                { type: 'wake', ids: [job.id], consume: true, expectedWakeAt: job.wakeAt },
                 'Opened and advanced to the following occurrence.',
               );
               editorOpen = false;
@@ -2030,28 +2051,36 @@ function renderData(content: HTMLElement): void {
     dataDraft = true;
     redrawPreview?.();
   });
-  let approvedText: string | undefined;
+  let draftVersion = 0;
+  let readingFile = false;
+  const invalidatePreview = () => {
+    draftVersion++;
+    readingFile = false;
+    dataDraft = true;
+    previewArea.replaceChildren();
+    redrawPreview = undefined;
+  };
   file.addEventListener('change', () => {
     void run(async () => {
+      invalidatePreview();
+      const version = draftVersion;
+      text.value = '';
       const chosen = file.files?.[0];
       if (!chosen) return;
       if (chosen.size > IMPORT_FILE_LIMIT)
         throw new Error(
           'Additive imports support files up to 16 MiB. For a complete Snoozer export, use “Restore a complete Snoozer backup”.',
         );
-      text.value = await chosen.text();
-      dataDraft = true;
-      approvedText = undefined;
-      previewArea.replaceChildren();
-      redrawPreview = undefined;
+      readingFile = true;
+      try {
+        const contents = await chosen.text();
+        if (version === draftVersion) text.value = contents;
+      } finally {
+        if (version === draftVersion) readingFile = false;
+      }
     });
   });
-  text.addEventListener('input', () => {
-    dataDraft = true;
-    approvedText = undefined;
-    previewArea.replaceChildren();
-    redrawPreview = undefined;
-  });
+  text.addEventListener('input', invalidatePreview);
   form.append(
     label('Choose an export', file),
     label('Export contents', text),
@@ -2068,9 +2097,7 @@ function renderData(content: HTMLElement): void {
         () => {
           text.value = '';
           file.value = '';
-          approvedText = undefined;
-          previewArea.replaceChildren();
-          redrawPreview = undefined;
+          invalidatePreview();
           dataDraft = false;
           if (pendingRefresh) void refresh(true);
         },
@@ -2083,11 +2110,15 @@ function renderData(content: HTMLElement): void {
     e.preventDefault();
     void run(async () => {
       dataDraft = true;
-      const r = await send({ type: 'preview-import', text: text.value });
+      if (readingFile) throw new Error('Wait for the file to finish loading.');
+      invalidatePreview();
+      const version = draftVersion;
+      const approvedText = text.value;
+      const r = await send({ type: 'preview-import', text: approvedText });
+      if (version !== draftVersion || approvedText !== text.value || !form.isConnected) return;
       const data = r.data as ImportPreview;
       if (!data || !Array.isArray(data.jobs) || !Array.isArray(data.quarantine))
         throw new Error('The import preview was invalid. Nothing was imported.');
-      approvedText = text.value;
       previewArea.replaceChildren(
         node(
           'h3',
@@ -2193,7 +2224,7 @@ function renderData(content: HTMLElement): void {
         button(
           'Import paused',
           async () => {
-            if (approvedText !== text.value)
+            if (version !== draftVersion || approvedText !== text.value)
               throw new Error('The import changed. Preview it again first.');
             const imported = await send({
               type: 'import',
@@ -2225,8 +2256,7 @@ function renderData(content: HTMLElement): void {
                 groupingWarning,
               Boolean(groupingWarning),
             );
-            approvedText = undefined;
-            redrawPreview = undefined;
+            invalidatePreview();
             previewArea.replaceChildren(
               node(
                 'p',
@@ -2257,7 +2287,7 @@ function renderData(content: HTMLElement): void {
             button(
               'Replace from archive',
               async () => {
-                if (approvedText !== text.value)
+                if (version !== draftVersion || approvedText !== text.value)
                   throw new Error('The archive changed. Preview it again first.');
                 if (!ack.input.checked)
                   throw new Error('Export the current data and confirm replacement first.');
@@ -2406,31 +2436,40 @@ function renderSettings(content: HTMLElement): void {
     settingsDirty = true;
     feedback('Settings have unsaved changes.');
   });
+  const readControls = () => ({
+    morning: morning.value,
+    evening: evening.value,
+    tomorrowTime: tomorrowTime.value,
+    weekendTime: weekendTime.value,
+    nextWeekTime: nextWeekTime.value,
+    nextWeekSameDay: nextWeekSame.input.checked,
+    nextWeekDay: Number(nextWeekDay.value),
+    nextMonthSameDay: nextMonth.value === 'date',
+    laterHours: Number(later.value),
+    weekendDay: Number(weekend.value),
+    somedayDays: Number(someday.value),
+    somedayMaxDays: Number(somedayMax.value),
+    badge: badge.value as Settings['badge'],
+    timezone: zone.value.trim(),
+    theme: theme.value as Settings['theme'],
+    notifications: notifications.input.checked,
+    sound: sound.input.checked,
+    historyLimit: Number(history.value),
+  });
+  const original = readControls();
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     void run(async () => {
-      const patch: Settings = {
-        morning: morning.value,
-        evening: evening.value,
-        tomorrowTime: tomorrowTime.value,
-        weekendTime: weekendTime.value,
-        nextWeekTime: nextWeekTime.value,
-        nextWeekSameDay: nextWeekSame.input.checked,
-        nextWeekDay: Number(nextWeekDay.value),
-        nextMonthSameDay: nextMonth.value === 'date',
-        laterHours: Number(later.value),
-        weekendDay: Number(weekend.value),
-        somedayDays: Number(someday.value),
-        somedayMaxDays: Number(somedayMax.value),
-        badge: badge.value as Settings['badge'],
-        timezone: zone.value.trim(),
-        theme: theme.value as Settings['theme'],
-        notifications: notifications.input.checked,
-        sound: sound.input.checked,
-        historyLimit: Number(history.value),
-      };
-      await send({ type: 'settings', patch });
+      const changes = Object.entries(readControls()).filter(
+        ([key, value]) => value !== original[key as keyof typeof original],
+      );
+      const patch = Object.fromEntries(changes);
+      const expectedSettings = Object.fromEntries(
+        changes.map(([key]) => [key, s[key as keyof Settings] ?? null]),
+      );
+      await send({ type: 'settings', patch, expectedSettings });
       settingsDirty = false;
+      renderDashboard();
       feedback('Settings saved.');
     }, save);
   });
@@ -2479,8 +2518,15 @@ async function start(): Promise<void> {
     renderStartupRecovery(error);
     return;
   }
-  if (popup) await renderPopup();
-  else renderDashboard();
+  if (popup) {
+    try {
+      await renderPopup();
+    } catch (error) {
+      root.replaceChildren(status);
+      feedback(error instanceof Error ? error.message : String(error), true);
+      return;
+    }
+  } else renderDashboard();
   chrome.runtime.onMessage.addListener((message: unknown) => {
     if (
       message &&

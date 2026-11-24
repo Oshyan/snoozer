@@ -1,3 +1,4 @@
+import { commandPort, serveCommand } from './platform/command-port';
 import { Engine } from './core/engine';
 import { ARCHIVE_FILE_LIMIT, type Response, type Command } from './core/model';
 import { presetTime, calendarDayBounds } from './core/recurrence';
@@ -78,17 +79,29 @@ async function dispatchMessage(command: Command): Promise<Response> {
   }
 }
 
+async function handleCommand(command: Command) {
+  const result = await dispatchMessage(command);
+  if (!['state', 'preview-import', 'export', 'backups'].includes(command?.type)) void signal();
+  return result;
+}
+chrome.runtime.onConnect.addListener((port) => {
+  if (
+    port.name !== commandPort ||
+    port.sender?.id !== chrome.runtime.id ||
+    !port.sender.url?.startsWith(chrome.runtime.getURL(''))
+  ) {
+    port.disconnect();
+    return;
+  }
+  serveCommand(port, handleCommand);
+});
 chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
   if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL(''))) {
     respond({ ok: false, error: 'Untrusted command source' });
     return false;
   }
   if (['sound', 'state-changed'].includes((message as { type?: string })?.type ?? '')) return false;
-  void dispatchMessage(message as Command).then((result) => {
-    respond(result);
-    if (!['state', 'preview-import', 'export', 'backups'].includes((message as Command)?.type))
-      void signal();
-  });
+  void handleCommand(message as Command).then(respond);
   return true;
 });
 async function quickSnooze(
@@ -97,13 +110,14 @@ async function quickSnooze(
   link?: string,
   repeat = false,
 ) {
+  // Snapshot the invocation before a queued journal read can outlast a focus change.
+  const target = tab ?? (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
   const state = await engine.dispatch({ type: 'state' });
   if (!state.ok || !state.state) return;
   const wakeAt = presetTime('tomorrow', state.state.settings),
     requestId = crypto.randomUUID();
   if (link) await engine.dispatch({ type: 'schedule-link', url: link, wakeAt, requestId });
   else {
-    const target = tab ?? (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
     if (target?.id !== undefined) {
       const result = repeat
         ? await engine.dispatch({
@@ -181,19 +195,36 @@ chrome.runtime.onInstalled.addListener(() => {
   });
   reconcile();
 });
+async function openChooser(tab: chrome.tabs.Tab) {
+  const key = 'chooser-' + crypto.randomUUID();
+  await chrome.storage.session.set({ [key]: { tabId: tab.id, windowId: tab.windowId } });
+  try {
+    await chrome.windows.create({
+      type: 'popup',
+      url: chrome.runtime.getURL('popup.html?chooser=' + key),
+      width: 610,
+      height: 630,
+    });
+  } catch (error) {
+    await chrome.storage.session.remove(key);
+    throw error;
+  }
+}
+
 chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (tab?.id === undefined) return;
   if (info.menuItemId === 'tomorrow-tab') void quickSnooze('tab', tab);
   else if (info.menuItemId === 'tomorrow-window') void quickSnooze('window', tab);
   else if (info.menuItemId === 'tomorrow-link') void quickSnooze('tab', tab, info.linkUrl);
   else if (info.menuItemId === 'repeat-last') void quickSnooze('tab', tab, undefined, true);
-  else void chrome.action.openPopup();
+  else if (info.menuItemId === 'choose') void openChooser(tab);
 });
-chrome.commands.onCommand.addListener((command) => {
+chrome.commands.onCommand.addListener((command, tab) => {
   if (command === 'open-dashboard')
     void chrome.tabs.create({ url: chrome.runtime.getURL('dashboard.html') });
-  else if (command === 'snooze-tab-tomorrow') void quickSnooze('tab');
-  else if (command === 'snooze-window-tomorrow') void quickSnooze('window');
-  else if (command === 'repeat-last') void quickSnooze('tab', undefined, undefined, true);
+  else if (command === 'snooze-tab-tomorrow') void quickSnooze('tab', tab);
+  else if (command === 'snooze-window-tomorrow') void quickSnooze('window', tab);
+  else if (command === 'repeat-last') void quickSnooze('tab', tab, undefined, true);
   else void chrome.action.openPopup();
 });
 chrome.notifications.onClicked.addListener(

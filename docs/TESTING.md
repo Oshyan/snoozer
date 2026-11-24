@@ -1,5 +1,13 @@
 # Testing Snoozer
 
+## Release candidate 0.1.34
+
+Formatting, type checking, the production build, all 233 unit tests, and all 109 browser tests passed. Browser verification used disposable Chrome for Testing profiles.
+
+The release regressions cover context-menu and keyboard targeting, stale import previews, and a 65 MiB backup restored, reopened, and exported with its original data. The targeting tests deliver Chrome’s event arguments to the registered handlers in a disposable build and verify the resulting tabs and windows.
+
+Dashboard tests cover two editors consuming the same displayed occurrence, conflicting Settings saves that affect a linked wake, and activating, deleting, and undoing 1,001 matching schedules across a worker restart. The monthly import regression renames a snooze after its first wake and checks the next date and time against a different simulated device zone.
+
 ## Release 0.1.33
 
 The release passed 230 unit tests and 99 disposable-profile tests in Chrome for Testing 158.0.8127.36. The browser regressions cover a stale dashboard edit after an occurrence is consumed, hourly device-zone travel, a moved whole-window restore placeholder, a 17 MiB archive restored through the file picker, and concurrent wake commands followed by a worker restart.

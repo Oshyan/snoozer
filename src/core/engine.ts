@@ -1,4 +1,6 @@
 import {
+  recurrenceKey,
+  MAX_JOBS,
   eligibleUrl,
   matchesDestination,
   restoreMemberToken,
@@ -276,6 +278,11 @@ export class Engine {
         if (c.consume !== undefined && typeof c.consume !== 'boolean')
           throw new Error('Invalid wake consumption option.');
         const selected = this.select(s, c.ids);
+        if (
+          c.expectedWakeAt !== undefined &&
+          (!c.consume || c.ids.length !== 1 || !selected.length)
+        )
+          throw new Error('The displayed occurrence is no longer available. Reopen the editor.');
         const acceptedAt = this.now();
         const queued: Job[] = [];
         const advances: string[] = [];
@@ -285,6 +292,10 @@ export class Engine {
             ? `wake:${c.requestId}:${await digest(job.id)}`
             : undefined;
           if (requestKey && Object.hasOwn(s.requests, requestKey)) continue;
+          if (c.expectedWakeAt !== undefined && c.expectedWakeAt !== job.wakeAt)
+            throw new Error(
+              'The displayed occurrence has changed. Reopen the editor to see the next wake.',
+            );
           if (requestKey) {
             // An overlapping completion satisfies this request too, including on replay.
             s.requests[requestKey] = [job.id];
@@ -365,6 +376,7 @@ export class Engine {
       }
       case 'pause':
       case 'activate': {
+        let session = s.browserStartup;
         for (const j of this.select(s, c.ids)) {
           this.mutable(j);
           if (
@@ -375,8 +387,7 @@ export class Engine {
           )
             throw new Error('Edit the next wake or its cutoff before activating this schedule.');
           j.status = c.type === 'pause' && c.paused ? 'paused' : 'scheduled';
-          if (j.wakeOnStartup)
-            j.startupSession = s.browserStartup ?? (await this.browser.session());
+          if (j.wakeOnStartup) j.startupSession = session ??= await this.browser.session();
           j.revision++;
           j.updatedAt = this.now();
           delete j.error;
@@ -387,30 +398,41 @@ export class Engine {
       case 'delete': {
         const jobs = this.select(s, c.ids);
         jobs.forEach((j) => this.mutable(j));
-        for (const j of jobs) {
-          s.trash.push({ job: structuredClone(j), expiresAt: this.now() + 7 * 86400000 });
-          s.history.unshift({
-            id: id(),
-            at: this.now(),
-            action: 'deleted',
-            job: structuredClone(j),
-          });
+        const at = this.now();
+        for (const job of jobs) s.trash.push({ job, expiresAt: at + 7 * 86400000 });
+        const historyCount = Math.min(jobs.length, s.settings.historyLimit);
+        if (historyCount) {
+          const entries = jobs
+            .slice(-historyCount)
+            .reverse()
+            .map((job) => ({
+              id: id(),
+              at,
+              action: 'deleted' as const,
+              job: structuredClone(job),
+            }));
+          s.history = [...entries, ...s.history];
         }
-        s.jobs = s.jobs.filter((j) => !c.ids.includes(j.id));
+        const deleted = new Set(jobs);
+        s.jobs = s.jobs.filter((j) => !deleted.has(j));
         this.prune(s);
         await this.save(s);
         break;
       }
       case 'undo': {
-        for (const jobId of c.ids) {
-          const entry = s.trash.find((t) => t.job.id === jobId);
-          if (!entry || entry.expiresAt < this.now()) continue;
-          if (s.jobs.some((j) => j.id === jobId)) throw new Error('This job already exists.');
+        const requested = new Set(c.ids);
+        const present = new Set(s.jobs.map((j) => j.id));
+        const recovered = new Set<State['trash'][number]>();
+        for (const entry of s.trash) {
+          if (!requested.has(entry.job.id) || entry.expiresAt <= this.now()) continue;
+          if (present.has(entry.job.id)) throw new Error('This job already exists.');
+          present.add(entry.job.id);
           const restored = structuredClone(entry.job);
           restored.status = 'paused';
           s.jobs.push(restored);
-          s.trash = s.trash.filter((t) => t !== entry);
+          recovered.add(entry);
         }
+        s.trash = s.trash.filter((entry) => !recovered.has(entry));
         await this.save(s);
         break;
       }
@@ -434,12 +456,9 @@ export class Engine {
           throw new Error('Unsupported edit');
         const newTime = c.patch.wakeAt ?? j.wakeAt;
         const newRule = c.patch.recurrence === undefined ? j.recurrence : c.patch.recurrence;
-        const ruleKeys = [
-          ...new Set([...Object.keys(newRule ?? {}), ...Object.keys(j.recurrence ?? {})]),
-        ].sort();
         const ruleChanged =
-          JSON.stringify(newRule ?? null, ruleKeys) !==
-          JSON.stringify(j.recurrence ?? null, ruleKeys);
+          JSON.stringify(recurrenceKey(newRule ?? undefined)) !==
+          JSON.stringify(recurrenceKey(j.recurrence));
         if (
           c.wallChoice &&
           chosenWake(c.wallChoice.value, c.wallChoice.zone, this.now()) !== newTime
@@ -509,6 +528,15 @@ export class Engine {
         const known = Object.keys(defaultSettings());
         if (Object.keys(c.patch).some((k) => !known.includes(k)))
           throw new Error('Unknown setting');
+        for (const key of Object.keys(c.expectedSettings ?? {}) as (keyof typeof s.settings)[]) {
+          if (
+            !Object.hasOwn(c.patch, key) ||
+            (s.settings[key] ?? null) !== c.expectedSettings![key]
+          )
+            throw new Error(
+              'A setting you edited changed in another window. Reopen Settings to review it.',
+            );
+        }
         Object.assign(s.settings, c.patch);
         this.refreshDeadlines(s);
         await this.save(s);
@@ -587,9 +615,10 @@ export class Engine {
     return { ok: true, state: s, ...(data ? { data } : {}) };
   }
   private select(s: State, ids: string[]) {
-    if (!Array.isArray(ids) || ids.length > 1000 || ids.some((x) => typeof x !== 'string'))
+    if (!Array.isArray(ids) || ids.length > MAX_JOBS || ids.some((x) => typeof x !== 'string'))
       throw new Error('Invalid selection');
-    return s.jobs.filter((j) => ids.includes(j.id));
+    const selected = new Set(ids);
+    return s.jobs.filter((j) => selected.has(j.id));
   }
   private mutable(j: Job) {
     if (['capturing', 'restoring', 'recovery'].includes(j.status))
@@ -597,9 +626,15 @@ export class Engine {
   }
   private prune(s: State) {
     s.history = s.history.slice(0, s.settings.historyLimit);
-    s.trash = s.trash.filter((t) => t.expiresAt > this.now()).slice(-300);
+    s.trash = s.trash.filter((t) => t.expiresAt > this.now());
     const keys = Object.keys(s.requests);
-    for (const k of keys.slice(0, Math.max(0, keys.length - 1000))) delete s.requests[k];
+    if (keys.length <= 1000) return;
+    // Keep receipts for a recent bulk wake together. A partial receipt set could
+    // reopen the first members if Chrome replays a large, acknowledged request.
+    const batch = (key: string) =>
+      key.startsWith('wake:') ? key.slice(0, key.lastIndexOf(':')) : key;
+    const recent = new Set(keys.slice(-1000).map(batch));
+    for (const key of keys.slice(0, -1000)) if (!recent.has(batch(key))) delete s.requests[key];
   }
   private async capture(s: State, r: CaptureRequest) {
     if (
@@ -640,6 +675,8 @@ export class Engine {
     if (window.incognito || window.type !== 'normal')
       throw new Error('Only normal, non-private browser windows can be snoozed.');
     let tabs = (await this.browser.tabs(r.windowId)).sort((a, b) => a.index - b.index);
+    if (r.tabId !== undefined && !tabs.some((tab) => tab.id === r.tabId))
+      throw new Error('The selected tab closed or moved. Choose the target again.');
     if (r.scope === 'tab') tabs = tabs.filter((t) => t.id === r.tabId);
     else if (r.scope === 'selected') tabs = tabs.filter((t) => t.highlighted);
     const eligible = tabs.filter(

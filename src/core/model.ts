@@ -1,3 +1,4 @@
+export const MAX_JOBS = 50_000;
 export const IMPORT_FILE_LIMIT = 16 * 1024 * 1024;
 export const ARCHIVE_FILE_LIMIT = 256 * 1024 * 1024;
 export type Recurrence = {
@@ -247,7 +248,7 @@ export type Command =
       tabId?: number;
       requestId: string;
     }
-  | { type: 'wake'; ids: string[]; consume?: boolean; requestId?: string }
+  | { type: 'wake'; ids: string[]; consume?: boolean; expectedWakeAt?: number; requestId?: string }
   | { type: 'pause'; ids: string[]; paused: boolean }
   | { type: 'delete'; ids: string[] }
   | { type: 'undo'; ids: string[] }
@@ -264,6 +265,7 @@ export type Command =
   | {
       type: 'settings';
       patch: Partial<Settings>;
+      expectedSettings?: Partial<Record<keyof Settings, unknown>>;
       expectedShortcuts?: {
         customShortcuts: CustomShortcut[];
         popupShortcuts: ShortcutId[];
@@ -294,3 +296,26 @@ export type ImportPreview = {
   warnings: string[];
   conflicts?: ImportConflict[];
 };
+
+export function recurrenceKey(rule: Recurrence | undefined): unknown {
+  if (!rule) return null;
+  // Explicit fields ignore object insertion order. Sorting copies preserves
+  // weekday/month-day set semantics without changing the saved recurrence.
+  return [
+    rule.frequency,
+    rule.timeSource ? undefined : rule.frequency === 'hourly' ? rule.time.slice(3) : rule.time,
+    rule.timeSource,
+    rule.timezone,
+    rule.weekdays ? [...rule.weekdays].sort((a, b) => a - b) : undefined,
+    rule.frequency === 'monthly'
+      ? [...(rule.days ?? [rule.day ?? 1])].sort((a, b) => a - b)
+      : rule.days,
+    rule.frequency === 'monthly' ? undefined : rule.day,
+    rule.month,
+    rule.intervalDays,
+    rule.anchorDate,
+    rule.until,
+    rule.untilInstant,
+    rule.missingMonthDay,
+  ];
+}

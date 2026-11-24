@@ -6,7 +6,7 @@ Save tabs or windows you choose and reopen them at a one-time or recurring wake 
 
 ## Permission justifications
 
-**storage**. Keep a random identifier in Chrome’s session storage so recovery can tell a worker restart from a new browser session before reusing tab or window IDs. Saved snoozes themselves are held in IndexedDB.
+**storage**. Keep a random identifier in Chrome’s session storage so recovery can tell a worker restart from a new browser session before reusing tab or window IDs. The context-menu chooser briefly uses session storage to identify the selected tab and window. Saved snoozes are held in IndexedDB.
 
 **tabs**. Read the titles and addresses of the tabs you select, including the members of a selected window. During an interrupted wake, inspect open tabs for Snoozer’s own restore markers so the extension can identify work already completed.
 

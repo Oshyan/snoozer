@@ -10,7 +10,7 @@ Snoozer checks open tabs during recovery so it can recognize pages it has alread
 
 ## Where the information goes
 
-Schedules and recovery snapshots are stored in the extension’s local database. A temporary identifier in Chrome’s session storage helps distinguish a browser restart from a background worker restart. Snoozer does not sync these records across devices. When a web tab wakes, Chrome visits the saved address and the destination website receives the usual browser request.
+Schedules and recovery snapshots are stored in the extension’s local database. A temporary identifier in Chrome’s session storage helps distinguish a browser restart from a background worker restart. When you choose a schedule from the context menu, the chooser reads the selected tab and window IDs from session storage and clears that entry. Snoozer does not sync these records across devices. When a web tab wakes, Chrome visits the saved address and the destination website receives the usual browser request.
 
 Imports are processed on your device. Snoozer can retain original records from a file you import, including fields it could not interpret. An export writes a readable JSON file to the location you choose. It can contain page addresses, titles, schedules, history, settings, and imported records. Anyone with access to that file can read it.
 

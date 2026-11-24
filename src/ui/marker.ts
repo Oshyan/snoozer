@@ -1,3 +1,4 @@
+import { sendCommand } from '../platform/command-port';
 import { eligibleUrl, type Response } from '../core/model';
 
 // Older Chrome history entries still point here. Read their occurrence from
@@ -15,7 +16,7 @@ async function showRecord() {
     const separator = token.indexOf(':');
     const occurrence = token.slice(0, separator);
     const member = token.slice(separator + 1);
-    const result: Response = await chrome.runtime.sendMessage({ type: 'state' });
+    const result: Response = await sendCommand({ type: 'state' });
     if (hash !== location.hash) return;
     if (!result.ok || !result.state) throw new Error();
     if (result.state.jobs.some((job) => job.occurrence?.id === occurrence)) {

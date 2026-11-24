@@ -1,3 +1,4 @@
+import { MAX_JOBS } from './model';
 import { eligibleUrl, popupPresets, shortcutIconNames, restoreMemberToken } from './model';
 import type { Job, State, Settings, LastSchedule } from './model';
 import {
@@ -311,7 +312,7 @@ export function validateState(v: unknown): asserts v is State {
     v.schema !== 1 ||
     !integer(v.revision) ||
     !Array.isArray(v.jobs) ||
-    v.jobs.length > 50000 ||
+    v.jobs.length > MAX_JOBS ||
     !Array.isArray(v.history) ||
     !Array.isArray(v.trash) ||
     !Array.isArray(v.imports) ||

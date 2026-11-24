@@ -1,0 +1,230 @@
+import { readFile, writeFile } from 'node:fs/promises';
+import { emptyState } from '../../src/core/model';
+import { reboundDeadline } from '../../src/core/recurrence';
+import { test, expect, syntheticJob } from './harness';
+
+test('a restored archive above the message limit can be reopened and exported losslessly', async ({
+  app,
+}, info) => {
+  const archive = emptyState();
+  archive.jobs = [syntheticJob(7, { wakeAt: Date.now() + 86400000 })];
+  archive.quarantine = [
+    {
+      source: 'Example archive',
+      reason: 'Original import data',
+      raw: 'x'.repeat(65 * 1024 * 1024),
+    },
+  ];
+  const path = info.outputPath('backup.json');
+  await writeFile(path, JSON.stringify({ format: 'snoozer', version: 1, state: archive }));
+  const page = app.page;
+  await page.getByRole('button', { name: 'Import & backups' }).click();
+  await page.getByText('Restore a complete Snoozer backup', { exact: true }).click();
+  const form = page
+    .locator('form')
+    .filter({ has: page.getByLabel('Snoozer archive', { exact: true }) });
+  await form.getByLabel('Snoozer archive', { exact: true }).setInputFiles(path);
+  await form.getByRole('checkbox').check();
+  await form.getByRole('button', { name: 'Restore archive paused' }).click();
+  await expect(page.getByText('1 preserved records need review')).toBeVisible();
+  await page.getByRole('button', { name: 'Scheduled', exact: true }).click();
+  await expect(page.getByText('Example 7', { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.getByText('Example 7', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Import & backups' }).click();
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Export everything' }).click();
+  const exported = JSON.parse(await readFile((await (await download).path())!, 'utf8'));
+  expect(exported.state.jobs).toMatchObject([{ id: archive.jobs[0].id, status: 'paused' }]);
+  expect(exported.state.quarantine[0].raw === archive.quarantine[0].raw).toBe(true);
+});
+
+for (const replace of [false, true]) {
+  test(
+    'a changed preview cannot approve ' + (replace ? 'archive replacement' : 'additive import'),
+    async ({ app }) => {
+      const [existing] = await app.importJobs([syntheticJob(1)]);
+      const page = app.page;
+      await page.getByRole('button', { name: 'Import & backups' }).click();
+      const archive = (n: number) =>
+        JSON.stringify({
+          format: 'snoozer',
+          version: 1,
+          state: { ...emptyState(), jobs: [syntheticJob(n)] },
+        });
+      const text = page.getByLabel('Export contents');
+      await text.fill(archive(11));
+      const worker = await app.worker();
+      await worker.evaluate(() => {
+        const digest = crypto.subtle.digest.bind(crypto.subtle);
+        crypto.subtle.digest = async (...args) => {
+          crypto.subtle.digest = digest;
+          await new Promise<void>((resolve) =>
+            Object.assign(globalThis, { releasePreview: resolve }),
+          );
+          return digest(...args);
+        };
+      });
+      const preview = page.getByRole('button', { name: 'Preview import' });
+      await preview.click();
+      await expect.poll(() => worker.evaluate(() => 'releasePreview' in globalThis)).toBe(true);
+      await text.fill(archive(22));
+      await worker.evaluate(() =>
+        (globalThis as typeof globalThis & { releasePreview: () => void }).releasePreview(),
+      );
+      await expect(preview).toBeEnabled();
+      await expect(page.getByRole('button', { name: 'Import paused' })).toHaveCount(0);
+      await expect(page.getByText('Replace everything from this Snoozer archive')).toHaveCount(0);
+      expect((await app.state()).jobs.map((j) => j.id)).toEqual([existing.id]);
+      await preview.click();
+      await expect(page.getByText('Example 22', { exact: false }).first()).toBeVisible();
+      if (replace) {
+        await page.getByText('Replace everything from this Snoozer archive').click();
+        await page
+          .getByLabel('I exported my current data and want to replace it with this archive.')
+          .check();
+        await page.getByRole('button', { name: 'Replace from archive' }).click();
+      } else await page.getByRole('button', { name: 'Import paused' }).click();
+      await expect
+        .poll(async () => (await app.state()).jobs.map((j) => j.title))
+        .toEqual(replace ? ['Example 22'] : ['Example 1', 'Example 22']);
+    },
+  );
+}
+
+test('selecting a large matched group activates, deletes and undoes every schedule', async ({
+  app,
+}) => {
+  const at = Date.now() + 86400000;
+  const state = emptyState();
+  state.settings.groupMatchingSchedules = true;
+  state.settings.historyLimit = 0;
+  state.jobs = Array.from({ length: 1001 }, (_, i) =>
+    syntheticJob(i, {
+      wakeAt: at,
+      recurrence: { frequency: 'daily', time: '09:00', timezone: 'UTC' },
+    }),
+  );
+  await app.command({
+    type: 'restore-archive',
+    text: JSON.stringify({ format: 'snoozer', version: 1, state }),
+  });
+  const ids = state.jobs.map((j) => j.id);
+  await app.command({ type: 'activate', ids: ids.slice(0, 1000) });
+  expect((await app.state()).jobs.filter((j) => j.status === 'scheduled')).toHaveLength(1000);
+  await app.command({ type: 'pause', ids: ids.slice(0, 1000), paused: true });
+  await app.page.reload();
+  await app.page.getByLabel('Select visible', { exact: true }).check();
+  const bulk = app.page.locator('.bulk-actions');
+  await bulk.getByRole('button', { name: 'Activate', exact: true }).click();
+  await expect
+    .poll(async () => (await app.state()).jobs.filter((j) => j.status === 'scheduled').length)
+    .toBe(1001);
+  await app.page.getByLabel('Select visible', { exact: true }).check();
+  await bulk.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect.poll(async () => (await app.state()).jobs.length).toBe(0);
+  await app.stopWorker();
+  await app.page.getByRole('button', { name: 'Undo deletion' }).click();
+  await expect.poll(async () => (await app.state()).jobs.length).toBe(1001);
+  const after = await app.state();
+  expect(after.jobs.map((j) => [j.id, j.recurrence, j.status])).toEqual(
+    state.jobs.map((j) => [j.id, j.recurrence, 'paused']),
+  );
+  expect(after.trash).toHaveLength(0);
+});
+
+test('a title-only edit keeps the generated local deadline on an imported monthly schedule', async ({
+  app,
+}) => {
+  await app.command({ type: 'settings', patch: { timezone: 'local' } });
+  const imported = await app.command({
+    type: 'import',
+    text: JSON.stringify([
+      {
+        type: 'periodically',
+        when: Date.now() - 1000,
+        sleepStart: Date.now() - 86400000,
+        title: 'Monthly series',
+        url: 'https://example.com/month',
+        period: { type: 'monthly', day: 8, hour: 9 },
+      },
+    ]),
+  });
+  await app.command({ type: 'activate', ids: [imported.state!.jobs[0].id] });
+  await app.command({ type: 'reconcile' });
+  const before = (await app.state()).jobs[0];
+  expect(before.deadlineBasis).toBeDefined();
+  await app.page.reload();
+  await app.page.getByRole('button', { name: 'Edit', exact: true }).click();
+  await app.page.getByLabel('Title', { exact: true }).fill('Renamed monthly series');
+  await app.page.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(async () => (await app.state()).jobs[0].title).toBe('Renamed monthly series');
+  const {
+    jobs: [after],
+    settings,
+  } = await app.state();
+  expect(after.deadlineBasis).toEqual(before.deadlineBasis);
+  const newZone = before.deadlineBasis!.zone === 'Asia/Tokyo' ? 'UTC' : 'Asia/Tokyo';
+  const rebound = reboundDeadline(after, settings, newZone, Date.now());
+  expect(rebound?.basis).toEqual({ ...before.deadlineBasis, zone: newZone });
+});
+
+test('stale editors cannot open and consume the same displayed occurrence twice', async ({
+  app,
+}) => {
+  const job = await app.captureWindow(['https://example.com/stale-consume'], true);
+  await app.page.reload();
+  const second = await app.context.newPage();
+  await second.goto(app.page.url());
+  for (const page of [app.page, second])
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+  const label = 'Open and consume next occurrence';
+  await second.getByRole('button', { name: label }).click();
+  await expect.poll(async () => (await app.state()).history.length).toBe(1);
+  const first = (await app.state()).jobs[0].wakeAt;
+  await app.page.getByRole('button', { name: label }).click();
+  await expect(app.page.getByRole('status')).toContainText('occurrence has changed');
+  const after = await app.state();
+  expect(after.jobs[0].wakeAt).toBe(first);
+  expect(after.history).toHaveLength(1);
+  expect((await app.tabs()).filter((t) => t.url === job.members[0].url)).toHaveLength(1);
+});
+
+test('concurrent settings edits preserve independent fields and detect conflicts', async ({
+  app,
+}) => {
+  const [job] = await app.importJobs([
+    syntheticJob(4, {
+      recurrence: { frequency: 'daily', time: '09:00', timeSource: 'morning', timezone: 'UTC' },
+    }),
+  ]);
+  await app.command({ type: 'activate', ids: [job.id] });
+  await app.command({ type: 'reconcile' });
+  const other = await app.context.newPage();
+  await other.goto(app.page.url());
+  for (const p of [app.page, other])
+    await p.getByRole('button', { name: 'Settings', exact: true }).click();
+  await other.getByLabel('Appearance').selectOption('dark');
+  const morning = app.page.getByLabel('Morning', { exact: true });
+  const save = app.page.getByRole('button', { name: 'Save settings' });
+  await morning.fill('07:23');
+  await save.click();
+  const current = async () => {
+    const s = await app.state();
+    return [
+      s.settings.morning,
+      s.settings.theme,
+      new Date(s.jobs[0].wakeAt).toISOString().slice(11, 16),
+    ];
+  };
+  await expect.poll(current).toEqual(['07:23', 'system', '07:23']);
+  await other.getByRole('button', { name: 'Save settings' }).click();
+  await expect.poll(current).toEqual(['07:23', 'dark', '07:23']);
+  await other.getByLabel('Morning', { exact: true }).fill('08:30');
+  await morning.fill('06:00');
+  await save.click();
+  await expect.poll(current).toEqual(['06:00', 'dark', '06:00']);
+  await other.getByRole('button', { name: 'Save settings' }).click();
+  await expect(other.getByRole('status')).toContainText('changed in another window');
+  expect(await current()).toEqual(['06:00', 'dark', '06:00']);
+});

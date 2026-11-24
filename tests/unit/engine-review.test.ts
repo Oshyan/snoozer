@@ -329,23 +329,93 @@ describe('floating hourly deadline after travel', () => {
 
 it('persists an explicit advance while an earlier wake is still loading', async () => {
   const original = now + 86_400_000;
-  const { store, browser, engine } = setup(job({
-    wakeAt: original, recurrence: {frequency: 'daily', time: '12:00', timezone: 'UTC'}
-  }));
+  const { store, browser, engine } = setup(
+    job({
+      wakeAt: original,
+      recurrence: { frequency: 'daily', time: '12:00', timezone: 'UTC' },
+    }),
+  );
   let committed = false;
   browser.confirmNavigation = async () => committed;
-  const ordinary = {type: 'wake' as const, ids: ['job'], requestId: 'extra'};
+  const ordinary = { type: 'wake' as const, ids: ['job'], requestId: 'extra' };
   expect((await engine.dispatch(ordinary)).ok).toBe(true);
   expect(store.state.jobs[0].occurrence?.consume).toBe(false);
-  const explicit = {...ordinary, consume: true, requestId: 'consume'};
+  const explicit = { ...ordinary, consume: true, requestId: 'consume' };
   const restarted = new Engine(store, browser, () => now);
   expect((await restarted.dispatch(explicit)).ok).toBe(true);
   expect(store.state.jobs[0].occurrence?.consume).toBe(true);
   committed = true;
   const resumed = new Engine(store, browser, () => now);
-  expect((await resumed.dispatch({type:'reconcile'})).ok).toBe(true);
-  for(const command of [ordinary,explicit]) expect((await resumed.dispatch(command)).ok).toBe(true);
-  expect(store.state.jobs[0].wakeAt).toBe(original+86_400_000);
+  expect((await resumed.dispatch({ type: 'reconcile' })).ok).toBe(true);
+  for (const command of [ordinary, explicit])
+    expect((await resumed.dispatch(command)).ok).toBe(true);
+  expect(store.state.jobs[0].wakeAt).toBe(original + 86_400_000);
   expect(store.state.history).toHaveLength(1);
   expect(browser.opened).toBe(1);
+});
+
+it('keeps the entire latest bulk wake replayable when pruning more than 1000 receipts', async () => {
+  const { engine, store, browser } = setup(
+    job({
+      id: 'first',
+      status: 'paused',
+      recurrence: { frequency: 'daily', timezone: 'UTC', time: '09:00' },
+    }),
+  );
+  const digest = new Uint8Array(
+    await crypto.subtle.digest('SHA-256', new TextEncoder().encode('first')),
+  );
+  const firstKey =
+    'wake:large:' + Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  store.state.requests['old'] = ['retired'];
+  store.state.requests[firstKey] = ['first'];
+  for (let i = 0; i < 1000; i++) store.state.requests['wake:large:' + i] = ['sample-' + i];
+  store.state.jobs.push(job({ id: 'to-delete' }));
+  expect((await engine.dispatch({ type: 'delete', ids: ['to-delete'] })).ok).toBe(true);
+  expect(store.state.requests.old).toBeUndefined();
+  expect(store.state.requests[firstKey]).toEqual(['first']);
+  expect(
+    (
+      await new Engine(store, browser, () => now).dispatch({
+        type: 'wake',
+        ids: ['first'],
+        requestId: 'large',
+      })
+    ).ok,
+  ).toBe(true);
+  expect(browser.opened).toBe(0);
+});
+
+it('keeps a linked monthly deadline when the editor submits its updated default clock', async () => {
+  const { engine, store } = setup(
+    job({
+      recurrence: {
+        frequency: 'monthly',
+        day: 15,
+        time: '09:00',
+        timeSource: 'morning',
+        timezone: 'local',
+      },
+      deadlineBasis: { date: '2026-02-15', time: '07:00', zone: 'UTC' },
+      wakeAt: Date.UTC(2026, 1, 15, 7),
+    }),
+  );
+  store.state.settings.morning = '07:00';
+  const basis = store.state.jobs[0].deadlineBasis;
+  const result = await engine.dispatch({
+    type: 'edit',
+    id: 'job',
+    patch: {
+      title: 'Updated',
+      recurrence: {
+        frequency: 'monthly',
+        days: [15],
+        time: '07:00',
+        timeSource: 'morning',
+        timezone: 'local',
+      },
+    },
+  });
+  expect(result.ok).toBe(true);
+  expect(store.state.jobs[0].deadlineBasis).toEqual(basis);
 });
