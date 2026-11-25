@@ -161,7 +161,7 @@ for (const point of ['before closing', 'after first close', 'after all closes'] 
           job &&
           ((point === 'before closing' && closed === 0) ||
             (point === 'after first close' && closed === 1) ||
-            (point === 'after all closes' && closed === 2))
+            (point === 'after all closes' && job.status === 'scheduled'))
         ) {
           IDBObjectStore.prototype.put = put;
           this.transaction.abort();

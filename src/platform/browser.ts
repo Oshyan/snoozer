@@ -5,6 +5,7 @@ import {
   type Job,
   type Member,
 } from '../core/model';
+export type Destination = { windowId: number; tabId: number };
 export interface Browser {
   session(): Promise<string>;
   fileAccessAllowed(): Promise<boolean>;
@@ -12,8 +13,9 @@ export interface Browser {
   tab(id: number): Promise<chrome.tabs.Tab | undefined>;
   window(id: number): Promise<chrome.windows.Window>;
   group(id: number): Promise<chrome.tabGroups.TabGroup>;
-  close(id: number, windowId: number, url: string): Promise<void>;
-  windowBirth?(marker: string): Promise<{ windowId: number; tabId: number } | undefined>;
+  requestClose(id: number, windowId: number, url: string): Promise<{ closed: Promise<void> }>;
+  birth?(marker: string): Promise<Destination | undefined>;
+  forgetBirth?(marker: string): Promise<void>;
   createAnchor(
     kind: Job['kind'],
     url: string,
@@ -95,46 +97,67 @@ export class ChromeBrowser implements Browser {
   group(id: number) {
     return chrome.tabGroups.get(id);
   }
-  async close(id: number, windowId: number, url: string) {
+  async requestClose(id: number, windowId: number, url: string) {
     const tab = await this.tab(id);
-    if (!tab) return;
+    if (!tab) return { closed: Promise.resolve() };
     if (!matchesSource(tab, windowId, url))
       throw new Error('The tab changed or moved. It was left open.');
-    await chrome.tabs.remove(id);
+    return { closed: chrome.tabs.remove(id) };
+  }
+  // Only the first tab-created event during this call may identify its original tab.
+  // Missing data, an unrelated creation or unexpected event order leaves the reply unproved.
+  private async observeCreation<T>(
+    marker: string,
+    windowId: number | undefined,
+    create: () => Promise<T>,
+  ): Promise<T> {
+    let expectedWindow = windowId;
+    let observed = false;
+    let receipt: Promise<void> | undefined;
+    const onWindow = (win: chrome.windows.Window) => {
+      expectedWindow ??= win.id;
+    };
+    const onTab = (tab: chrome.tabs.Tab) => {
+      if (observed) return;
+      observed = true;
+      if (
+        tab.windowId === expectedWindow &&
+        tab.id !== undefined &&
+        !tab.incognito &&
+        (tab.pendingUrl || tab.url) === marker
+      )
+        receipt = chrome.storage.session
+          .set({ ['birth:' + marker]: { windowId: tab.windowId, tabId: tab.id } })
+          .catch(() => {});
+    };
+    if (windowId === undefined) chrome.windows.onCreated.addListener(onWindow);
+    chrome.tabs.onCreated.addListener(onTab);
+    try {
+      return await create();
+    } finally {
+      if (windowId === undefined) chrome.windows.onCreated.removeListener(onWindow);
+      chrome.tabs.onCreated.removeListener(onTab);
+      await receipt;
+    }
+  }
+  async birth(marker: string) {
+    const key = 'birth:' + marker;
+    return (await chrome.storage.session.get<Record<string, Destination>>(key))[key];
+  }
+  async forgetBirth(marker: string) {
+    // The durable journal now has the IDs. An unreclaimed receipt expires with this session.
+    await chrome.storage.session.remove('birth:' + marker).catch(() => {});
   }
   async createAnchor(kind: Job['kind'], url: string, bounds?: Job['bounds']) {
     if (kind === 'tab') {
       const windows = await chrome.windows.getAll({ windowTypes: ['normal'] });
       const target =
         windows.find((w) => w.focused && !w.incognito) ?? windows.find((w) => !w.incognito);
-      if (target?.id !== undefined) {
-        const tab = await chrome.tabs.create({ windowId: target.id, url, active: false });
-        return { windowId: target.id, tabId: tab.id! };
-      }
+      if (target?.id !== undefined)
+        return { windowId: target.id, tabId: await this.createTab(target.id, url) };
     }
-    // Observe the original window and first tab independently of the create reply.
-    // Only a matching receipt from this Chrome session can recover a lost reply.
-    const windows = new Set<number>();
-    const onWindow = (w: chrome.windows.Window) => {
-      if (w.id !== undefined) windows.add(w.id);
-    };
-    let receipt: Promise<void> | undefined;
-    const onTab = (tab: chrome.tabs.Tab) => {
-      if (
-        receipt ||
-        !windows.has(tab.windowId) ||
-        tab.id === undefined ||
-        (tab.pendingUrl || tab.url) !== url
-      )
-        return;
-      receipt = chrome.storage.session
-        .set({ windowBirth: { marker: url, windowId: tab.windowId, tabId: tab.id } })
-        .catch(() => {});
-    };
-    chrome.windows.onCreated.addListener(onWindow);
-    chrome.tabs.onCreated.addListener(onTab);
-    try {
-      const created = await chrome.windows.create({
+    const created = await this.observeCreation(url, undefined, () =>
+      chrome.windows.create({
         url,
         type: 'normal',
         focused: false,
@@ -146,26 +169,16 @@ export class ChromeBrowser implements Browser {
               top: bounds.top,
             }
           : {}),
-      });
-      if (created?.id === undefined || created.tabs?.[0]?.id === undefined)
-        throw new Error('The destination window is unavailable.');
-      return { windowId: created.id, tabId: created.tabs[0].id };
-    } finally {
-      chrome.windows.onCreated.removeListener(onWindow);
-      chrome.tabs.onCreated.removeListener(onTab);
-      await receipt;
-    }
-  }
-  async windowBirth(marker: string) {
-    const { windowBirth } = await chrome.storage.session.get<{
-      windowBirth?: { marker: string; windowId: number; tabId: number };
-    }>('windowBirth');
-    return windowBirth?.marker === marker
-      ? (windowBirth as { windowId: number; tabId: number })
-      : undefined;
+      }),
+    );
+    if (created?.id === undefined || created.tabs?.[0]?.id === undefined)
+      throw new Error('The destination window is unavailable.');
+    return { windowId: created.id, tabId: created.tabs[0].id };
   }
   async createTab(windowId: number, url: string) {
-    const tab = await chrome.tabs.create({ windowId, url, active: false });
+    const tab = await this.observeCreation(url, windowId, () =>
+      chrome.tabs.create({ windowId, url, active: false }),
+    );
     if (tab.id === undefined) throw new Error('Chrome did not acknowledge the new tab.');
     return tab.id;
   }

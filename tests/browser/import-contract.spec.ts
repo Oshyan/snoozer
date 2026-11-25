@@ -109,3 +109,76 @@ test('older deep source evidence survives native full restore, deletion and a se
   );
   expect(result).toEqual({ first: true, history: true, trash: true, status: 'paused' });
 });
+
+test('preview shows the worker’s current clocks and preserves an untouched grouping preference', async ({
+  app,
+}) => {
+  const page = app.page;
+  await app.command({
+    type: 'settings',
+    patch: { morning: '09:00', timezone: 'UTC', groupMatchingSchedules: false },
+  });
+  await page.reload();
+  await page.getByRole('button', { name: 'Import & backups' }).click();
+  const record = {
+    timeCreated: Date.UTC(2040, 0, 1),
+    wakeUpTime: Date.UTC(2040, 0, 2),
+    url: 'https://example.com/reading',
+  };
+  await page.getByLabel('Export contents').fill(
+    JSON.stringify([
+      { ...record, title: 'Linked clock', repeat: { type: 'daily_morning' } },
+      { ...record, title: 'One-time reminder' },
+    ]),
+  );
+  await app.command({
+    type: 'settings',
+    patch: { morning: '11:30', timezone: 'Asia/Tokyo', groupMatchingSchedules: true },
+  });
+  await page.getByRole('button', { name: 'Preview import' }).click();
+  const preview = page.locator('.import-schedule-preview');
+  await expect(preview.getByText(/Linked clock/)).toContainText('morning (11:30)');
+  await expect(preview.getByText(/One-time reminder/)).toContainText('GMT+09:00');
+  await page.getByRole('button', { name: 'Import paused' }).click();
+  await expect(page.getByRole('status')).toContainText('Imported paused');
+  const state = await app.state();
+  expect(state.jobs.map((job) => job.status)).toEqual(['paused', 'paused']);
+  expect(state.jobs[0].recurrence).toMatchObject({ timezone: 'Asia/Tokyo', timeSource: 'morning' });
+  expect(state.settings).toMatchObject({ morning: '11:30', groupMatchingSchedules: true });
+
+  const grouping = page.getByLabel('Group matching schedules in the list after import');
+  await expect(grouping).toBeChecked();
+  await grouping.uncheck();
+  await page.getByRole('button', { name: 'Preview import' }).click();
+  await page.getByRole('button', { name: 'Import paused' }).click();
+  await expect(page.getByRole('status')).toContainText('already imported');
+  expect((await app.state()).settings.groupMatchingSchedules).toBe(false);
+});
+
+test('a complete archive with ambiguous history identities cannot replace current data', async ({
+  app,
+}) => {
+  await app.importJobs([syntheticJob(310)]);
+  const before = await app.state();
+  const archive = emptyState();
+  archive.history = [311, 312].map((index) => ({
+    job: syntheticJob(index),
+    id: 'shared-history-id',
+    action: 'woke',
+    at: future,
+  }));
+  const page = app.page;
+  await page.reload();
+  await page.getByRole('button', { name: 'Import & backups' }).click();
+  await page.getByText('Restore a complete Snoozer backup', { exact: true }).click();
+  const file = page.getByLabel('Snoozer archive', { exact: true });
+  await file.setInputFiles({
+    name: 'example.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify({ format: 'snoozer', version: 1, state: archive })),
+  });
+  await page.getByLabel('I exported the recovery data and want to replace it').check();
+  await page.getByRole('button', { name: 'Restore archive paused' }).click();
+  await expect(page.getByRole('status')).toContainText('Duplicate history entry IDs');
+  expect(await app.state()).toEqual(before);
+});

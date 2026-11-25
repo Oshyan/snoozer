@@ -1,5 +1,13 @@
 import { Temporal } from '@js-temporal/polyfill';
-import type { CustomSchedule, Job, LastSchedule, Recurrence, Settings } from './model';
+import {
+  recurrenceKey,
+  type CustomSchedule,
+  type Job,
+  type LastSchedule,
+  type Recurrence,
+  type Settings,
+  type State,
+} from './model';
 
 export const resolveTimezone = (zone: string): string =>
   zone === 'local' ? Intl.DateTimeFormat().resolvedOptions().timeZone : zone;
@@ -125,8 +133,7 @@ export function deadlineBasis(
   rule: Recurrence,
   wakeAt: number,
   settings: Settings,
-): Job['deadlineBasis'] {
-  if (rule.timezone !== 'local' && !rule.timeSource) return undefined;
+): NonNullable<Job['deadlineBasis']> {
   const zone = resolveTimezone(rule.timezone);
   const local = Temporal.Instant.fromEpochMilliseconds(wakeAt).toZonedDateTimeISO(zone);
   const time =
@@ -142,6 +149,143 @@ export function deadlineBasis(
     if (wallTime(previous.toString(), time, zone) === wakeAt) day = previous;
   }
   return { date: day.toString(), time, zone };
+}
+
+// Stored wall time and instant imply the offset used when the occurrence was generated.
+// Named-zone rules can change between browser versions. Only an impossible offset,
+// a mismatched rule, or a fixed-offset contradiction makes the saved record invalid.
+export function plausibleDeadlineBasis(
+  rule: Recurrence,
+  wakeAt: number,
+  basis: NonNullable<Job['deadlineBasis']>,
+): boolean {
+  if (rule.timezone !== 'local' && rule.timezone !== basis.zone) return false;
+  if (rule.frequency !== 'hourly' && !rule.timeSource && rule.time !== basis.time) return false;
+  if (basis.zone === 'UTC' || /^[+-]/.test(basis.zone)) {
+    if (
+      rule.frequency === 'hourly' &&
+      rule.timezone !== 'local' &&
+      basis.time.slice(3) !== rule.time.slice(3)
+    )
+      return false;
+    return matchesDeadlineBasis(rule, wakeAt, basis);
+  }
+  const nominal = Temporal.PlainDate.from(basis.date).toPlainDateTime(basis.time);
+  return Math.abs(nominal.toZonedDateTime('UTC').epochMilliseconds - wakeAt) < 86_400_000;
+}
+
+// A repeated hourly wall time can denote either real instant in a DST fold.
+// Other rules use compatible disambiguation, including gaps which cross midnight.
+function matchesDeadlineBasis(
+  rule: Recurrence,
+  wakeAt: number,
+  basis: NonNullable<Job['deadlineBasis']>,
+): boolean {
+  if (rule.timezone !== 'local' && rule.timezone !== basis.zone) return false;
+  const wall = Temporal.PlainDate.from(basis.date).toPlainDateTime(basis.time);
+  if (rule.frequency === 'hourly')
+    return Temporal.Instant.fromEpochMilliseconds(wakeAt)
+      .toZonedDateTimeISO(basis.zone)
+      .toPlainDateTime()
+      .equals(wall);
+  return (
+    (rule.timeSource !== undefined || rule.time === basis.time) &&
+    wall.toZonedDateTime(basis.zone).epochMilliseconds === wakeAt
+  );
+}
+
+/** Only a matching completion and consecutive revision prove an old deadline was generated. */
+export function inferredDeadlineBases(s: State): Map<string, NonNullable<Job['deadlineBasis']>> {
+  const result = new Map<string, NonNullable<Job['deadlineBasis']>>();
+  if (s.deadlineBasisVersion === 2) return result;
+  const last = new Map<string, State['history'][number]>();
+  for (const entry of s.history)
+    if (entry.action === 'woke' && !last.has(entry.job.id)) last.set(entry.job.id, entry);
+  for (const job of s.jobs) {
+    const rule = job.recurrence,
+      entry = last.get(job.id);
+    if (
+      !rule ||
+      job.deadlineBasis ||
+      !entry ||
+      job.revision !== entry.job.revision + 1 ||
+      entry.job.wakeAt >= job.wakeAt ||
+      job.occurrence ||
+      job.capture
+    )
+      continue;
+    const generated = nextOccurrence(rule, Math.max(entry.at, entry.job.wakeAt), s.settings);
+    if (generated === null) continue;
+    const basis = deadlineBasis(rule, generated, s.settings);
+    if (generated === job.wakeAt) result.set(job.id, basis);
+    else if (s.deadlineVersion === 1 && rule.timezone !== 'local' && !rule.timeSource) {
+      // The prior engine omitted the basis of fixed named-zone recurrences. A
+      // consecutive completion can still identify the generated civil day after an offset change.
+      const savedDay = Temporal.Instant.fromEpochMilliseconds(job.wakeAt)
+        .toZonedDateTimeISO(basis.zone)
+        .toPlainDate()
+        .toString();
+      if (savedDay === basis.date && plausibleDeadlineBasis(rule, job.wakeAt, basis))
+        result.set(job.id, basis);
+    }
+  }
+  return result;
+}
+
+/** The editor exposes the next wake separately from the rule for later occurrences. */
+export function validateEditedDeadline(
+  job: Job,
+  rule: Recurrence | undefined,
+  wakeAt: number,
+  settings: Settings,
+  explicitWallChoice: boolean,
+): Job['deadlineBasis'] {
+  if (!rule) return;
+  let basis: Job['deadlineBasis'];
+  if (!explicitWallChoice && wakeAt === job.wakeAt && job.recurrence) {
+    // A title or template edit can leave a paused, expired schedule intact.
+    if (JSON.stringify(recurrenceKey(rule)) === JSON.stringify(recurrenceKey(job.recurrence)))
+      return job.deadlineBasis;
+    if (job.deadlineBasis) {
+      const pattern = (r: Recurrence) =>
+        recurrenceKey({ ...r, until: undefined, untilInstant: undefined });
+      if (JSON.stringify(pattern(rule)) === JSON.stringify(pattern(job.recurrence))) {
+        // A cutoff edit keeps the occurrence's original nominal day, even after travel.
+        basis = job.deadlineBasis;
+      } else if (nextOccurrence(rule, wakeAt - 1, settings) === wakeAt) {
+        // The unchanged displayed wake also belongs to the edited cadence.
+        basis = deadlineBasis(rule, wakeAt, settings);
+        if (job.deadlineBasis.fixed) basis.fixed = true;
+      }
+    }
+  }
+  if (!eligibleDeadline({ recurrence: rule, wakeAt, deadlineBasis: basis }))
+    throw new Error('The next wake must be on or before the schedule’s end.');
+  return basis;
+}
+
+export function eligibleDeadline(
+  job: Pick<Job, 'recurrence' | 'wakeAt' | 'deadlineBasis'>,
+): boolean {
+  const rule = job.recurrence;
+  if (!rule || (!rule.until && rule.untilInstant === undefined)) return true;
+  const basis = job.deadlineBasis;
+  if (basis && !withinCutoff(rule, job.wakeAt, basis.date)) return false;
+  if (withinCutoff(rule, job.wakeAt)) return true;
+  // Only a verified occurrence can use its nominal day to cross a civil cutoff.
+  // The absolute cutoff always applies, even when the clocks or zone rules changed.
+  if (!basis || !matchesDeadlineBasis(rule, job.wakeAt, basis)) return false;
+  return (
+    nextOccurrence(
+      {
+        ...rule,
+        timezone: basis.zone,
+        time: rule.timeSource ? basis.time : rule.time,
+        timeSource: undefined,
+      },
+      job.wakeAt - 1,
+    ) === job.wakeAt
+  );
 }
 
 function nextHourly(local: Temporal.ZonedDateTime, minute: number): Temporal.ZonedDateTime {
@@ -164,10 +308,23 @@ function nextHourly(local: Temporal.ZonedDateTime, minute: number): Temporal.Zon
 export function reboundDeadline(job: Job, settings: Settings, deviceZone: string, now: number) {
   const basis = job.deadlineBasis,
     rule = job.recurrence;
-  if (!basis || !rule) return;
+  if (!basis || basis.fixed || !rule) return;
   const zone = rule.timezone === 'local' ? deviceZone : rule.timezone;
   const time = rule.timeSource ? settings[rule.timeSource] : basis.time;
-  if (basis.zone === zone && basis.time === time) return;
+  const matchesSavedClock = matchesDeadlineBasis(rule, job.wakeAt, basis);
+  // A past hourly occurrence remains available for catch-up after a fractional-zone move.
+  // A future occurrence must still fall on the minute selected for the series.
+  const aligned =
+    rule.frequency !== 'hourly' || job.wakeAt <= now || basis.time.slice(3) === rule.time.slice(3);
+  if (basis.zone === zone && basis.time === time && matchesSavedClock && aligned) return;
+  // A historical offset may no longer resolve to the saved instant. Never use
+  // that unverified date to turn a deadline beyond its original cutoff into a wake.
+  if (
+    (!matchesSavedClock || !aligned) &&
+    (!withinCutoff({ ...rule, timezone: basis.zone }, job.wakeAt) ||
+      !withinCutoff(rule, job.wakeAt))
+  )
+    return;
   if (rule.frequency === 'hourly') {
     let local = Temporal.Instant.fromEpochMilliseconds(job.wakeAt).toZonedDateTimeISO(zone);
     const minute = Number(rule.time.slice(3));
@@ -190,6 +347,18 @@ export function reboundDeadline(job: Job, settings: Settings, deviceZone: string
     };
   }
   const wakeAt = wallTime(basis.date, time, zone);
+  if (!matchesSavedClock) {
+    // Only a civil time belonging to the series may replace the previously saved instant.
+    const cadence = {
+      ...rule,
+      timezone: zone,
+      time,
+      timeSource: undefined,
+      until: undefined,
+      untilInstant: undefined,
+    };
+    if (nextOccurrence(cadence, wakeAt - 1) !== wakeAt) return;
+  }
   return { wakeAt, basis: { ...basis, time, zone } };
 }
 

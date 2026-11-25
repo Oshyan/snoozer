@@ -5,6 +5,7 @@ import {
   validateCustomSchedule,
   validateRecurrence,
   validateTime,
+  plausibleDeadlineBasis,
   validateDate,
   validateTimezone,
 } from './recurrence';
@@ -158,14 +159,24 @@ export function validateJob(v: unknown): asserts v is Job {
     )
       fail('Invalid tab group.');
   }
+  if (v.recurrence !== undefined) validateRecurrence(v.recurrence);
   if (v.deadlineBasis !== undefined) {
     if (!v.recurrence || !record(v.deadlineBasis)) throw new Error('Invalid recurring deadline.');
     validateDate(v.deadlineBasis.date);
     validateTime(v.deadlineBasis.time);
     validateTimezone(v.deadlineBasis.zone);
     if (v.deadlineBasis.zone === 'local') throw new Error('Expected a resolved time zone.');
+    if (v.deadlineBasis.fixed !== undefined && v.deadlineBasis.fixed !== true)
+      throw new Error('Invalid recurring deadline.');
+    if (
+      !plausibleDeadlineBasis(
+        v.recurrence as NonNullable<Job['recurrence']>,
+        v.wakeAt as number,
+        v.deadlineBasis as NonNullable<Job['deadlineBasis']>,
+      )
+    )
+      fail('The saved calendar date, time and zone do not match the wake instant.');
   }
-  if (v.recurrence !== undefined) validateRecurrence(v.recurrence);
   if (
     (v.wakeOnStartup !== undefined && !bool(v.wakeOnStartup)) ||
     (v.startupRecurring !== undefined && !bool(v.startupRecurring)) ||
@@ -203,7 +214,8 @@ export function validateJob(v: unknown): asserts v is Job {
         !str(x.url, 65536) ||
         !eligibleUrl(x.url) ||
         x.url !== (v.members[index] as { url: string }).url ||
-        !bool(x.closed)
+        !bool(x.closed) ||
+        (x.closeAttempt !== undefined && (!id(x.closeAttempt) || x.closed))
       )
         fail('Invalid capture source.');
       seen.add(x.id);
@@ -325,7 +337,10 @@ export function validateState(v: unknown): asserts v is State {
     !Array.isArray(v.quarantine)
   )
     fail('Invalid or unsupported stored data.');
-  if (v.deadlineVersion !== undefined && v.deadlineVersion !== 1)
+  if (
+    (v.deadlineVersion !== undefined && v.deadlineVersion !== 1) ||
+    (v.deadlineBasisVersion !== undefined && v.deadlineBasisVersion !== 2)
+  )
     fail('Unsupported deadline version.');
   if (v.generation !== undefined && !id(v.generation)) fail('Invalid dataset generation.');
   if (v.browserStartup !== undefined && !id(v.browserStartup)) fail('Invalid startup generation.');
@@ -354,6 +369,7 @@ export function validateState(v: unknown): asserts v is State {
   if (v.lastSnooze !== undefined) validateLastSchedule(v.lastSnooze);
   uniqueIds(v.jobs, 'job');
   for (const j of v.jobs) validateJob(j);
+  uniqueIds(v.history, 'history entry');
   for (const h of v.history) {
     if (
       !record(h) ||
@@ -364,20 +380,33 @@ export function validateState(v: unknown): asserts v is State {
       fail('Invalid history.');
     validateJob(h.job);
   }
+  const deletedIds = new Set<string>();
   for (const t of v.trash) {
     if (!record(t) || !timestamp(t.expiresAt)) fail('Invalid deleted-item history.');
     validateJob(t.job);
+    if (deletedIds.has(t.job.id)) fail('Duplicate deleted job IDs.');
+    deletedIds.add(t.job.id);
   }
   if (v.imports.some((x) => !id(x)) || new Set(v.imports).size !== v.imports.length)
     fail('Invalid import ledger.');
-  for (const [key, value] of Object.entries(v.requests))
+  for (const [key, ids] of Object.entries(v.requests)) {
     if (
       !id(key) ||
       ['__proto__', 'constructor', 'prototype'].includes(key) ||
-      !Array.isArray(value) ||
-      value.some((x) => !id(x))
+      !Array.isArray(ids) ||
+      ids.some((x) => !id(x))
     )
       fail('Invalid request ledger.');
+  }
+  if (
+    v.captureExclusions !== undefined &&
+    (!record(v.captureExclusions) ||
+      Object.entries(v.captureExclusions).some(
+        ([key, count]) =>
+          !id(key) || !integer(count, 1) || ['__proto__', 'constructor', 'prototype'].includes(key),
+      ))
+  )
+    fail('Invalid capture receipt.');
   for (const q of v.quarantine)
     if (!record(q) || !str(q.source, 1000) || !str(q.reason) || !Object.hasOwn(q, 'raw'))
       fail('Invalid quarantined record.');

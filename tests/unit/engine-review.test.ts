@@ -46,8 +46,9 @@ class BrowserFixture implements Browser {
   async group() {
     return { id: 1, title: 'Group', color: 'green', collapsed: false } as chrome.tabGroups.TabGroup;
   }
-  async close(n: number) {
+  async requestClose(n: number) {
     this.items.delete(n);
+    return { closed: Promise.resolve() };
   }
   add(url: string) {
     const id = ++this.counter;
@@ -62,7 +63,7 @@ class BrowserFixture implements Browser {
     return id;
   }
   private births = new Map<string, { windowId: number; tabId: number }>();
-  async windowBirth(marker: string) {
+  async birth(marker: string) {
     return this.births.get(marker);
   }
   async createAnchor(_kind: Job['kind'], url: string) {
@@ -70,8 +71,10 @@ class BrowserFixture implements Browser {
     this.births.set(url, birth);
     return birth;
   }
-  async createTab(_window: number, url: string) {
-    return this.add(url);
+  async createTab(windowId: number, url: string) {
+    const tabId = this.add(url);
+    this.births.set(url, { windowId, tabId });
+    return tabId;
   }
   async navigate(n: number, m: Member) {
     this.opened++;
@@ -134,6 +137,26 @@ describe('independent reliability review', () => {
     expect(response.ok).toBe(true);
     expect(store.state.jobs[0].status).toBe('recovery');
     expect(browser.opened).toBe(0);
+  });
+  it('a matching marker and recycled browser IDs cannot authorize a new-session navigation', async () => {
+    const { store, browser, engine } = setup(job());
+    const save = store.save.bind(store);
+    store.save = async (state) => {
+      if (state.jobs[0]?.occurrence?.progress[0]?.phase === 'navigating')
+        throw new Error('Stop before the navigation intent is saved');
+      await save(state);
+    };
+    await engine.dispatch({ type: 'reconcile' });
+    const before = await browser.tabs();
+    expect(store.state.jobs[0].occurrence?.progress[0].phase).toBe('created');
+    browser.sessionId = 'another-session';
+    store.save = save;
+    const restarted = new Engine(store, browser, () => now);
+    await restarted.dispatch({ type: 'reconcile' });
+    await restarted.dispatch({ type: 'recover', id: 'job', action: 'resume' });
+    expect(store.state.jobs[0].status).toBe('recovery');
+    expect(browser.opened).toBe(0);
+    expect(await browser.tabs()).toEqual(before);
   });
   it('editing a scheduled job to next-startup cannot wake in the current session', async () => {
     const { store, browser, engine } = setup(job({ wakeAt: now + 86400000 }));
@@ -481,18 +504,20 @@ describe('committed commands and maintenance', () => {
   });
   it('an unavailable cleanup inventory does not block due work or erase the cleanup receipt', async () => {
     const { store, browser, engine } = setup(job());
-    store.state.cleanup = [browser.marker('old:anchor')];
-    const originalTabs = browser.tabs.bind(browser);
-    // Restoration uses the browser fixture's find and tab APIs to identify its new members.
-    browser.find = async (url) => (await originalTabs()).filter((t) => t.url === url);
-    browser.tabs = async () => {
-      throw new Error('Inventory unavailable');
+    const marker = browser.marker('old:anchor');
+    const tabId = browser.add(marker);
+    const receipt = { marker, session: browser.sessionId, windowId: 1, tabId };
+    store.state.cleanup = [receipt];
+    const originalTab = browser.tab.bind(browser);
+    browser.tab = async (id) => {
+      if (id === tabId) throw new Error('Tab inventory unavailable');
+      return originalTab(id);
     };
     const response = await engine.dispatch({ type: 'reconcile' });
     expect(response).toMatchObject({ ok: true, warning: expect.stringContaining('cleanup') });
     expect(store.state.history.map((h) => h.action)).toEqual(['woke']);
-    expect(store.state.cleanup).toContain(browser.marker('old:anchor'));
-    browser.tabs = originalTabs;
+    expect(store.state.cleanup).toContainEqual(receipt);
+    browser.tab = originalTab;
     expect((await engine.dispatch({ type: 'reconcile' })).ok).toBe(true);
     expect(store.state.cleanup).toEqual([]);
     expect(browser.opened).toBe(1);
@@ -735,9 +760,43 @@ it('cross-session cleanup retires known old identities and leaves a sole survivi
     { marker, session: browser.sessionId, windowId: 1, tabId: original },
     { marker, session: browser.sessionId, windowId: 1 },
   ];
-  await browser.close(original);
+  await (
+    await browser.requestClose(original)
+  ).closed;
   browser.sessionId = 'different-session';
   expect((await engine.dispatch({ type: 'reconcile' })).ok).toBe(true);
   expect(browser.items.get(copy)?.url).toBe(marker);
   expect(store.state.cleanup).toEqual([]);
+});
+
+it('observes an already-delivered navigating sibling after a different member loses its placeholder', async () => {
+  const j = job({ kind: 'window' });
+  j.members.push({ ...j.members[0], id: 'second', url: 'https://example.com/second' });
+  const { engine, store, browser } = setup(j);
+  const originalNavigate = browser.navigate.bind(browser);
+  Object.assign(browser, {
+    navigate: async (id: number, m: Member) => {
+      if (m.id === j.members[0].id) return false;
+      return originalNavigate(id, m);
+    },
+  });
+  const save = store.save.bind(store);
+  store.save = async (s) => {
+    if (s.jobs[0]?.occurrence?.progress[1]?.phase === 'loading')
+      throw new Error('lost post-dispatch checkpoint');
+    return save(s);
+  };
+  expect((await engine.dispatch({ type: 'reconcile' })).ok).toBe(false);
+  const [first, second] = store.state.jobs[0].occurrence!.progress;
+  expect(first.phase).toBe('created');
+  expect(second.phase).toBe('navigating');
+  expect(browser.items.get(second.tabId!)?.url).toBe(j.members[1].url);
+  store.save = save;
+  browser.items.get(first.tabId!)!.url = 'https://example.com/user-changed';
+  const restarted = new Engine(store, browser, () => now);
+  expect((await restarted.dispatch({ type: 'reconcile' })).ok).toBe(true);
+  expect(store.state.jobs[0].status).toBe('recovery');
+  expect(browser.opened).toBe(1);
+  expect(browser.items.get(first.tabId!)?.url).toBe('https://example.com/user-changed');
+  expect(store.state.jobs[0].occurrence!.progress[1].phase).toBe('done');
 });

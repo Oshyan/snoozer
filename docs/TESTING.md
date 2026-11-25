@@ -1,5 +1,17 @@
 # Testing Snoozer
 
+## Release candidate 0.1.37
+
+Formatting, type checking and the production build passed. All 284 unit tests and all 189 browser tests passed. The full browser run used Chrome for Testing 158.0.8127.36, disposable profiles, two workers and zero retries.
+
+The capture tests choose Stay in a real unsaved-changes prompt while an unrelated alarm is due. The dashboard must respond, the reminder must open and a worker restart must leave the source open. A delayed close can settle only its own capture. A second request for a selection containing a claimed tab must preserve the whole selection. Distinct tabs with identical URLs can be snoozed independently.
+
+Destination tests duplicate or move a blank tab after Chrome creates it and before the worker records its ID. Both automatic recovery and explicit retry must preserve a user-created copy. Separate tests interrupt a navigation checkpoint and reject a sibling navigation, then inspect the stored outcome for every issued tab.
+
+Scheduler regressions follow generated and explicit wakes through edits, imports, activation, dispatch and older saved formats. They cover absolute and civil cutoffs and a midnight clock change. An IndexedDB upgrade fixture uses an old zone offset for one recurring job and includes History, Trash and an unrelated snooze. After a worker restart it checks Chrome’s actual due alarm and round-trips the complete export. Two-dashboard tests change a linked clock and a grouping preference while an import draft is open. Archive tests reject duplicate selectable identities before replacing current data.
+
+For future recovery changes, exercise the same operation through automatic reconciliation and the user-facing retry. Check the unrelated windows and jobs while the original operation is still pending. Then interrupt the worker and check which physical tabs changed, what their journal records say and whether a recurring occurrence was consumed. An eventual correct tab count alone can miss a stalled alarm or a change to an unrelated tab.
+
 ## Release candidate 0.1.36
 
 All 264 unit tests and all 172 browser tests passed. The browser suite ran with retries disabled in disposable profiles using Chrome for Testing 158.0.8127.36. Formatting, type checking and the production build passed.

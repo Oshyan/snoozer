@@ -707,25 +707,35 @@ test('worker death after navigation reconciles the acknowledged browser tab', as
 test('completion cleanup survives worker death with history disabled', async ({ app }) => {
   await app.command({ type: 'settings', patch: { historyLimit: 0 } });
   const legacy = `chrome-extension://${app.id}/marker.html#interrupted%3Aanchor`;
-  await app.createWindow([legacy]);
-  await app.page.evaluate(async (marker) => {
-    await new Promise<void>((resolve, reject) => {
-      const request = indexedDB.open('snoozer', 1);
-      request.onerror = () => reject(request.error);
-      request.onsuccess = () => {
-        const db = request.result;
-        const tx = db.transaction('records', 'readwrite');
-        const records = tx.objectStore('records');
-        const current = records.get('current');
-        current.onsuccess = () => records.put({ ...current.result, cleanup: [marker] }, 'current');
-        tx.oncomplete = () => {
-          db.close();
-          resolve();
+  const win = await app.createWindow([legacy, legacy]);
+  const [original, copy] = (await app.tabs()).filter((tab) => tab.windowId === win.id);
+  await app.page.evaluate(
+    async ({ marker, tabId, windowId }) => {
+      const session = (await chrome.storage.session.get('session')).session ?? crypto.randomUUID();
+      await chrome.storage.session.set({ session });
+      await new Promise<void>((resolve, reject) => {
+        const request = indexedDB.open('snoozer', 1);
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => {
+          const db = request.result;
+          const tx = db.transaction('records', 'readwrite');
+          const records = tx.objectStore('records');
+          const current = records.get('current');
+          current.onsuccess = () =>
+            records.put(
+              { ...current.result, cleanup: [{ marker, session, tabId, windowId }, marker] },
+              'current',
+            );
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => reject(tx.error);
         };
-        tx.onerror = () => reject(tx.error);
-      };
-    });
-  }, legacy);
+      });
+    },
+    { marker: legacy, tabId: original.id!, windowId: win.id! },
+  );
   const worker = await app.worker();
   await worker.evaluate(() => {
     const api = chrome.tabs as unknown as { remove: (id: number) => Promise<void> };
@@ -751,8 +761,11 @@ test('completion cleanup survives worker death with history disabled', async ({ 
   await pendingWake;
   await app.command({ type: 'reconcile' });
 
-  expect((await app.tabs()).filter((tab) => tab.url?.includes('/marker.html'))).toHaveLength(0);
+  expect((await app.tabs()).filter((tab) => tab.url === legacy).map((tab) => tab.id)).toEqual([
+    copy.id,
+  ]);
   const state = await app.state();
+  expect(state.cleanup).toEqual([]);
   expect(state.jobs).toHaveLength(0);
   expect(state.history).toHaveLength(0);
 });

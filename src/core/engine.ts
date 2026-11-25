@@ -1,5 +1,4 @@
 import {
-  recurrenceKey,
   MAX_JOBS,
   eligibleUrl,
   matchesDestination,
@@ -21,6 +20,9 @@ import {
   nextOccurrence,
   chosenWake,
   deadlineBasis,
+  validateEditedDeadline,
+  eligibleDeadline,
+  inferredDeadlineBases,
   reboundDeadline,
   resolveTimezone,
   withinCutoff,
@@ -40,6 +42,7 @@ import {
 } from './view-command';
 import { DamagedStateError, type Store } from '../platform/store';
 import type { Browser } from '../platform/browser';
+import { inspectSource, observeSourceClose, sourceClaims } from './source-close';
 const id = () => crypto.randomUUID();
 const digest = async (value: string) =>
   Array.from(
@@ -67,16 +70,37 @@ export class Engine {
     private browser: Browser,
     private now: () => number = Date.now,
   ) {}
-  dispatch(command: Command): Promise<Response> {
-    const receivedAtCompletion = this.completionSerial;
-    const task = this.tail.then(() => this.execute(command, receivedAtCompletion));
+  private readonly activeCloses = new Set<string>();
+  private write<T>(operation: () => Promise<T>): Promise<T> {
+    const task = this.tail.then(operation);
     this.tail = task.catch(() => undefined);
-    return task.catch((e) => ({
-      ok: false,
-      error: errorText(e),
-      ...(e instanceof DamagedStateError ? { damagedState: true as const } : {}),
-      ...(e instanceof StaleViewError ? { staleView: true as const } : {}),
-    }));
+    return task;
+  }
+  async dispatch(command: Command): Promise<Response> {
+    const received = this.completionSerial;
+    const closes: Promise<void>[] = [];
+    try {
+      const result = await this.write(() => this.execute(command, received, closes));
+      if (!closes.length || !result.ok) return result;
+      // A window can start its next close as the preceding one settles.
+      // Only this caller waits. The writer is free between acknowledgements.
+      for (const close of closes) await close;
+      return await this.write(async () => {
+        const current = await this.store.load();
+        if (datasetGeneration(current) !== datasetGeneration(result.state))
+          throw new StaleViewError(
+            'The saved data was replaced while Chrome was closing tabs. Review the current schedules before trying again.',
+          );
+        return this.afterCommit(current, result.data);
+      });
+    } catch (e) {
+      return {
+        ok: false,
+        error: errorText(e),
+        ...(e instanceof DamagedStateError ? { damagedState: true as const } : {}),
+        ...(e instanceof StaleViewError ? { staleView: true as const } : {}),
+      };
+    }
   }
   private async save(s: State) {
     s.revision++;
@@ -93,7 +117,9 @@ export class Engine {
           ? (j.occurrence?.progress ?? [])
               .filter((p) => p.phase === 'loading' || p.preparingSince !== undefined)
               .map((p) => p.tabId!)
-          : [],
+          : j.status === 'recovery' && j.capture
+            ? j.capture.sources.filter((source) => source.closeAttempt).map((source) => source.id)
+            : [],
       ),
     );
     await this.browser.alarm(
@@ -104,40 +130,19 @@ export class Engine {
         : undefined,
     );
   }
-  private adoptLegacyDeadlines(s: State): void {
-    // A prior completed wake is evidence that this deadline was generated. Preserve
-    // migrated first instants and manual edits whenever the old data is ambiguous.
-    const last = new Map<string, State['history'][number]>();
-    for (const entry of s.history)
-      if (entry.action === 'woke' && !last.has(entry.job.id)) last.set(entry.job.id, entry);
-    for (const job of s.jobs) {
-      const rule = job.recurrence,
-        entry = last.get(job.id);
-      if (
-        !rule ||
-        job.deadlineBasis ||
-        !entry ||
-        job.revision !== entry.job.revision + 1 ||
-        entry.job.wakeAt >= job.wakeAt ||
-        job.occurrence ||
-        job.capture
-      )
-        continue;
-      if (nextOccurrence(rule, Math.max(entry.at, entry.job.wakeAt), s.settings) === job.wakeAt)
-        job.deadlineBasis = deadlineBasis(rule, job.wakeAt, s.settings);
-    }
-    s.deadlineVersion = 1;
-  }
   private refreshDeadlines(s: State): boolean {
     let changed = false;
     const local = resolveTimezone('local');
     for (const job of s.jobs) {
       if (job.status !== 'scheduled' && job.status !== 'paused') continue;
       const next = reboundDeadline(job, s.settings, local, this.now());
-      if (!next) continue;
-      job.deadlineBasis = next.basis;
-      job.wakeAt = next.wakeAt;
-      if (!withinCutoff(job.recurrence!, next.wakeAt, next.basis.date)) {
+      if (next) {
+        job.deadlineBasis = next.basis;
+        job.wakeAt = next.wakeAt;
+      }
+      const outsideCutoff = !eligibleDeadline(job);
+      if (!next && !(outsideCutoff && job.status === 'scheduled')) continue;
+      if (outsideCutoff) {
         // Keep the saved tabs available for editing when a new clock exceeds the cutoff.
         job.status = 'paused';
         job.error =
@@ -202,7 +207,11 @@ export class Engine {
       return false;
     }
   }
-  private async execute(c: Command, receivedAtCompletion: number): Promise<Response> {
+  private async execute(
+    c: Command,
+    receivedAtCompletion: number,
+    closes: Promise<void>[],
+  ): Promise<Response> {
     this.notices = [];
     if (!c || typeof c !== 'object' || typeof c.type !== 'string')
       throw new Error('Invalid command');
@@ -254,9 +263,34 @@ export class Engine {
     if (c.type === 'wake') {
       if (await this.reviewWake(s, c, receivedAtCompletion)) return { ok: true, state: s };
     } else assertReviewedView(s, c);
-    if (s.deadlineVersion === undefined && ['reconcile', 'settings', 'wake'].includes(c.type)) {
-      this.adoptLegacyDeadlines(s);
-      await this.save(s);
+    if (c.type === 'capture' || c.type === 'repeat-last' || c.type === 'schedule-link') {
+      const requestId = c.type === 'capture' ? c.request?.requestId : c.requestId;
+      if (
+        typeof requestId !== 'string' ||
+        !requestId ||
+        requestId.length > 100 ||
+        ['__proto__', 'constructor', 'prototype'].includes(requestId)
+      )
+        throw new Error('Invalid request identity');
+      if (Object.hasOwn(s.requests, requestId)) {
+        const ids = s.requests[requestId];
+        const exclusions = s.captureExclusions;
+        const excluded =
+          exclusions && Object.hasOwn(exclusions, requestId) ? exclusions[requestId] : 0;
+        const data = c.type === 'schedule-link' ? { ids } : { ids, excluded };
+        return { ok: true, state: s, data };
+      }
+    }
+    // Normalize this detached read. Persist it with the next journal write or reconcile.
+    const upgradeDeadlines = s.deadlineBasisVersion !== 2;
+    if (upgradeDeadlines) {
+      const inferred = inferredDeadlineBases(s);
+      for (const job of s.jobs) {
+        const basis = inferred.get(job.id);
+        if (basis) job.deadlineBasis = basis;
+      }
+      s.deadlineVersion = 1;
+      s.deadlineBasisVersion = 2;
     }
     let data: unknown;
     switch (c.type) {
@@ -290,17 +324,8 @@ export class Engine {
         break;
       }
       case 'schedule-link': {
-        if (
-          !eligibleUrl(c.url) ||
-          !Number.isFinite(c.wakeAt) ||
-          c.wakeAt <= this.now() ||
-          typeof c.requestId !== 'string' ||
-          !c.requestId ||
-          c.requestId.length > 100 ||
-          ['__proto__', 'constructor', 'prototype'].includes(c.requestId)
-        )
-          throw new Error('Invalid link snooze');
-        if (Object.hasOwn(s.requests, c.requestId)) break;
+        if (!eligibleUrl(c.url)) throw new Error('Invalid link snooze');
+        validateChosenInstant(c.wakeAt, this.now());
         const job: Job = {
           id: id(),
           revision: 0,
@@ -314,6 +339,8 @@ export class Engine {
         };
         s.jobs.push(job);
         s.requests[c.requestId] = [job.id];
+        data = { ids: [job.id] };
+        this.prune(s);
         await this.save(s);
         break;
       }
@@ -346,12 +373,13 @@ export class Engine {
             wakeOnStartup: previous.wakeOnStartup,
             startupRecurring: previous.startupRecurring,
           },
+          closes,
           previous,
         );
         break;
       }
       case 'capture':
-        data = await this.capture(s, c.request);
+        data = await this.capture(s, c.request, closes);
         break;
       case 'wake': {
         if (this.refreshDeadlines(s)) {
@@ -366,13 +394,7 @@ export class Engine {
         if (c.consume !== undefined && typeof c.consume !== 'boolean')
           throw new Error('Invalid wake consumption option.');
         const selected = new Map(this.select(s, c.ids).map((j) => [j.id, j]));
-        if (
-          c.expectedWakeAt !== undefined &&
-          (!c.consume ||
-            c.ids.length !== 1 ||
-            (!selected.size &&
-              this.overlappingCompletion(c.ids[0], receivedAtCompletion)?.retained !== false))
-        )
+        if (c.expectedWakeAt !== undefined && (!c.consume || c.ids.length !== 1))
           throw new Error('The displayed occurrence is no longer available. Reopen the editor.');
         const acceptedAt = this.now();
         const queued: Job[] = [];
@@ -381,9 +403,15 @@ export class Engine {
         for (const jobId of new Set(c.ids)) {
           const job = selected.get(jobId);
           const overlapping = this.overlappingCompletion(jobId, receivedAtCompletion);
-          if (!job && overlapping?.retained !== false) continue;
           const requestKey = c.requestId ? `wake:${c.requestId}:${await digest(jobId)}` : undefined;
           if (requestKey && Object.hasOwn(s.requests, requestKey)) continue;
+          if (!job && overlapping?.retained !== false) {
+            if (c.expectedWakeAt !== undefined)
+              throw new Error(
+                'The displayed occurrence is no longer available. Reopen the editor.',
+              );
+            continue;
+          }
           if (
             c.expectedWakeAt !== undefined &&
             c.expectedWakeAt !== (overlapping?.scheduledAt ?? job?.wakeAt)
@@ -449,7 +477,7 @@ export class Engine {
         break;
       }
       case 'reconcile': {
-        let changed = this.refreshDeadlines(s);
+        let changed = this.refreshDeadlines(s) || upgradeDeadlines;
         if (c.browserStarted) {
           const session = await this.browser.session();
           if (s.browserStartup !== session) {
@@ -459,19 +487,35 @@ export class Engine {
         }
         if (changed) await this.save(s);
         // In-flight sites can stay pending. They must never occupy the quota for new due work.
-        const inFlight = s.jobs.filter((j) => j.status === 'restoring');
+        const inFlight = s.jobs.filter(
+          (j) =>
+            j.status === 'restoring' ||
+            j.status === 'capturing' ||
+            (j.status === 'recovery' && j.capture?.sources.some((source) => source.closeAttempt)),
+        );
         const pending = s.jobs
           .filter(
             (j) =>
-              j.status === 'capturing' ||
-              (j.status === 'scheduled' &&
-                (j.wakeOnStartup
-                  ? Boolean(s.browserStartup && j.startupSession !== s.browserStartup)
-                  : j.wakeAt <= this.now())),
+              j.status === 'scheduled' &&
+              (j.wakeOnStartup
+                ? Boolean(s.browserStartup && j.startupSession !== s.browserStartup)
+                : j.wakeAt <= this.now()),
           )
           .slice(0, 20);
+        const conflicts = inFlight.some((job) => job.capture)
+          ? sourceClaims(s.jobs, await this.browser.session()).conflicts
+          : new Set<string>();
         for (const job of [...pending, ...inFlight]) {
-          if (job.status === 'capturing') await this.finishCapture(s, job);
+          if (conflicts.has(job.id)) {
+            if (job.status !== 'recovery')
+              await this.recovery(
+                s,
+                job,
+                'Two unfinished snoozes claim the same original tab. Keep one paused before finishing the other.',
+              );
+            continue;
+          }
+          if (job.capture) await this.finishCapture(s, job, closes);
           else if (job.status === 'restoring') await this.resume(s, job);
           else await this.beginWake(s, job, true);
         }
@@ -479,15 +523,14 @@ export class Engine {
       }
       case 'pause':
       case 'activate': {
+        if ((c.type === 'activate' || !c.paused) && this.refreshDeadlines(s)) {
+          await this.save(s);
+          assertReviewedView(s, c);
+        }
         let session = s.browserStartup;
         for (const j of this.select(s, c.ids)) {
           this.mutable(j);
-          if (
-            (c.type === 'activate' || !c.paused) &&
-            j.deadlineBasis &&
-            j.recurrence &&
-            !withinCutoff(j.recurrence, j.wakeAt, j.deadlineBasis.date)
-          )
+          if ((c.type === 'activate' || !c.paused) && !eligibleDeadline(j))
             throw new Error('Edit the next wake or its cutoff before activating this schedule.');
           j.status = c.type === 'pause' && c.paused ? 'paused' : 'scheduled';
           if (j.wakeOnStartup) j.startupSession = session ??= await this.browser.session();
@@ -560,24 +603,20 @@ export class Engine {
           throw new Error('Unsupported edit');
         const newTime = c.patch.wakeAt ?? j.wakeAt;
         const newRule = c.patch.recurrence === undefined ? j.recurrence : c.patch.recurrence;
-        const ruleChanged =
-          JSON.stringify(recurrenceKey(newRule ?? undefined)) !==
-          JSON.stringify(recurrenceKey(j.recurrence));
         if (
           c.wallChoice &&
           chosenWake(c.wallChoice.value, c.wallChoice.zone, this.now()) !== newTime
         )
           throw new Error('The wake date and time do not match the selected time zone.');
-        if (
-          newTime !== j.wakeAt ||
-          ruleChanged ||
-          (j.wakeOnStartup && c.patch.wakeOnStartup === false)
-        ) {
-          if (newTime !== j.wakeAt || j.wakeOnStartup) validateChosenInstant(newTime, this.now());
-          if (newRule && !withinCutoff(newRule, newTime))
-            throw new Error('The next wake must be on or before the schedule’s end.');
-          delete j.deadlineBasis;
-        }
+        if (newTime !== j.wakeAt || (j.wakeOnStartup && c.patch.wakeOnStartup === false))
+          validateChosenInstant(newTime, this.now());
+        j.deadlineBasis = validateEditedDeadline(
+          j,
+          newRule ?? undefined,
+          newTime,
+          s.settings,
+          Boolean(c.wallChoice),
+        );
         Object.assign(j, c.patch, { revision: j.revision + 1, updatedAt: this.now() });
         if (!j.recurrence) delete j.recurrence;
         if (j.wakeOnStartup && (c.patch.wakeOnStartup || c.patch.startupRecurring !== undefined))
@@ -697,9 +736,13 @@ export class Engine {
         } else if (c.action === 'resume') {
           delete j.error;
           if (j.capture) {
+            if (sourceClaims(s.jobs, j.capture.session).conflicts.has(j.id))
+              throw new Error(
+                'Another unfinished snooze claims this tab. Keep one paused before finishing the other.',
+              );
             j.status = 'capturing';
             await this.save(s);
-            await this.finishCapture(s, j);
+            await this.finishCapture(s, j, closes, true);
           } else if (j.occurrence) {
             j.status = 'restoring';
             await this.save(s);
@@ -711,6 +754,7 @@ export class Engine {
       default:
         throw new Error('Unknown command');
     }
+    if (closes.length && !this.notices.length) return { ok: true, state: s, data };
     return this.afterCommit(s, data);
   }
   private async afterCommit(s: State, data?: unknown): Promise<Response> {
@@ -752,7 +796,8 @@ export class Engine {
       }
     }
     if (this.notices.length) {
-      const total = this.notices.reduce((a, b) => a + b, 0);
+      const notices = this.notices.splice(0);
+      const total = notices.reduce((a, b) => a + b, 0);
       if (s.settings.sound)
         try {
           await this.browser.sound?.();
@@ -761,7 +806,7 @@ export class Engine {
         try {
           await this.browser.notify(
             'Snoozer',
-            `${total} ${total === 1 ? 'tab is' : 'tabs are'} ready across ${this.notices.length} ${this.notices.length === 1 ? 'snooze' : 'snoozes'}.`,
+            `${total} ${total === 1 ? 'tab is' : 'tabs are'} ready across ${notices.length} ${notices.length === 1 ? 'snooze' : 'snoozes'}.`,
           );
         } catch {}
     }
@@ -792,24 +837,26 @@ export class Engine {
     const batch = (key: string) =>
       key.startsWith('wake:') ? key.slice(0, key.lastIndexOf(':')) : key;
     const recent = new Set(keys.slice(-1000).map(batch));
-    for (const key of keys.slice(0, -1000)) if (!recent.has(batch(key))) delete s.requests[key];
+    for (const key of keys.slice(0, -1000)) {
+      if (recent.has(batch(key))) continue;
+      delete s.requests[key];
+      if (s.captureExclusions) delete s.captureExclusions[key];
+    }
   }
-  private async capture(s: State, r: CaptureRequest, repeated?: LastSchedule) {
+  private async capture(
+    s: State,
+    r: CaptureRequest,
+    closes: Promise<void>[],
+    repeated?: LastSchedule,
+  ) {
     if (
       !r ||
       !['tab', 'selected', 'window'].includes(r.scope) ||
-      typeof r.requestId !== 'string' ||
-      r.requestId.length > 100 ||
-      !r.requestId ||
       !Number.isInteger(r.windowId) ||
       !Number.isFinite(r.wakeAt) ||
       r.wakeAt <= this.now()
     )
       throw new Error('Choose a valid future time and browser window.');
-    if (['__proto__', 'constructor', 'prototype'].includes(r.requestId))
-      throw new Error('Invalid request identity');
-    if (Object.hasOwn(s.requests, r.requestId))
-      return { ids: s.requests[r.requestId], excluded: 0 };
     if (r.customSchedule !== undefined) {
       validateCustomSchedule(r.customSchedule);
       if (r.preset || r.wakeOnStartup || r.startupRecurring)
@@ -859,6 +906,11 @@ export class Engine {
         'Enable “Allow access to file URLs” in Snoozer’s Chrome extension details before snoozing local files. All selected tabs were left open.',
       );
     const session = await this.browser.session();
+    const { owners } = sourceClaims(s.jobs, session);
+    if (eligible.some((tab) => owners.has(tab.id!)))
+      throw new Error(
+        'One of these tabs already belongs to an unfinished snooze. Check Recovery or wait for it to finish.',
+      );
     const members: Member[] = [];
     for (const tab of eligible) {
       let group: Member['group'];
@@ -928,7 +980,10 @@ export class Engine {
       created.push(job);
     }
     s.jobs.push(...created);
-    s.requests[r.requestId] = created.map((j) => j.id);
+    const receipt = { ids: created.map((j) => j.id), excluded: tabs.length - eligible.length };
+    s.requests[r.requestId] = receipt.ids;
+    if (receipt.excluded) (s.captureExclusions ??= {})[r.requestId] = receipt.excluded;
+    else if (s.captureExclusions) delete s.captureExclusions[r.requestId];
     s.lastSnooze = repeated ?? {
       delayMs: r.wakeAt - this.now(),
       ...(r.preset ? { preset: r.preset } : {}),
@@ -942,8 +997,8 @@ export class Engine {
     };
     this.prune(s);
     await this.save(s);
-    for (const job of created) await this.finishCapture(s, job);
-    return { ids: created.map((j) => j.id), excluded: tabs.length - eligible.length };
+    for (const job of created) await this.finishCapture(s, job, closes);
+    return receipt;
   }
   private async recovery(s: State, j: Job, message: string) {
     // Each new decision, even a failed resume of the same journal, needs fresh consent.
@@ -955,49 +1010,79 @@ export class Engine {
     j.error = message;
     await this.save(s);
   }
-  private async finishCapture(s: State, j: Job) {
-    if (!j.capture) return;
-    const capture = j.capture;
-    if (capture.session !== (await this.browser.session())) {
-      await this.recovery(
-        s,
-        j,
-        'Capture was interrupted by a browser restart. Source tabs may still be open. Review before retrying.',
-      );
-      return;
-    }
+  private async finishCapture(
+    s: State,
+    j: Job,
+    closes: Promise<void>[],
+    explicitResume = false,
+    receiptPending = false,
+  ) {
+    const capture = j.capture!;
     for (const source of capture.sources) {
       if (source.closed) continue;
-      const tab = await this.browser.tab(source.id);
-      if (
-        tab &&
-        (capture.windowId === undefined || !matchesSource(tab, capture.windowId, source.url))
-      ) {
-        await this.recovery(
-          s,
-          j,
-          'A source tab changed or its original window could not be verified. It was left open.',
+      if (source.closeAttempt && this.activeCloses.has(source.closeAttempt)) return;
+      let decision;
+      try {
+        decision = await inspectSource(
+          this.browser,
+          capture,
+          source,
+          j.status === 'recovery',
+          explicitResume,
         );
+      } catch (error) {
+        if (receiptPending) await this.save(s);
+        throw error;
+      }
+      if (decision === 'wait') {
+        if (receiptPending) await this.save(s);
         return;
       }
-      if (tab) {
-        if (new URL(source.url).protocol === 'file:' && !(await this.browser.fileAccessAllowed())) {
-          await this.recovery(
-            s,
-            j,
-            'File URL access was disabled. The original local file tab was left open. Enable access in Chrome before retrying capture.',
-          );
-          return;
-        }
+      if (typeof decision === 'object') {
+        await this.recovery(s, j, decision.review);
+        return;
+      }
+      if (decision === 'close') {
+        const attempt = id();
+        source.closeAttempt = attempt;
+        await this.save(s);
+        let requested;
         try {
-          await this.browser.close(source.id, capture.windowId!, source.url);
-        } catch (e) {
-          await this.recovery(s, j, 'Could not close an original tab: ' + errorText(e));
+          requested = await this.browser.requestClose(source.id, capture.windowId!, source.url);
+        } catch (error) {
+          await this.recovery(s, j, 'Could not close an original tab: ' + errorText(error));
           return;
         }
+        this.activeCloses.add(attempt);
+        const generation = datasetGeneration(s);
+        const jobId = j.id;
+        const settled = observeSourceClose(requested.closed).then((error) =>
+          this.write(async () => {
+            this.activeCloses.delete(attempt);
+            const current = await this.store.load();
+            const job = current.jobs.find((candidate) => candidate.id === jobId);
+            const original = job?.capture?.sources.find(
+              (candidate) => candidate.closeAttempt === attempt,
+            );
+            if (datasetGeneration(current) !== generation || !job || !original) return;
+            if (error) {
+              await this.recovery(current, job, error);
+              return;
+            }
+            original.closed = true;
+            delete original.closeAttempt;
+            // Commit this receipt together with the next intent or final status.
+            await this.finishCapture(current, job, closes, false, true);
+          }),
+        );
+        // An independent job may still settle even if this caller loses its reply.
+        void settled.catch(() => {});
+        closes.push(settled);
+        return;
       }
       source.closed = true;
-      await this.save(s);
+      delete source.closeAttempt;
+      receiptPending = true;
     }
     delete j.capture;
     j.status = 'scheduled';
@@ -1050,7 +1135,37 @@ export class Engine {
     occurrence.anchorId = anchor.tabId;
     occurrence.phase = 'restoring';
     await this.save(s);
+    await this.browser.forgetBirth?.(occurrence.anchor);
     await this.resume(s, j);
+  }
+  private async originalDestination(
+    identity: Extract<CleanupEntry, { marker: string }>,
+    currentSession: string,
+  ) {
+    if (identity.session !== currentSession) return;
+    const { windowId, tabId } = identity;
+    if (windowId !== undefined && tabId !== undefined) return { windowId, tabId };
+    const birth = await this.browser.birth?.(identity.marker);
+    if (
+      birth &&
+      (windowId === undefined || windowId === birth.windowId) &&
+      (tabId === undefined || tabId === birth.tabId)
+    )
+      return birth;
+  }
+  private async originalMarker(
+    identity: Extract<CleanupEntry, { marker: string }>,
+    session: string,
+  ) {
+    const original = await this.originalDestination(identity, session);
+    if (!original) return;
+    const matches = await this.browser.find(identity.marker);
+    if (
+      matches.length === 1 &&
+      matches[0].id === original.tabId &&
+      matches[0].windowId === original.windowId
+    )
+      return original;
   }
   private async resume(s: State, j: Job, explicitResume = false) {
     const o = j.occurrence;
@@ -1061,44 +1176,31 @@ export class Engine {
       await this.openDestination(s, j);
       return;
     }
-    const sameSession = o.session === (await this.browser.session());
-    // Once every page has opened, only the journal still needs finishing.
-    // Chrome IDs from a previous session cannot be used to reapply layout.
-    if (!sameSession && o.progress.every((p) => p.phase === 'done')) {
-      await this.finalize(s, j);
+    const session = await this.browser.session();
+    if (o.session !== session) {
+      // Previously confirmed pages need only a journal commit; their Chrome IDs have expired.
+      if (o.progress.every((p) => p.phase === 'done')) await this.finalize(s, j);
+      else
+        await this.recovery(
+          s,
+          j,
+          'Chrome restarted before the wake finished. Check the listed tabs before continuing.',
+        );
       return;
     }
     const first = o.progress[0];
     const sharedAnchor = o.anchor.startsWith('about:blank#');
-    const knownWindow = sameSession && o.windowId !== undefined;
     // A delivered tab may have been closed. Its ID is never a prerequisite for its siblings.
     if (
-      !sameSession &&
-      o.progress.some((p) => ['done', 'loading', 'navigating'].includes(p.phase))
+      o.windowId === undefined ||
+      (sharedAnchor && first.phase === 'pending') ||
+      (o.anchorId === undefined && o.progress.some((p) => p.phase === 'pending'))
     ) {
-      await this.recovery(
-        s,
-        j,
-        'Chrome restarted after some pages may have opened. Check the listed tabs before continuing.',
+      const anchor = await this.originalMarker(
+        { marker: o.anchor, session: o.session, windowId: o.windowId, tabId: o.anchorId },
+        session,
       );
-      return;
-    }
-    if (!knownWindow || (sharedAnchor && first.phase === 'pending')) {
-      const matches = await this.browser.find(o.anchor);
-      const anchor = matches.length === 1 ? matches[0] : undefined;
-      const birth =
-        !knownWindow && j.kind === 'window' && sameSession
-          ? await this.browser.windowBirth?.(o.anchor)
-          : undefined;
-      const expectedWindow = knownWindow ? o.windowId : birth?.windowId;
-      const expectedTab = knownWindow ? o.anchorId : birth?.tabId;
-      if (
-        !anchor ||
-        anchor.id === undefined ||
-        (j.kind === 'window' && expectedWindow === undefined) ||
-        (expectedWindow !== undefined && anchor.windowId !== expectedWindow) ||
-        (expectedTab !== undefined && anchor.id !== expectedTab)
-      ) {
+      if (!anchor) {
         await this.recovery(
           s,
           j,
@@ -1106,32 +1208,17 @@ export class Engine {
         );
         return;
       }
-      if (!sameSession) {
-        for (const p of o.progress.filter((p) => p.phase === 'created')) {
-          const markers = await this.browser.find(
-            sharedAnchor && p === first ? o.anchor : p.marker,
-          );
-          if (markers.length !== 1 || markers[0].windowId !== anchor.windowId) {
-            await this.recovery(
-              s,
-              j,
-              'A tab prepared before Chrome restarted could not be found. Check your open tabs before continuing.',
-            );
-            return;
-          }
-          p.tabId = markers[0].id;
-        }
-      }
       o.windowId = anchor.windowId;
-      o.anchorId = anchor.id;
+      o.anchorId = anchor.tabId;
       if (sharedAnchor && first.phase === 'pending') {
-        first.tabId = anchor.id;
+        first.tabId = anchor.tabId;
         first.phase = 'created';
       }
-      o.session = await this.browser.session();
       o.phase = 'restoring';
       await this.save(s);
+      await this.browser.forgetBirth?.(o.anchor);
     }
+    let failure: string | undefined;
     for (const p of o.progress) {
       if (p.phase === 'pending') {
         p.phase = 'creating';
@@ -1140,74 +1227,87 @@ export class Engine {
         try {
           tabId = await this.browser.createTab(o.windowId!, p.marker);
         } catch (e) {
-          await this.recovery(s, j, 'A tab could not be created: ' + errorText(e));
-          return;
+          failure = 'A tab could not be created: ' + errorText(e);
+          break;
         }
         p.tabId = tabId;
         p.phase = 'created';
         await this.save(s);
+        await this.browser.forgetBirth?.(p.marker);
       } else if (p.phase === 'creating') {
-        const matches = await this.browser.find(p.marker);
-        if (matches.length !== 1 || matches[0].windowId !== o.windowId) {
-          await this.recovery(s, j, 'A tab creation was interrupted and its result is uncertain.');
-          return;
+        const original = await this.originalMarker(
+          { marker: p.marker, session: o.session, windowId: o.windowId, tabId: p.tabId },
+          session,
+        );
+        if (!original) {
+          failure = 'A tab creation was interrupted and its result is uncertain.';
+          break;
         }
-        p.tabId = matches[0].id;
+        p.tabId = original.tabId;
         p.phase = 'created';
         await this.save(s);
+        await this.browser.forgetBirth?.(p.marker);
       }
     }
-    // Observe each request as soon as Chrome accepts it. Collect the results after
-    // all members have been dispatched, so one site's latency cannot hold up its siblings.
-    const observe = (p: Progress, marker: string, destination: string, justRequested: boolean) =>
+    const markerAt = (p: Progress, index: number) =>
+      sharedAnchor && index === 0 ? o.anchor : p.marker;
+    const observe = (p: Progress, index: number, justRequested: boolean) =>
       this.browser
-        .confirmNavigation(p.tabId!, o.windowId!, marker, destination, justRequested)
+        .confirmNavigation(
+          p.tabId!,
+          o.windowId!,
+          markerAt(p, index),
+          j.members[index].url,
+          justRequested,
+        )
         .then(
           (committed) => ({ p, committed }),
-          (error) => ({ p, error: errorText(error) }),
+          (error) => {
+            failure ??= errorText(error);
+            return { p, committed: false };
+          },
         );
-    const awaiting = [];
-    let failure: string | undefined;
+    const observations = new Map<Progress, ReturnType<typeof observe>>();
+    // Watch earlier accepted requests while dispatching the rest of the window.
+    if (!explicitResume)
+      for (const [index, p] of o.progress.entries())
+        if (p.phase === 'loading') observations.set(p, observe(p, index, false));
     for (const [index, p] of o.progress.entries()) {
-      if (p.phase === 'done') continue;
+      if (failure !== undefined) break;
+      if (p.phase === 'done' || observations.has(p)) continue;
       const member = j.members[index];
-      const expectedMarker = sharedAnchor && index === 0 ? o.anchor : p.marker;
-      if (p.phase === 'loading' && !explicitResume) {
-        awaiting.push(observe(p, expectedMarker, member.url, false));
-        continue;
+      const expectedMarker = markerAt(p, index);
+      let tab: chrome.tabs.Tab | undefined;
+      try {
+        tab = p.tabId === undefined ? undefined : await this.browser.tab(p.tabId);
+      } catch (error) {
+        failure = errorText(error);
+        break;
       }
-      const tab = p.tabId === undefined ? undefined : await this.browser.tab(p.tabId);
       if (!tab || tab.windowId !== o.windowId) {
-        await this.recovery(
-          s,
-          j,
-          'A destination tab was closed or moved before restoration finished.',
-        );
-        return;
+        failure = 'A destination tab was closed or moved before restoration finished.';
+        break;
       }
       const alreadyRequested =
         (p.phase === 'navigating' || p.phase === 'loading') &&
-        sameSession &&
         (matchesDestination(tab.url, member.url) || matchesDestination(tab.pendingUrl, member.url));
       if (!alreadyRequested && (tab.pendingUrl || tab.url) !== expectedMarker) {
-        await this.recovery(
-          s,
-          j,
-          'A destination tab changed before restoration finished. It was left untouched.',
-        );
-        return;
+        failure = 'A destination tab changed before restoration finished. It was left untouched.';
+        break;
       }
+      if (failure !== undefined) break;
       if (!alreadyRequested) {
         p.phase = 'navigating';
         await this.save(s);
+        if (failure !== undefined) break;
       }
       let dispatched: void | false = undefined;
       try {
         if (!alreadyRequested)
           dispatched = await this.browser.navigate(p.tabId!, member, expectedMarker, o.windowId!);
       } catch (e) {
-        await this.recovery(s, j, 'Could not open a saved page: ' + errorText(e));
-        return;
+        failure = errorText(e);
+        break;
       }
       if (dispatched === false) {
         p.phase = 'created';
@@ -1221,14 +1321,18 @@ export class Engine {
       delete p.preparingSince;
       // Chrome accepted the request for this exact tab. Reconciliation of this
       // phase only observes it, including after a service worker restart.
-      awaiting.push(observe(p, expectedMarker, member.url, !alreadyRequested));
+      observations.set(p, observe(p, index, !alreadyRequested));
       p.phase = 'loading';
       await this.save(s);
     }
+    // Even after a failure, observe every previously issued operation by its saved IDs.
+    // A navigating intent may already have landed before its loading checkpoint was saved.
+    for (const [index, p] of o.progress.entries())
+      if (!observations.has(p) && (p.phase === 'navigating' || p.phase === 'loading'))
+        observations.set(p, observe(p, index, false));
     let changed = false;
-    for (const result of await Promise.all(awaiting)) {
-      if ('error' in result) failure ??= result.error;
-      else if (result.committed) {
+    for (const result of await Promise.all(observations.values())) {
+      if (result.committed) {
         result.p.phase = 'done';
         changed = true;
       }
@@ -1333,56 +1437,38 @@ export class Engine {
   }
   private async cleanup(s: State) {
     if (!s.cleanup?.length) return;
-    const tabs = await this.browser.tabs();
     const resolved = new Set<CleanupEntry>();
     const session = await this.browser.session();
     const markerBase = this.browser.marker('');
     const legacyBase = markerBase.replace(/^about:blank#/, '');
     for (const entry of s.cleanup.slice(0, 100)) {
-      let identity = typeof entry === 'object' && 'marker' in entry ? entry : undefined;
-      // Chrome's tab/window IDs expire across browser sessions. A unique remaining
-      // marker can be the user's copy from the old session, so retire this receipt.
-      if (identity && identity.session !== session) {
-        resolved.add(entry);
-        continue;
-      }
-      if (identity && identity.tabId === undefined && identity.windowId === undefined) {
-        const birth = await this.browser.windowBirth?.(identity.marker);
-        if (!birth) {
-          resolved.add(entry);
-          continue;
+      // Old marker-only cleanup cannot distinguish an original from its last surviving copy.
+      if (
+        typeof entry === 'object' &&
+        'marker' in entry &&
+        (entry.marker.startsWith(markerBase) || entry.marker.startsWith(legacyBase))
+      ) {
+        const original = await this.originalDestination(entry, session);
+        if (original) {
+          const tab = await this.browser.tab(original.tabId);
+          if (
+            tab &&
+            (tab.pendingUrl || tab.url) === entry.marker &&
+            tab.windowId === original.windowId
+          ) {
+            try {
+              const request = await this.browser.requestClose(
+                original.tabId,
+                original.windowId,
+                entry.marker,
+              );
+              if (await observeSourceClose(request.closed)) continue;
+            } catch {
+              continue;
+            }
+          }
         }
-        identity = { ...identity, ...birth };
-      }
-      const candidates = new Set<string>();
-      if (typeof entry === 'string') candidates.add(entry);
-      else if ('marker' in entry) candidates.add(entry.marker);
-      else {
-        // Earlier member records stored IDs only and used either marker format.
-        candidates.add(
-          this.browser.marker(restoreMemberToken(markerBase, entry.occurrenceId, entry.memberId)),
-        );
-        candidates.add(legacyBase + encodeURIComponent(entry.occurrenceId + ':' + entry.memberId));
-      }
-      const matches = tabs.filter((tab) => {
-        const url = tab.pendingUrl || tab.url || '';
-        if (!(url.startsWith(markerBase) || url.startsWith(legacyBase)) || !candidates.has(url))
-          return false;
-        return (
-          !identity ||
-          ((identity.windowId === undefined || identity.windowId === tab.windowId) &&
-            (identity.tabId === undefined || identity.tabId === tab.id))
-        );
-      });
-      // A copied placeholder is user-owned. Without a unique match, abandon
-      // cleanup rather than closing copies or guessing on a later watchdog run.
-      if (matches.length === 1 && matches[0].id !== undefined) {
-        const [tab] = matches;
-        try {
-          await this.browser.close(tab.id!, tab.windowId, tab.pendingUrl || tab.url!);
-        } catch {
-          continue;
-        }
+        await this.browser.forgetBirth?.(entry.marker);
       }
       resolved.add(entry);
     }

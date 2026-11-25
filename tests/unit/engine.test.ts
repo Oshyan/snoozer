@@ -72,10 +72,11 @@ class FakeBrowser implements Browser {
       collapsed: false,
     } as chrome.tabGroups.TabGroup;
   }
-  async close(n: number) {
+  async requestClose(n: number) {
     if (this.closeFails) throw new Error('close failed');
     this.closed.push(n);
     this.items.delete(n);
+    return { closed: Promise.resolve() };
   }
   add(url: string, windowId = 1) {
     const id = ++this.counter;
@@ -92,7 +93,7 @@ class FakeBrowser implements Browser {
     return id;
   }
   private births = new Map<string, { windowId: number; tabId: number }>();
-  async windowBirth(marker: string) {
+  async birth(marker: string) {
     return this.births.get(marker);
   }
   async createAnchor(kind: Job['kind'], url: string) {
@@ -105,6 +106,7 @@ class FakeBrowser implements Browser {
   }
   async createTab(windowId: number, url: string) {
     const n = this.add(url, windowId);
+    this.births.set(url, { windowId, tabId: n });
     this.afterCreate?.();
     return n;
   }
@@ -285,10 +287,10 @@ describe('durable engine invariants', () => {
   it('persists before every close and capture replay is idempotent', async () => {
     const { store, browser, engine } = setup();
     const tab = browser.add('https://example.com/one');
-    const close = browser.close.bind(browser);
-    browser.close = async (n) => {
+    const close = browser.requestClose.bind(browser);
+    browser.requestClose = async (n) => {
       expect(store.state.jobs[0].capture?.sources[0].url).toBe('https://example.com/one');
-      await close(n);
+      return close(n);
     };
     expect((await engine.dispatch(capture(tab))).ok).toBe(true);
     await engine.dispatch(capture(tab));
@@ -314,7 +316,14 @@ describe('durable engine invariants', () => {
   it('resumes capture after closure acknowledgement was not persisted', async () => {
     const { store, browser, engine } = setup();
     const tab = browser.add('https://example.com/one');
-    store.fail = 2;
+    const save = store.save.bind(store);
+    store.save = async (state) => {
+      if (state.jobs[0]?.status === 'scheduled') {
+        store.save = save;
+        throw new Error('Interrupted after the source closed');
+      }
+      await save(state);
+    };
     await engine.dispatch(capture(tab));
     expect(store.state.jobs[0].status).toBe('capturing');
     expect(browser.items.has(tab)).toBe(false);
@@ -470,7 +479,7 @@ describe('durable engine invariants', () => {
     expect(browser.items.has(navigatingId)).toBe(true);
     expect(store.state.cleanup).toEqual([]);
   });
-  it('retiring an occurrence cleans only its own placeholders', async () => {
+  it('retires legacy cleanup without closing unidentifiable tabs', async () => {
     const { store, browser, engine } = setup();
     const anchor = browser.marker('retired:anchor');
     store.state.cleanup = [
@@ -486,20 +495,27 @@ describe('durable engine invariants', () => {
     const leaving = browser.add(browser.marker('retired:navigating'));
     browser.items.get(leaving)!.pendingUrl = 'https://example.com/new-page';
     expect((await engine.dispatch({ type: 'reconcile' })).ok).toBe(true);
-    expect(browser.closed).toEqual([oldAnchor, oldMember]);
-    expect([...browser.items.keys()]).toEqual([otherOccurrence, foreign, acknowledged, leaving]);
+    expect(browser.closed).toEqual([]);
+    expect([...browser.items.keys()]).toEqual([
+      oldAnchor,
+      oldMember,
+      otherOccurrence,
+      foreign,
+      acknowledged,
+      leaving,
+    ]);
     expect(store.state.cleanup).toEqual([]);
   });
   it('cleans committed anchor markers on later activation', async () => {
     const { store, browser, engine } = setup([job()]);
-    const close = browser.close.bind(browser);
-    browser.close = async () => {
+    const close = browser.requestClose.bind(browser);
+    browser.requestClose = async () => {
       throw new Error('cleanup interruption');
     };
     await engine.dispatch({ type: 'reconcile' });
     expect(store.state.jobs).toHaveLength(0);
     expect((await browser.tabs()).some((t) => t.url?.includes('marker.html'))).toBe(true);
-    browser.close = close;
+    browser.requestClose = close;
     await engine.dispatch({ type: 'reconcile' });
     expect((await browser.tabs()).some((t) => t.url?.includes('marker.html'))).toBe(false);
   });
@@ -1008,6 +1024,19 @@ describe('browser intent ownership', () => {
     expect(browser.items.has(copy) && browser.items.has(secondCopy)).toBe(true);
     expect(store.state.cleanup).toEqual([]);
   });
+  it('partial cleanup receipts require an independent matching creation receipt', async () => {
+    const { store, browser, engine } = setup();
+    const marker = browser.marker('retired:anchor');
+    const copy = browser.add(marker, 1);
+    const session = browser.sessionId;
+    for (const partial of [{ windowId: 1 }, { tabId: copy }, {}]) {
+      store.state.cleanup = [{ marker, session, ...partial }];
+      await engine.dispatch({ type: 'reconcile' });
+      expect(browser.closed).toEqual([]);
+      expect(browser.items.has(copy)).toBe(true);
+      expect(store.state.cleanup).toEqual([]);
+    }
+  });
   it('preserves the full repeat delay even if the displayed preview is older', async () => {
     const { store, browser, engine } = setup();
     const previous = { delayMs: 60000 };
@@ -1027,4 +1056,552 @@ describe('browser intent ownership', () => {
     expect(store.state.jobs[0].wakeAt).toBe(now + 12000);
     expect(store.state.lastSnooze).toEqual(previous);
   });
+});
+
+describe('scheduled occurrence eligibility', () => {
+  const rule = {
+    frequency: 'daily',
+    time: '09:00',
+    timezone: 'UTC',
+    timeSource: 'morning',
+  } as const;
+  const tomorrow = Date.UTC(2026, 0, 16, 9);
+
+  it('preserves the generated deadline across compatible edits and fixes an explicit replacement', async () => {
+    const { store, engine, browser } = setup([job(0, { recurrence: rule })]);
+    await engine.dispatch({ type: 'reconcile' });
+    expect(store.state.jobs[0].deadlineBasis?.time).toBe('09:00');
+    for (const recurrence of [
+      { ...rule, until: '2026-12-31' },
+      { ...rule, frequency: 'weekly' as const, weekdays: [5] },
+    ]) {
+      expect(
+        await engine.dispatch({ type: 'edit', id: 'job0', patch: { recurrence } }),
+      ).toMatchObject({ ok: true });
+      expect(store.state.jobs[0].deadlineBasis?.date).toBe('2026-01-16');
+    }
+    await engine.dispatch({ type: 'settings', patch: { morning: '07:00' } });
+    expect(browser.alarmAt).toBe(tomorrow - 2 * 3600000);
+    const explicit = tomorrow + 5 * 60000;
+    await engine.dispatch({ type: 'edit', id: 'job0', patch: { wakeAt: explicit } });
+    await engine.dispatch({ type: 'settings', patch: { morning: '08:00' } });
+    expect(store.state.jobs[0].deadlineBasis).toBeUndefined();
+    expect(browser.alarmAt).toBe(explicit);
+  });
+
+  it('refuses activation and automatic wake for an explicit, out-of-bounds instant', async () => {
+    const { store, browser, engine } = setup([
+      job(0, { status: 'paused', wakeAt: now, recurrence: { ...rule, untilInstant: now - 1 } }),
+    ]);
+    for (const cmd of [
+      { type: 'activate' as const, ids: ['job0'] },
+      { type: 'pause' as const, ids: ['job0'], paused: false },
+    ])
+      expect(await engine.dispatch(cmd)).toMatchObject({ ok: false });
+    // Already-scheduled records created before enforcement also pass through the same check.
+    store.state.jobs[0].status = 'scheduled';
+    expect(await engine.dispatch({ type: 'reconcile' })).toMatchObject({ ok: true });
+    expect(store.state.jobs[0]).toMatchObject({ status: 'paused' });
+    expect(browser.opens).toBe(0);
+    expect(browser.alarmAt).toBeUndefined();
+  });
+});
+
+it('replays capture, link and repeat receipts after their source or deadline expires', async () => {
+  const { store, browser } = setup();
+  let clock = now;
+  const engine = new Engine(store, browser, () => clock);
+  const first = capture(browser.add('https://example.com/capture'), 'window');
+  browser.add('chrome://settings/');
+  const link = {
+    type: 'schedule-link',
+    requestId: 'link',
+    url: 'https://example.com/link',
+    wakeAt: now + 500,
+  } as const;
+  const c = await engine.dispatch(first);
+  expect(c).toMatchObject({ ok: true, data: { excluded: 1 } });
+  const l = await engine.dispatch(link);
+  const repeat = {
+    type: 'repeat-last',
+    scope: 'tab',
+    tabId: browser.add('https://example.com/repeat'),
+    windowId: 1,
+    requestId: 'toString',
+  } as const;
+  const r = await engine.dispatch(repeat);
+  expect(r).toMatchObject({ ok: true, data: { excluded: 0 } });
+  clock = now + 86400000;
+  await engine.dispatch({ type: 'reconcile' });
+  const before = await store.load();
+  const restarted = new Engine(store, browser, () => clock);
+  // Resolution would fail if it ran ahead of the receipt check.
+  store.state.lastSnooze = {
+    delayMs: 0,
+    recurrence: { frequency: 'daily', timezone: 'UTC', time: '09:00', until: '2026-01-01' },
+  };
+  for (const [command, original] of [
+    [first, c],
+    [link, l],
+    [repeat, r],
+  ] as const) {
+    expect(original.ok).toBe(true);
+    expect(await restarted.dispatch(command)).toMatchObject({
+      ok: true,
+      data: original.ok && original.data,
+    });
+  }
+  expect(store.state.history).toEqual(before.history);
+  expect(store.state.jobs).toEqual(before.jobs);
+  expect(await restarted.dispatch({ ...link, requestId: 'new-link' })).toMatchObject({ ok: false });
+});
+
+it('replays consumption of the last occurrence after the series has been removed', async () => {
+  const due = now + 10000;
+  const { store, browser, engine } = setup([
+    job(0, {
+      wakeAt: due,
+      recurrence: { frequency: 'daily', time: '09:00', timezone: 'UTC', untilInstant: due },
+    }),
+  ]);
+  const consume = {
+    type: 'wake',
+    ids: ['job0'],
+    consume: true,
+    expectedWakeAt: due,
+    requestId: 'final-click',
+  } as const;
+  const request = { ...consume, ids: [...consume.ids] };
+  expect(await engine.dispatch(request)).toMatchObject({ ok: true });
+  expect(store.state.jobs).toHaveLength(0);
+  const restarted = new Engine(store, browser, () => now);
+  expect(await restarted.dispatch(request)).toMatchObject({ ok: true });
+  expect(await restarted.dispatch({ ...request, requestId: 'new-click' })).toMatchObject({
+    ok: false,
+  });
+  expect(browser.opens).toBe(1);
+});
+
+it('activates a fixed native first instant whose last nominal day shifted across midnight', async () => {
+  const { store, browser } = setup();
+  const engine = new Engine(store, browser, () => Date.parse('2027-03-28T01:00Z'));
+  const source = emptyState();
+  const at = Date.parse('2027-03-28T01:30Z');
+  source.jobs = [
+    job(0, {
+      wakeAt: at,
+      recurrence: {
+        frequency: 'weekly',
+        weekdays: [6],
+        time: '23:30',
+        timezone: 'America/Nuuk',
+        timeSource: 'evening',
+        until: '2027-03-27',
+      },
+      deadlineBasis: { date: '2027-03-27', time: '23:30', zone: 'America/Nuuk' },
+    }),
+  ];
+  const text = JSON.stringify({ format: 'snoozer', version: 1, state: source });
+  expect(await engine.dispatch({ type: 'import', text })).toMatchObject({ ok: true });
+  const { id } = store.state.jobs[0];
+  expect(await engine.dispatch({ type: 'settings', patch: { evening: '16:00' } })).toMatchObject({
+    ok: true,
+  });
+  expect(await engine.dispatch({ type: 'activate', ids: [id] })).toMatchObject({ ok: true });
+  expect(store.state.jobs[0].wakeAt).toBe(at);
+  expect(browser.alarmAt).toBe(at);
+});
+
+it('a late capture reply cannot report a snooze against a replacement dataset', async () => {
+  const { browser, engine } = setup();
+  const source = browser.add('https://example.com/late-close');
+  const started = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  browser.requestClose = async () => {
+    started.resolve();
+    return { closed: closed.promise };
+  };
+  const command = capture(source);
+  const pending = engine.dispatch(command);
+  await started.promise;
+  const accepted = await engine.dispatch(command);
+  expect(accepted).toMatchObject({ ok: true, state: { jobs: [{ status: 'capturing' }] } });
+  if (!accepted.ok || !accepted.state) throw new Error('Missing capture receipt');
+  const replacement = emptyState();
+  // Even familiar job IDs after restore belong to the new generation.
+  replacement.jobs = [job(0, { id: accepted.state.jobs[0].id, title: 'Archived template' })];
+  const restored = await engine.dispatch({
+    type: 'restore-archive',
+    text: JSON.stringify({ format: 'snoozer', version: 1, state: replacement }),
+  });
+  expect(restored.ok).toBe(true);
+  browser.items.delete(source);
+  closed.resolve();
+  expect(await pending).toMatchObject({ ok: false, staleView: true });
+  expect(await engine.dispatch({ type: 'state' })).toMatchObject({
+    ok: true,
+    state: { jobs: [{ title: 'Archived template', status: 'paused' }] },
+  });
+});
+
+describe('unfinished source ownership', () => {
+  it('keeps one physical claim across command orderings while unrelated work runs', async () => {
+    const operations = ['replay', 'different request', 'alarm'] as const;
+    for (const first of operations) {
+      for (const second of operations.filter((op) => op !== first)) {
+        const { engine, browser, store } = setup([job()]);
+        const tab = browser.add('https://example.com/pending-close');
+        const release = Promise.withResolvers<void>();
+        const submitted = Promise.withResolvers<void>();
+        browser.requestClose = async (id) => {
+          expect(id).toBe(tab);
+          submitted.resolve();
+          return { closed: release.promise };
+        };
+        const command = capture(tab);
+        const result = engine.dispatch(command);
+        await submitted.promise;
+        try {
+          for (const op of [
+            first,
+            second,
+            ...operations.filter((op) => op !== first && op !== second),
+          ]) {
+            if (op === 'replay') {
+              expect((await engine.dispatch(command)).ok).toBe(true);
+            } else if (op === 'different request') {
+              expect(
+                (
+                  await engine.dispatch({
+                    type: 'capture',
+                    request: { ...command.request, requestId: 'other' },
+                  })
+                ).ok,
+              ).toBe(false);
+            } else {
+              await engine.dispatch({ type: 'reconcile' });
+              expect(browser.opens).toBe(1);
+            }
+            expect(
+              store.state.jobs.filter((j) => j.capture?.sources.some((s) => s.id === tab)),
+            ).toHaveLength(1);
+          }
+        } finally {
+          browser.items.delete(tab);
+          release.resolve();
+        }
+        expect((await result).ok).toBe(true);
+        expect(store.state.jobs.map((j) => j.status)).toEqual(['scheduled']);
+        expect(store.state.history).toHaveLength(1);
+      }
+    }
+  });
+
+  it('requires explicit resolution of overlapping pre-upgrade journals', async () => {
+    const { engine, store, browser } = setup([job(1), job(2)]);
+    const url = 'https://example.com/legacy-source';
+    const tab = browser.add(url);
+    for (const j of store.state.jobs) {
+      j.members[0].url = url;
+      j.status = 'capturing';
+      j.capture = {
+        session: browser.sessionId,
+        windowId: 1,
+        sources: [{ id: tab, url, closed: false }],
+      };
+    }
+    await engine.dispatch({ type: 'reconcile' });
+    expect(store.state.jobs.map((j) => j.status)).toEqual(['recovery', 'recovery']);
+    expect((await engine.dispatch({ type: 'recover', id: 'job1', action: 'resume' })).ok).toBe(
+      false,
+    );
+    expect(browser.items.has(tab)).toBe(true);
+    await engine.dispatch({ type: 'recover', id: 'job2', action: 'complete' });
+    await engine.dispatch({ type: 'recover', id: 'job1', action: 'resume' });
+    expect(store.state.jobs.map((j) => j.status)).toEqual(['scheduled', 'paused']);
+    expect(browser.closed).toEqual([tab]);
+  });
+  it('commits each closure together with its next action without rewriting the dataset twice per tab', async () => {
+    for (const count of [1, 3, 8]) {
+      const { engine, store, browser } = setup();
+      const ids = Array.from({ length: count }, (_, i) =>
+        browser.add('https://example.com/tab-' + i),
+      );
+      expect((await engine.dispatch(capture(ids[0], 'window'))).ok).toBe(true);
+      expect(store.writes).toBe(count + 2);
+      expect(store.state.jobs[0].status).toBe('scheduled');
+      expect(browser.closed).toEqual(ids);
+    }
+  });
+});
+
+it('upgrades 0.1.36 generated last civil dates in a local journal and an additive archive', async () => {
+  // 0.1.36 recorded the completed revision but omitted the basis on fixed named-zone jobs.
+  const recurrence = {
+    frequency: 'daily',
+    time: '23:30',
+    timezone: 'America/Nuuk',
+    until: '2027-03-27',
+  } as const;
+  const { wallTime } = await import('../../src/core/recurrence');
+  const previous = wallTime('2027-03-26', '23:30', 'America/Nuuk');
+  const last = wallTime('2027-03-27', '23:30', 'America/Nuuk');
+  const clock = Date.parse('2027-03-27T14:00Z');
+  const source = emptyState();
+  delete source.deadlineBasisVersion;
+  source.jobs = [
+    job(0, { revision: 1, wakeAt: last, recurrence }),
+    job(1, { revision: 2, wakeAt: last, recurrence }),
+  ];
+  source.history = source.jobs.map((j, i) => ({
+    id: 'done-' + i,
+    at: clock,
+    action: 'woke',
+    job: { ...j, revision: 0, wakeAt: previous, status: 'paused' },
+  }));
+  const { store, browser } = setup();
+  const engine = new Engine(store, browser, () => clock);
+  const archive = JSON.stringify({ format: 'snoozer', version: 1, state: source });
+  store.state = structuredClone(source);
+  expect(await engine.dispatch({ type: 'reconcile' })).toMatchObject({ ok: true });
+  expect(store.state.jobs[0]).toMatchObject({
+    status: 'scheduled',
+    deadlineBasis: { date: '2027-03-27' },
+  });
+  expect(store.state.jobs[1]).toMatchObject({ status: 'paused' });
+  expect(store.state.jobs[1].deadlineBasis).toBeUndefined();
+  expect(browser.alarmAt).toBe(last);
+  const fresh = setup();
+  const imported = new Engine(fresh.store, fresh.browser, () => clock);
+  expect(await imported.dispatch({ type: 'import', text: archive })).toMatchObject({ ok: true });
+  expect(
+    await imported.dispatch({ type: 'activate', ids: [fresh.store.state.jobs[0].id] }),
+  ).toMatchObject({ ok: true });
+  expect(fresh.store.state.jobs[0].deadlineBasis).toMatchObject({
+    fixed: true,
+    date: '2027-03-27',
+  });
+  expect(fresh.browser.alarmAt).toBe(last);
+});
+
+it('preserves invalid native schedule metadata in quarantine without using it to bypass the civil cutoff', async () => {
+  const recurrence = {
+    frequency: 'daily',
+    time: '09:00',
+    timezone: 'UTC',
+    until: '2030-01-10',
+  } as const;
+  const at = Date.parse('2030-02-10T09:00Z');
+  const invalid = job(0, {
+    wakeAt: at,
+    recurrence,
+    deadlineBasis: { date: '2030-01-09', time: '09:00', zone: 'UTC' },
+  });
+  const source = emptyState();
+  source.jobs = [invalid, job(1, { wakeAt: at })];
+  const text = JSON.stringify({ format: 'snoozer', version: 1, state: source });
+  const { store, engine, browser } = setup();
+  expect(await engine.dispatch({ type: 'import', text })).toMatchObject({ ok: true });
+  expect(store.state.jobs).toHaveLength(1);
+  expect(store.state.quarantine.some((row) => (row.raw as Job)?.id === invalid.id)).toBe(true);
+  expect(await engine.dispatch({ type: 'restore-archive', text })).toMatchObject({ ok: false });
+  expect(browser.opens).toBe(0);
+});
+
+it('validates both hourly fold instants against their reported civil minute', async () => {
+  const { validateJob } = await import('../../src/core/validation');
+  for (const hour of ['05:30', '06:30']) {
+    const row = job(0, {
+      wakeAt: Date.parse('2026-11-01T' + hour + 'Z'),
+      recurrence: { frequency: 'hourly', timezone: 'America/New_York', time: '00:30' },
+      deadlineBasis: { date: '2026-11-01', time: '01:30', zone: 'America/New_York' },
+    });
+    expect(() => validateJob(row)).not.toThrow();
+    expect(() =>
+      validateJob({ ...row, deadlineBasis: { ...row.deadlineBasis!, date: '2026-10-31' } }),
+    ).toThrow();
+  }
+});
+
+it('keeps upgraded state, export and import previews readable when the journal cannot write', async () => {
+  const rule = { frequency: 'daily', time: '09:00', timezone: 'UTC' } as const;
+  const yesterday = now - 86400000 - 3 * 3600000,
+    today = now - 3 * 3600000;
+  const { store, engine } = setup([job(0, { revision: 1, wakeAt: today, recurrence: rule })]);
+  store.state.history = [
+    {
+      id: 'completed',
+      action: 'woke',
+      at: yesterday,
+      job: job(0, { wakeAt: yesterday, recurrence: rule, status: 'paused' }),
+    },
+  ];
+  delete store.state.deadlineBasisVersion;
+  const original = await store.load();
+  const archive = JSON.stringify({ format: 'snoozer', version: 1, state: original });
+  store.save = async () => {
+    throw new Error('Quota exhausted');
+  };
+  const state = await engine.dispatch({ type: 'state' });
+  expect(state).toMatchObject({
+    ok: true,
+    state: { jobs: [{ deadlineBasis: { date: '2026-01-15' } }] },
+  });
+  const exported = await engine.dispatch({ type: 'export' });
+  expect(exported).toMatchObject({
+    ok: true,
+    data: { state: { jobs: [{ deadlineBasis: { date: '2026-01-15' } }] } },
+  });
+  const preview = await engine.dispatch({ type: 'preview-import', text: archive });
+  expect(preview).toMatchObject({
+    ok: true,
+    data: { jobs: [{ deadlineBasis: { date: '2026-01-15', fixed: true } }] },
+  });
+  expect(await store.load()).toEqual(original);
+});
+
+it('reads archived civil times across Casablanca rule revisions and rebinds only generated pending wakes', async () => {
+  const { IDBFactory } = await import('fake-indexeddb');
+  const { Database } = await import('../../src/platform/store');
+  const { wallTime } = await import('../../src/core/recurrence');
+  globalThis.indexedDB = new IDBFactory();
+  const store = new Database();
+  const recurrence = { frequency: 'daily', timezone: 'Africa/Casablanca', time: '02:30' } as const;
+  const basis = { zone: recurrence.timezone, date: '2027-02-07', time: recurrence.time };
+  const current = wallTime(basis.date, basis.time, basis.zone);
+  // Existing timezone releases assign different offsets to this civil time.
+  const instants = ['2027-02-07T01:30Z', '2027-02-07T02:30Z'].map(Date.parse);
+  expect(instants).toContain(current);
+  const old = instants.find((at) => at !== current)!;
+  const generated = job(0, { recurrence, deadlineBasis: basis, wakeAt: old, revision: 1 });
+  const explicit = job(1, { recurrence, wakeAt: old });
+  const fixedCopy = job(2, { recurrence, wakeAt: old, deadlineBasis: { ...basis, fixed: true } });
+  const legacy = job(3, { recurrence, wakeAt: old, revision: 1 });
+  const previous = wallTime('2027-02-06', basis.time, basis.zone);
+  const stored = emptyState();
+  delete stored.deadlineBasisVersion;
+  stored.jobs = [generated, explicit, fixedCopy, legacy];
+  stored.history = [
+    { action: 'woke', id: 'completed', at: old, job: { ...generated, status: 'paused' } },
+    {
+      action: 'woke',
+      id: 'legacy',
+      at: previous,
+      job: { ...legacy, wakeAt: previous, revision: 0, status: 'paused' },
+    },
+  ];
+  stored.trash = [{ job: { ...generated, id: 'deleted' }, expiresAt: old + 86400000 }];
+  await store.save(stored);
+  expect((await store.load()).history).toEqual(stored.history);
+  const browser = new FakeBrowser();
+  const engine = new Engine(store, browser, () => previous + 60000);
+  const archive = await engine.dispatch({ type: 'export' });
+  expect(archive).toMatchObject({
+    ok: true,
+    data: { state: { trash: stored.trash, history: stored.history } },
+  });
+  const preview = await engine.dispatch({
+    type: 'preview-import',
+    text: JSON.stringify(archive.ok && archive.data),
+  });
+  expect(preview).toMatchObject({
+    ok: true,
+    data: { jobs: stored.jobs.map(() => ({ wakeAt: old })) },
+  });
+  expect(await engine.dispatch({ type: 'reconcile' })).toMatchObject({ ok: true });
+  const after = await store.load();
+  expect(after.jobs.map((j) => j.wakeAt)).toEqual([current, old, old, current]);
+  expect(after.history).toEqual(stored.history);
+  expect(after.trash).toEqual(stored.trash);
+  expect(browser.opens).toBe(0);
+});
+
+it('an unproved adjacent nominal date cannot bypass the civil cutoff on reconcile, import or restore', async () => {
+  const recurrence = {
+    frequency: 'daily',
+    time: '23:30',
+    timezone: 'Europe/London',
+    until: '2027-01-09',
+  } as const;
+  const at = Date.parse('2027-01-10T00:30Z');
+  const forged = job(0, {
+    wakeAt: at,
+    recurrence,
+    deadlineBasis: { date: '2027-01-09', time: '23:30', zone: recurrence.timezone },
+  });
+  const source = emptyState();
+  source.jobs = [forged];
+  const text = JSON.stringify({ format: 'snoozer', version: 1, state: source });
+  for (const mode of ['reconcile', 'import', 'restore-archive'] as const) {
+    const { store, browser } = setup(mode === 'reconcile' ? [forged] : []);
+    const engine = new Engine(store, browser, () => at + 1000);
+    if (mode !== 'reconcile') {
+      expect(
+        await engine.dispatch(
+          mode === 'import' ? { type: 'import', text } : { type: 'restore-archive', text },
+        ),
+      ).toMatchObject({ ok: true });
+      expect(
+        await engine.dispatch({ type: 'activate', ids: [store.state.jobs[0].id] }),
+      ).toMatchObject({ ok: false });
+    }
+    expect(await engine.dispatch({ type: 'reconcile' })).toMatchObject({ ok: true });
+    expect(store.state.jobs[0]).toMatchObject({ status: 'paused', wakeAt: at });
+    expect(store.state.history).toHaveLength(0);
+    expect(browser.opens).toBe(0);
+    expect(browser.alarmAt).toBeUndefined();
+  }
+});
+
+it('uses the series minute when an hourly nominal date would extend a cutoff', async () => {
+  const { eligibleDeadline, reboundDeadline } = await import('../../src/core/recurrence');
+  const { validateJob } = await import('../../src/core/validation');
+  const rule = {
+    frequency: 'hourly',
+    time: '00:15',
+    timezone: 'local',
+    until: '2027-01-09',
+  } as const;
+  const previousZone = process.env.TZ;
+  try {
+    process.env.TZ = 'UTC';
+    for (const minute of ['15', '30']) {
+      const at = Date.parse('2027-01-10T00:' + minute + 'Z');
+      const row = job(0, {
+        wakeAt: at,
+        recurrence: rule,
+        deadlineBasis: {
+          date: '2027-01-09',
+          time: '19:' + minute,
+          zone: 'America/New_York',
+          fixed: true,
+        },
+      });
+      expect(eligibleDeadline(row)).toBe(minute === '15');
+      expect(reboundDeadline(row, emptyState().settings, 'UTC', at - 60000)).toBeUndefined();
+    }
+    const wrongFixed = job(0, {
+      wakeAt: Date.parse('2027-01-09T19:30Z'),
+      recurrence: { ...rule, timezone: 'UTC' },
+      deadlineBasis: { date: '2027-01-09', time: '19:30', zone: 'UTC' },
+    });
+    expect(() => validateJob(wrongFixed)).toThrow('wake instant');
+    process.env.TZ = 'America/New_York';
+    for (const hour of ['05:15', '06:15']) {
+      const at = Date.parse('2026-11-01T' + hour + 'Z');
+      const row = job(0, {
+        wakeAt: at,
+        recurrence: { ...rule, until: '2026-11-01' },
+        deadlineBasis: { date: '2026-11-01', time: '01:15', zone: 'America/New_York' },
+      });
+      expect(() => validateJob(row)).not.toThrow();
+      expect(eligibleDeadline(row)).toBe(true);
+      expect(
+        reboundDeadline(row, emptyState().settings, 'America/New_York', at - 60000),
+      ).toBeUndefined();
+    }
+  } finally {
+    if (previousZone === undefined) delete process.env.TZ;
+    else process.env.TZ = previousZone;
+  }
 });

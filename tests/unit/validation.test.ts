@@ -287,3 +287,22 @@ describe('popup shortcut preferences', () => {
     }
   });
 });
+
+it('scopes selectable identities to their collection, preserving repeated series snapshots', () => {
+  const state = emptyState();
+  const recurring = job();
+  state.history = ['first', 'second'].map((id) => ({
+    id,
+    job: structuredClone(recurring),
+    action: 'woke',
+    at: 10,
+  }));
+  state.trash = [{ expiresAt: 100, job: recurring }];
+  expect(() => validateState(state)).not.toThrow();
+
+  state.trash.push({ expiresAt: 200, job: { ...recurring, title: 'A different template' } });
+  expect(() => validateState(state)).toThrow('Duplicate deleted job IDs');
+  state.trash.pop();
+  state.history[1].id = state.history[0].id;
+  expect(() => validateState(state)).toThrow('Duplicate history entry IDs');
+});

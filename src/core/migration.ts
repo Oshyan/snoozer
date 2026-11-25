@@ -1,9 +1,28 @@
 import { Temporal } from '@js-temporal/polyfill';
-import type { ImportPreview, ImportConflict, Job, Member, Recurrence, State } from './model';
-import { ARCHIVE_LIMIT_MESSAGE, IMPORT_FILE_LIMIT, eligibleUrl, recurrenceKey } from './model';
+import type {
+  ImportPreview,
+  ImportPlan,
+  ImportConflict,
+  Job,
+  Member,
+  Recurrence,
+  State,
+} from './model';
+import {
+  ARCHIVE_LIMIT_MESSAGE,
+  IMPORT_FILE_LIMIT,
+  eligibleUrl,
+  importDisplayZone,
+  recurrenceKey,
+} from './model';
 import { checkNativeStateDepth, fitsArchive } from './archive';
 import { MAX_JOB_MEMBERS, record, validateJob, validateState } from './validation';
-import { resolveTimezone, validateRecurrence, validateTimezone } from './recurrence';
+import {
+  inferredDeadlineBases,
+  resolveTimezone,
+  validateRecurrence,
+  validateTimezone,
+} from './recurrence';
 
 class ImportLimitError extends Error {}
 type GroupEntry = { index: number; raw: unknown; member: Member };
@@ -193,11 +212,20 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
     ],
   };
   let sources: Source[] = [];
+  let inferred: ReturnType<typeof inferredDeadlineBases> | undefined;
   if (record(root) && root.format === 'snoozer') {
     if (!record(root.state) || !Array.isArray(root.state.jobs))
       throw new Error('Unsupported Snoozer export version or shape.');
     result.format = 'Snoozer';
     sources = root.state.jobs.map((raw) => ({ raw, format: 'native' }));
+    if (root.state.deadlineBasisVersion === undefined) {
+      // Complete older exports can prove the same generated dates as a local upgrade.
+      // A partial export still gets the usual individual-record review below.
+      try {
+        validateState(root.state);
+        inferred = inferredDeadlineBases(root.state);
+      } catch {}
+    }
     // Preserve everything outside active jobs even when it is not applied to
     // this install. Historical browser journals must never be reactivated.
     const { jobs: _jobs, ...metadata } = root.state;
@@ -272,6 +300,8 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
       if (!record(raw)) throw new Error('Record must be an object.');
       let job: Job;
       if (source.format === 'native') {
+        const basis =
+          raw.deadlineBasis ?? (typeof raw.id === 'string' ? inferred?.get(raw.id) : undefined);
         job = {
           ...structuredClone(raw),
           id: jobId,
@@ -281,7 +311,9 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
           capture: undefined,
           startupSession: undefined,
           error: undefined,
-          deadlineBasis: undefined,
+          // Additive imports keep their exported first instant, including its nominal
+          // calendar date when a daylight-saving gap moved it across midnight.
+          deadlineBasis: record(basis) ? { ...basis, fixed: true } : undefined,
           provenance: { source: 'Snoozer', raw },
         } as Job;
         // IDs are scoped to the new job, preserving order and duplicate URLs.
@@ -463,6 +495,7 @@ export function pauseRestoredState(next: State): State {
   next.jobs.forEach(pause);
   next.trash.forEach((entry) => pause(entry.job));
   next.requests = {};
+  delete next.captureExclusions;
   if (next.cleanup?.length)
     next.quarantine.push({
       source: 'Prior cleanup journal',
@@ -537,7 +570,7 @@ function importOverlap(incoming: Job[], existing: Job[]) {
 
 /** Recomputable after a worker restart. Bind approval to the file, interpreted
  * schedule context, and exact overlapping records, independent of other writes. */
-export async function planImport(text: string, state: State) {
+export async function planImport(text: string, state: State): Promise<ImportPlan> {
   const settings = state.settings;
   const preview = await parseImport(text, settings.timezone);
   const alreadyImported = state.imports.includes(preview.batchId);
@@ -548,15 +581,20 @@ export async function planImport(text: string, state: State) {
     );
   // The UI shows one-time deadlines in the configured display zone. Resolve a
   // floating device zone only once, even for a large migration.
-  const local = resolveTimezone('local');
+  const clock = {
+    timezone: settings.timezone,
+    localZone: resolveTimezone('local'),
+    morning: settings.morning,
+    evening: settings.evening,
+  };
   const clocks = new Set<string>();
   for (const { recurrence } of preview.jobs) {
     const zone = recurrence?.timezone ?? settings.timezone;
     clocks.add(
       JSON.stringify([
         zone,
-        zone === 'local' ? local : zone,
-        recurrence?.timeSource && settings[recurrence.timeSource],
+        importDisplayZone(recurrence, clock),
+        recurrence?.timeSource && clock[recurrence.timeSource],
       ]),
     );
   }
@@ -571,5 +609,5 @@ export async function planImport(text: string, state: State) {
   const planId = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join(
     '',
   );
-  return { ...preview, conflicts, planId };
+  return { ...preview, conflicts, planId, clock };
 }

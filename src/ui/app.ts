@@ -1,7 +1,7 @@
 import { archiveHeader } from '../core/archive-stream';
 import { archivePort, recoveryPort, saveArchiveFile } from '../platform/archive-port';
 import { datasetGeneration, jobVersion, reviewedView } from '../core/view-command';
-import { recurrenceKey } from '../core/model';
+import { importDisplayZone, recurrenceKey } from '../core/model';
 import { sendCommand } from '../platform/command-port';
 import {
   ARCHIVE_FILE_LIMIT,
@@ -14,7 +14,7 @@ import type {
   Command,
   CustomSchedule,
   ShortcutId,
-  ImportPreview,
+  ImportPlan,
   LastSchedule,
   Job,
   Member,
@@ -28,7 +28,7 @@ import type {
 import {
   nextOccurrence,
   chosenWake,
-  withinCutoff,
+  validateEditedDeadline,
   presetTime,
   repeatWakeAt,
   resolveCustomSchedule,
@@ -71,6 +71,7 @@ function reloadAfterRestore() {
   location.reload();
 }
 let state: State;
+let updateCaptureFeedback: ((snapshot: State) => void) | undefined;
 let section = location.hash.slice(1) || 'pending';
 let editorOpen = false;
 let settingsDirty = false;
@@ -239,7 +240,10 @@ async function send(
       for (const id of selected.keys()) if (!valid.has(id)) selected.delete(id);
     }
     state = response.state;
-    if (popup) updateRecoveryLink();
+    if (popup) {
+      updateRecoveryLink();
+      updateCaptureFeedback?.(state);
+    }
     applyTheme();
   }
   return response;
@@ -258,7 +262,11 @@ function localValue(ms: number, zone: string): string {
     .toString()
     .slice(0, 16);
 }
-function recurrenceLabel(rule?: Recurrence, includeTimezone = true): string {
+function recurrenceLabel(
+  rule?: Recurrence,
+  includeTimezone = true,
+  clock: Pick<Settings, 'morning' | 'evening'> = state.settings,
+): string {
   if (!rule) return 'One time';
   const zone = includeTimezone
     ? ` · ${formatTimezone(Date.now(), rule.timezone, undefined, true)}`
@@ -274,9 +282,7 @@ function recurrenceLabel(rule?: Recurrence, includeTimezone = true): string {
           : rule.frequency === 'interval'
             ? `every ${rule.intervalDays} days`
             : 'Daily';
-  const time = rule.timeSource
-    ? `${rule.timeSource} (${state.settings[rule.timeSource]})`
-    : rule.time;
+  const time = rule.timeSource ? `${rule.timeSource} (${clock[rule.timeSource]})` : rule.time;
   return `${rule.frequency === 'daily' || rule.frequency === 'interval' ? '' : rule.frequency + ' · '}${day} at ${time}${zone}`;
 }
 async function refresh(force = false): Promise<void> {
@@ -565,18 +571,9 @@ function scheduleForm(
       if (!clock.validity.valid) throw new Error(clock.validationMessage);
       wakeAt = chosenWake(wallTime(), zone.value, now);
     }
-    if (
-      initial &&
-      recurrence &&
-      (initial.wakeAt !== wakeAt ||
-        initial.recurrence?.until !== recurrence.until ||
-        initial.recurrence?.untilInstant !== recurrence.untilInstant ||
-        initial.recurrence?.timezone !== recurrence.timezone) &&
-      !withinCutoff(recurrence, wakeAt)
-    )
-      throw new Error('The next wake must be on or before the schedule’s end.');
     const explicit = !recurrence || initial;
     const changed = !initial || wallTime() !== originalWhen || zone.value !== originalZone;
+    if (initial) validateEditedDeadline(initial, recurrence, wakeAt, state.settings, changed);
     return {
       wakeAt,
       recurrence,
@@ -895,16 +892,52 @@ async function renderPopup(): Promise<void> {
       result.data && typeof result.data === 'object'
         ? (result.data as Record<string, unknown>)
         : {};
-    const capturedIds = Array.isArray(data.ids) ? data.ids : [];
-    if (state.jobs.some((j) => capturedIds.includes(j.id) && j.status === 'recovery'))
-      feedback(
-        'Saved, but some original tabs could not be closed safely. Open Recovery to review this capture.',
-        true,
-      );
-    else
-      feedback(
-        `${repeated ? 'Last schedule applied. ' : ''}Saved for ${wakeOnStartup ? 'the next browser startup' : formatTime(wakeAt)}.${typeof data.excluded === 'number' && data.excluded ? ` ${data.excluded} ineligible tabs were left open.` : ''}`,
-      );
+    const ids = new Set(Array.isArray(data.ids) ? data.ids : []);
+    const accepted = datasetGeneration(result.state);
+    const excluded =
+      typeof data.excluded === 'number' && data.excluded
+        ? ` ${data.excluded} ineligible tabs were left open.`
+        : '';
+    const showOutcome = (snapshot: State) => {
+      updateCaptureFeedback = undefined;
+      if (datasetGeneration(snapshot) !== accepted) {
+        feedback('Saved data was replaced. Check Scheduled tabs for the current schedules.', true);
+        return;
+      }
+      const jobs = snapshot.jobs.filter((job) => ids.has(job.id));
+      if (jobs.some((job) => job.status === 'recovery')) {
+        feedback(
+          'Saved, but some original tabs could not be closed safely. Open Recovery to review this capture.' +
+            excluded,
+          true,
+        );
+      } else if (jobs.some((job) => job.status === 'capturing')) {
+        updateCaptureFeedback = showOutcome;
+        feedback(
+          'Snooze recorded. Capture is pending. Check Recovery for the status of the original tabs.' +
+            excluded,
+        );
+      } else if (
+        !ids.size ||
+        jobs.length !== ids.size ||
+        jobs.some(
+          (job) =>
+            job.status !== 'scheduled' ||
+            Boolean(job.wakeOnStartup) !== wakeOnStartup ||
+            (!wakeOnStartup && job.wakeAt !== wakeAt),
+        )
+      ) {
+        feedback(
+          'This capture was recorded. Check Scheduled tabs and History for its current status.' +
+            excluded,
+        );
+      } else {
+        feedback(
+          `${repeated ? 'Last schedule applied. ' : ''}Saved for ${wakeOnStartup ? 'the next browser startup' : formatTime(wakeAt)}.${excluded}`,
+        );
+      }
+    };
+    showOutcome(result.state ?? state);
     main.querySelectorAll<HTMLButtonElement>('.preset, .capture-submit').forEach((b) => {
       b.disabled = true;
     });
@@ -2221,9 +2254,10 @@ function renderData(content: HTMLElement): void {
   text.placeholder = 'Or paste an exported JSON file here';
   text.spellcheck = false;
   const previewArea = group('stack');
+  let reviewedGrouping = state.settings.groupMatchingSchedules;
   const groupImported = checkbox(
     'Group matching schedules in the list after import',
-    Boolean(state.settings.groupMatchingSchedules),
+    Boolean(reviewedGrouping),
   );
   const importGroupingHelp = node(
     'p',
@@ -2302,8 +2336,13 @@ function renderData(content: HTMLElement): void {
       const approvedText = text.value;
       const r = await send({ type: 'preview-import', text: approvedText });
       if (version !== draftVersion || approvedText !== text.value || !form.isConnected) return;
-      const data = r.data as ImportPreview;
-      if (!data || !Array.isArray(data.jobs) || !Array.isArray(data.quarantine))
+      const data = r.data as ImportPlan;
+      if (
+        !data?.clock ||
+        !data.planId ||
+        !Array.isArray(data.jobs) ||
+        !Array.isArray(data.quarantine)
+      )
         throw new Error('The import preview was invalid. Nothing was imported.');
       previewArea.replaceChildren(
         node(
@@ -2353,7 +2392,7 @@ function renderData(content: HTMLElement): void {
         list.replaceChildren();
         for (const jobs of groups.slice(0, 10)) {
           const job = jobs[0];
-          const schedule = `${formatTime(job.wakeAt, job.recurrence?.timezone)}${job.recurrence ? ` · ${recurrenceLabel(job.recurrence, false)}` : ''}`;
+          const schedule = `${formatTime(job.wakeAt, importDisplayZone(job.recurrence, data.clock))}${job.recurrence ? ` · ${recurrenceLabel(job.recurrence, false, data.clock)}` : ''}`;
           const item = node('li');
           if (jobs.length > 1) {
             const details = node('details');
@@ -2412,6 +2451,7 @@ function renderData(content: HTMLElement): void {
           async () => {
             if (version !== draftVersion || approvedText !== text.value)
               throw new Error('The import changed. Preview it again first.');
+            const requestedGrouping = groupImported.input.checked;
             const imported = await send({
               type: 'import',
               text: approvedText,
@@ -2425,17 +2465,25 @@ function renderData(content: HTMLElement): void {
               imported.data.duplicate,
             );
             let groupingWarning = '';
-            if (groupImported.input.checked !== Boolean(state.settings.groupMatchingSchedules)) {
+            if (
+              requestedGrouping !== Boolean(reviewedGrouping) &&
+              requestedGrouping !== Boolean(state.settings.groupMatchingSchedules)
+            ) {
               try {
                 await send({
                   type: 'settings',
-                  patch: { groupMatchingSchedules: groupImported.input.checked },
+                  patch: { groupMatchingSchedules: requestedGrouping },
+                  expectedSettings: { groupMatchingSchedules: reviewedGrouping ?? null },
                 });
               } catch {
                 groupingWarning =
                   ' The import is saved, but the display preference could not be saved. Set it in Scheduled tabs.';
               }
             }
+            // The same form can be used again. Start its next comparison from the saved preference.
+            reviewedGrouping = state.settings.groupMatchingSchedules;
+            if (groupImported.input.checked === requestedGrouping)
+              groupImported.input.checked = Boolean(reviewedGrouping);
             feedback(
               (alreadyImported
                 ? 'This exact file was already imported. No extra snoozes were added.'

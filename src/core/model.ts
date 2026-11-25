@@ -68,7 +68,7 @@ export type Job = {
   kind: 'tab' | 'window';
   members: Member[];
   wakeAt: number;
-  deadlineBasis?: { date: string; time: string; zone: string };
+  deadlineBasis?: { date: string; time: string; zone: string; fixed?: true };
   createdAt: number;
   updatedAt: number;
   status: 'capturing' | 'scheduled' | 'paused' | 'restoring' | 'recovery';
@@ -82,7 +82,7 @@ export type Job = {
     notice?: RecoveryNotice;
     session: string;
     windowId?: number;
-    sources: { id: number; url: string; closed: boolean }[];
+    sources: { id: number; url: string; closed: boolean; closeAttempt?: string }[];
   };
   error?: string;
   provenance?: unknown;
@@ -177,11 +177,14 @@ export type State = {
   settings: Settings;
   imports: string[];
   requests: Record<string, string[]>;
+  captureExclusions?: Record<string, number>;
   quarantine: { source: string; raw: unknown; reason: string }[];
   lastSnooze?: LastSchedule;
   cleanup?: CleanupEntry[];
   browserStartup?: string;
   deadlineVersion?: 1;
+  // Keep the version understood by earlier archive readers while marking the expanded migration.
+  deadlineBasisVersion?: 2;
 };
 export const defaultSettings = (): Settings => ({
   popupShortcuts: [...defaultPopupShortcuts],
@@ -210,6 +213,7 @@ export const defaultSettings = (): Settings => ({
 export const emptyState = (): State => ({
   schema: 1,
   deadlineVersion: 1,
+  deadlineBasisVersion: 2,
   revision: 0,
   jobs: [],
   history: [],
@@ -338,6 +342,21 @@ export type ImportPreview = {
   warnings: string[];
   conflicts?: ImportConflict[];
 };
+
+export type ImportClock = Pick<Settings, 'morning' | 'evening' | 'timezone'> & {
+  localZone: string;
+};
+
+export type ImportPlan = ImportPreview & {
+  clock: ImportClock;
+  conflicts: ImportConflict[];
+  planId: string;
+};
+
+export function importDisplayZone(rule: Recurrence | undefined, clock: ImportClock): string {
+  const zone = rule?.timezone ?? clock.timezone;
+  return zone === 'local' ? clock.localZone : zone;
+}
 
 export function recurrenceKey(rule: Recurrence | undefined): unknown {
   if (!rule) return null;
