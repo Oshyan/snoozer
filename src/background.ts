@@ -1,5 +1,5 @@
-import { readStreamedArchive } from './core/archive-stream';
-import { archivePort, serveArchive } from './platform/archive-port';
+import { readStreamedArchive, archiveParts, recoveryParts } from './core/archive-stream';
+import { archivePort, recoveryPort, serveArchive } from './platform/archive-port';
 import { commandPort, serveCommand } from './platform/command-port';
 import { Engine } from './core/engine';
 import {
@@ -12,7 +12,8 @@ import { presetTime, calendarDayBounds } from './core/recurrence';
 import { Database } from './platform/store';
 import { ChromeBrowser } from './platform/browser';
 import { updateToolbarTooltip } from './ui/command-tooltip';
-const engine = new Engine(new Database(), new ChromeBrowser(() => scheduleNavigationCheck()));
+const database = new Database();
+const engine = new Engine(database, new ChromeBrowser(() => scheduleNavigationCheck()));
 let broadcastRevision = -1;
 let broadcastGeneration: string | undefined;
 const signal = async () => {
@@ -115,20 +116,26 @@ async function handleCommand(command: Command) {
 }
 chrome.runtime.onConnect.addListener((port) => {
   if (
-    (port.name !== commandPort && port.name !== archivePort) ||
+    (port.name !== commandPort && port.name !== archivePort && port.name !== recoveryPort) ||
     port.sender?.id !== chrome.runtime.id ||
     !port.sender.url?.startsWith(chrome.runtime.getURL(''))
   ) {
     port.disconnect();
     return;
   }
-  if (port.name === archivePort) {
-    serveArchive(port, async () => {
-      const result = await engine.dispatch({ type: 'state' });
-      if (!result.ok) throw new Error(result.error);
-      if (!result.state) throw new Error('Snoozer could not read its saved state.');
-      return result.state;
-    });
+  if (port.name === recoveryPort) {
+    serveArchive(port, () => database.raw(), recoveryParts);
+  } else if (port.name === archivePort) {
+    serveArchive(
+      port,
+      async () => {
+        const result = await engine.dispatch({ type: 'state' });
+        if (!result.ok) throw new Error(result.error);
+        if (!result.state) throw new Error('Snoozer could not read its saved state.');
+        return result.state;
+      },
+      archiveParts,
+    );
   } else serveCommand(port, handleCommand);
 });
 chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
@@ -268,7 +275,12 @@ chrome.commands.onCommand.addListener((command, tab) => {
   else void chrome.action.openPopup();
 });
 chrome.notifications.onClicked.addListener(
-  () => void chrome.tabs.create({ url: chrome.runtime.getURL('dashboard.html') }),
+  (id) =>
+    void chrome.tabs.create({
+      url: chrome.runtime.getURL(
+        id.startsWith('recovery:') ? 'dashboard.html#recovery' : 'dashboard.html',
+      ),
+    }),
 );
 void chrome.commands.getAll().then(updateToolbarTooltip);
 reconcile();

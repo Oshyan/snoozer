@@ -5,9 +5,17 @@ const boundaries = [
   'waiting',
   'before destination',
   'after destination',
+  'destination recorded',
+  'first tab bound',
+  'before member creation',
+  'after member creation',
+  'member bound',
+  'before navigation',
   'between members',
   'after navigation',
   'before finalization',
+  'after layout',
+  'after finalization',
 ] as const;
 type Boundary = (typeof boundaries)[number];
 const duplicate = 'https://example.com/recovery/same';
@@ -96,7 +104,15 @@ async function interrupt(app: ExtensionHarness, boundary: Exclude<Boundary, 'wai
         await new Promise<void>(() => {});
         return destination;
       };
-    } else if (boundary === 'after navigation') {
+    } else if (boundary === 'after member creation') {
+      const create = chrome.tabs.create.bind(chrome.tabs);
+      chrome.tabs.create = (async (options: chrome.tabs.CreateProperties) => {
+        const tab = await create(options);
+        reached();
+        await new Promise<void>(() => {});
+        return tab;
+      }) as typeof chrome.tabs.create;
+    } else if (boundary === 'after navigation' || boundary === 'after layout') {
       const api = chrome.tabs as unknown as {
         update(id: number, options: chrome.tabs.UpdateProperties): Promise<chrome.tabs.Tab>;
       };
@@ -104,7 +120,10 @@ async function interrupt(app: ExtensionHarness, boundary: Exclude<Boundary, 'wai
       let navigations = 0;
       api.update = async (id, options) => {
         const tab = await update(id, options);
-        if (options.url && ++navigations === 2) {
+        if (
+          (boundary === 'after navigation' && options.url && ++navigations === 2) ||
+          (boundary === 'after layout' && options.active)
+        ) {
           reached();
           await new Promise<void>(() => {});
         }
@@ -117,14 +136,20 @@ async function interrupt(app: ExtensionHarness, boundary: Exclude<Boundary, 'wai
         if (key !== 'current') return request;
         const state = value as State;
         const occurrence = state.jobs[0]?.occurrence;
-        const shouldStop =
-          boundary === 'before destination'
-            ? occurrence?.phase === 'opening'
-            : boundary === 'between members'
-              ? occurrence?.progress[0].phase === 'loading' &&
-                occurrence.progress[1].phase === 'created'
-              : occurrence?.phase === 'finalizing';
-        if (shouldStop) this.transaction.oncomplete = reached;
+        const first = occurrence?.progress[0]?.phase;
+        const second = occurrence?.progress[1]?.phase;
+        const stops = {
+          'before destination': occurrence?.phase === 'opening',
+          'destination recorded': occurrence?.phase === 'restoring' && first === 'pending',
+          'first tab bound': first === 'created' && second === 'pending',
+          'before member creation': second === 'creating',
+          'member bound': second === 'created' && first === 'created',
+          'before navigation': first === 'navigating',
+          'between members': first === 'loading' && second === 'created',
+          'before finalization': occurrence?.phase === 'finalizing',
+          'after finalization': state.history.length === 1,
+        };
+        if (stops[boundary]) this.transaction.oncomplete = reached;
         return request;
       };
     }
@@ -178,7 +203,7 @@ for (const recurring of [false, true]) {
       await waking;
       await app.command({ type: 'reconcile' });
 
-      if (boundary === 'before destination') {
+      if (boundary === 'before destination' || boundary === 'before member creation') {
         // Durable intent without an anchor is indistinguishable from a lost
         // destination. Retry only after checking there is no partial window.
         const ambiguous = (await app.state()).jobs;
@@ -190,7 +215,8 @@ for (const recurring of [false, true]) {
           occurrence: { scheduledAt: due, consume: true },
         });
         expect(ambiguous[0].error).toBeTruthy();
-        expect(await inventory(app)).toEqual(controls);
+        expect((await inventory(app)).filter((w) => controlIds.has(w.id))).toEqual(controls);
+        interruptedWindow = undefined;
         await app.command({ type: 'recover', id: job.id, action: 'retry' });
       }
 

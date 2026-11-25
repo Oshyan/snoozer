@@ -1,5 +1,5 @@
 import { archiveHeader } from '../core/archive-stream';
-import { archivePort, receiveArchive } from '../platform/archive-port';
+import { archivePort, recoveryPort, saveArchiveFile } from '../platform/archive-port';
 import { datasetGeneration, jobVersion, reviewedView } from '../core/view-command';
 import { recurrenceKey } from '../core/model';
 import { sendCommand } from '../platform/command-port';
@@ -180,6 +180,7 @@ async function run(action: () => void | Promise<void>, b?: HTMLButtonElement): P
     }
   }
 }
+class DamagedSavedData extends Error {}
 type ReviewedCommand = Command & { reviewed: ReviewedView };
 type ReadCommand = Extract<Command, { type: 'state' | 'backups' | 'export' | 'preview-import' }>;
 async function send(
@@ -213,7 +214,7 @@ async function send(
     );
   if (!response.ok) {
     if (wakeKey && response.staleView) pendingWakeRequests.delete(wakeKey);
-    throw new Error(response.error);
+    throw response.damagedState ? new DamagedSavedData(response.error) : new Error(response.error);
   }
   if (!['state', 'export', 'backups', 'preview-import'].includes(command.type)) {
     maintenanceWarning = response.warning || '';
@@ -238,6 +239,7 @@ async function send(
       for (const id of selected.keys()) if (!valid.has(id)) selected.delete(id);
     }
     state = response.state;
+    if (popup) updateRecoveryLink();
     applyTheme();
   }
   return response;
@@ -750,6 +752,13 @@ async function popupTarget(): Promise<chrome.tabs.Tab | undefined> {
   return target;
 }
 
+function updateRecoveryLink() {
+  const link = document.querySelector<HTMLAnchorElement>('[data-recovery-link]');
+  if (!link) return;
+  const count = state.jobs.filter(needsRecovery).length;
+  link.hidden = !count;
+  link.textContent = 'Review interrupted snoozes (' + count + ')';
+}
 async function renderPopup(): Promise<void> {
   const { send } = viewCommands(state);
   const [active, commands] = await Promise.all([popupTarget(), chrome.commands.getAll()]);
@@ -802,6 +811,12 @@ async function renderPopup(): Promise<void> {
   keyToggle.setAttribute('aria-expanded', 'false');
   const actions = group('popup-links', keyToggle, settingsLink, manage);
   main.append(group('header', node('h1', 'Snoozer', 'wordmark'), actions), keyPanel);
+  const recoveryLink = node('a', '', 'button small');
+  recoveryLink.dataset.recoveryLink = '';
+  recoveryLink.href = chrome.runtime.getURL('dashboard.html#recovery');
+  recoveryLink.target = '_blank';
+  recoveryLink.rel = 'noopener';
+  main.append(recoveryLink);
   const context = node('p', active?.title ?? '', 'tab-context');
   context.title = context.textContent ?? '';
   context.setAttribute('aria-label', 'Tab title: ' + context.title);
@@ -1231,15 +1246,9 @@ async function renderPopup(): Promise<void> {
   });
   calendar.element.append(quickDates);
   main.append(group('snooze-layout', quick, group('date-column', calendar.element, custom)), panel);
-  const recovery = state.jobs.filter(needsRecovery).length;
-  if (recovery) {
-    const link = node('a', `${recovery} need recovery`);
-    link.href = chrome.runtime.getURL('dashboard.html#recovery');
-    link.target = '_blank';
-    main.append(link);
-  }
   main.append(footer);
   root.replaceChildren(main);
+  updateRecoveryLink();
 }
 
 function renderDashboard(): void {
@@ -1843,6 +1852,41 @@ function editJob(job: Job, content: HTMLElement, view: State): void {
   title.focus();
 }
 
+function recoveryMemberList(job: Job): HTMLElement {
+  const list = node('ol', '', 'members recovery-members');
+  const firstUnclosed = job.capture?.sources.findIndex((source) => !source.closed);
+  const openingLabels: Record<NonNullable<Job['occurrence']>['progress'][number]['phase'], string> =
+    {
+      pending: 'Not opened yet',
+      creating: 'Not opened yet',
+      created: 'Not opened yet',
+      navigating: 'May have opened',
+      loading: 'Waiting for Chrome to confirm',
+      done: 'Opened',
+    };
+  for (const [i, member] of job.members.entries()) {
+    const progress = job.occurrence?.progress[i];
+    const source = job.capture?.sources[i];
+    const outcome = source
+      ? source.closed
+        ? 'Original tab closed'
+        : i === firstUnclosed
+          ? 'May still be open'
+          : 'Snoozer hasn’t tried to close it'
+      : progress
+        ? openingLabels[progress.phase]
+        : 'Status unknown';
+    const row = node('li');
+    row.append(
+      node('b', member.title || member.url),
+      node('strong', outcome),
+      node('span', member.url),
+    );
+    list.append(row);
+  }
+  return list;
+}
+
 function recoveryEditor(job: Job, content: HTMLElement, view: State): void {
   const { send } = viewCommands(view);
   const form = openEditor(content, 'Review interrupted snooze');
@@ -1853,25 +1897,34 @@ function recoveryEditor(job: Job, content: HTMLElement, view: State): void {
       job.error || 'This snooze stopped before Snoozer could confirm the outcome.',
       'notice',
     ),
-    memberList(job),
+    recoveryMemberList(job),
   );
+  const capture = Boolean(job.capture);
   const choices = select(
-    [
-      ['resume', 'Continue known progress'],
-      ['complete', 'These tabs are already open'],
-      ['retry', 'Start a new restoration'],
-    ],
+    capture
+      ? [
+          ['resume', 'Finish snoozing these tabs'],
+          ['complete', 'Leave my tabs as they are and pause this snooze'],
+        ]
+      : [
+          ['resume', 'Finish opening the tabs'],
+          ['complete', 'These tabs are already open'],
+          ['retry', 'Reopen all saved tabs'],
+        ],
     'resume',
   );
   const explanation = node('p', '', 'hint');
   const ack = checkbox('I checked the browser windows and understand this choice.');
-  const explain = (): void => {
-    explanation.textContent =
-      choices.value === 'resume'
-        ? 'Continue using recorded progress. If the destination cannot be identified safely, Snoozer will keep this job in recovery.'
+  const explain = () => {
+    explanation.textContent = capture
+      ? choices.value === 'resume'
+        ? 'Close the remaining original tabs that Snoozer can identify and keep their wake time.'
+        : 'Leave your browser as it is. This snooze will stay paused until you activate it in Scheduled tabs.'
+      : choices.value === 'resume'
+        ? 'Continue from the last confirmed step. Pages already confirmed as opened will be left alone.'
         : choices.value === 'complete'
-          ? 'Mark this occurrence as complete without opening any tabs. Only choose this after checking that all tabs are already open.'
-          : 'Open the saved template again. This can duplicate tabs that were already restored. Use this only when a fresh copy is intended.';
+          ? 'Finish this wake without opening any pages. Choose this if all the pages you wanted have already opened.'
+          : 'Open the entire saved set again. This can create a second copy of pages that already opened.';
   };
   choices.addEventListener('change', explain);
   explain();
@@ -1891,7 +1944,13 @@ function recoveryEditor(job: Job, content: HTMLElement, view: State): void {
       });
       editorOpen = false;
       renderDashboard();
-      feedback('Recovery choice saved. Check the job status for its outcome.');
+      const current = state.jobs.find((item) => item.id === job.id);
+      if (current?.status === 'recovery')
+        feedback(current.error || 'Some tabs still need your help.', true);
+      else if (capture && choices.value === 'complete')
+        feedback('Snooze paused. Activate it in Scheduled tabs when you want it to wake.');
+      else if (current?.status === 'restoring') feedback('Chrome is opening the remaining tabs.');
+      else feedback(capture ? 'Snooze saved.' : 'Recovery finished.');
     }, submit);
   });
 }
@@ -1965,13 +2024,17 @@ function renderHistory(content: HTMLElement, view = state): void {
           when.addEventListener('input', validate);
           form.append(warning, save);
           validate();
+          const submissions = new Map<number, string>();
           form.addEventListener('submit', (e) => {
             e.preventDefault();
             const at = validate();
             if (at === undefined) return;
             void run(async () => {
+              const requestId = submissions.get(at) ?? crypto.randomUUID();
+              submissions.set(at, requestId);
               await send({
                 type: 'resnooze',
+                requestId,
                 id: entry.id,
                 wakeAt: at,
                 wallChoice: { value: when.value, zone: view.settings.timezone },
@@ -2002,17 +2065,6 @@ function renderHistory(content: HTMLElement, view = state): void {
       ),
     );
   content.append(list);
-}
-
-function download(data: unknown, name: string): void {
-  const blob =
-    data instanceof Blob ? data : new Blob([JSON.stringify(data)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = node('a');
-  a.href = url;
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function archiveFileForm(view: State | undefined): HTMLFormElement {
@@ -2079,9 +2131,13 @@ function renderData(content: HTMLElement): void {
       button(
         'Export everything',
         async () => {
-          const file = await receiveArchive(chrome.runtime.connect({ name: archivePort }));
-          download(file, `snoozer-${new Date().toLocaleDateString('en-CA')}.json`);
-          feedback('Export prepared. Keep it somewhere separate from this browser profile.');
+          if (
+            await saveArchiveFile(
+              archivePort,
+              `snoozer-${new Date().toLocaleDateString('en-CA')}.json`,
+            )
+          )
+            feedback('Backup file saved. Keep it somewhere separate from this browser profile.');
         },
         'primary',
       ),
@@ -2530,7 +2586,7 @@ function renderSettings(content: HTMLElement): void {
     ],
     s.theme,
   );
-  const notifications = checkbox('Show a notification when snoozes wake', s.notifications),
+  const notifications = checkbox('Notify me when snoozes wake or need recovery', s.notifications),
     sound = checkbox('Play a short sound after restoration', s.sound);
   form.append(
     label('Morning', morning),
@@ -2647,7 +2703,14 @@ async function start(): Promise<void> {
   try {
     await send({ type: 'state' });
   } catch (error) {
-    renderStartupRecovery(error);
+    if (error instanceof DamagedSavedData) renderStartupRecovery(error);
+    else {
+      root.replaceChildren(
+        node('h1', 'Could not load your snoozes'),
+        node('p', error instanceof Error ? error.message : 'Please try again.'),
+        button('Try loading again', () => location.reload()),
+      );
+    }
     return;
   }
   if (popup) {
@@ -2696,9 +2759,8 @@ function renderStartupRecovery(error: unknown): void {
       button(
         'Export recovery data',
         async () => {
-          const r = await send({ type: 'export' });
-          download(r.data, 'snoozer-recovery.json');
-          feedback('Raw recovery data exported. Keep this file before restoring a snapshot.');
+          if (await saveArchiveFile(recoveryPort, 'snoozer-recovery.json'))
+            feedback('Recovery file saved. Keep this file before restoring a snapshot.');
         },
         'primary',
       ),

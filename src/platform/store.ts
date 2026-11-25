@@ -1,12 +1,13 @@
-import { snapshotToken } from '../core/view-command';
-import { emptyState, type State } from '../core/model';
+import { datasetGeneration, snapshotToken, StaleViewError } from '../core/view-command';
+import { emptyState, type ReviewedView, type State } from '../core/model';
 import { validateState } from '../core/validation';
 import { pauseRestoredState } from '../core/migration';
+export class DamagedStateError extends Error {}
 export interface Store {
   load(): Promise<State>;
-  save(state: State, forceBackup?: boolean): Promise<void>;
+  save(state: State, forceBackup?: boolean, reviewed?: ReviewedView): Promise<void>;
   backups(): Promise<{ at: number; state: State }[]>;
-  restore(index: number, token?: string): Promise<State>;
+  restore(index: number, token?: string, reviewed?: ReviewedView): Promise<State>;
   raw?(): Promise<unknown>;
 }
 const request = <T>(r: IDBRequest<T>): Promise<T> =>
@@ -63,7 +64,9 @@ export class Database implements Store {
         (await this.read('backups')) !== undefined ||
         (await this.read('corrupt-primary')) !== undefined
       )
-        throw new Error('Primary data is missing. Recovery snapshots have been preserved.');
+        throw new DamagedStateError(
+          'Primary data is missing. Recovery snapshots have been preserved.',
+        );
       return emptyState();
     }
     try {
@@ -77,13 +80,17 @@ export class Database implements Store {
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error ?? new Error('Storage write aborted'));
+      }).catch(() => {
+        throw new DamagedStateError(
+          'Your saved data needs review. Snoozer could not make a local recovery copy. Export the original data before restoring a backup.',
+        );
       });
-      throw new Error(
+      throw new DamagedStateError(
         'Saved data needs recovery. The original has been preserved. Export a backup or restore one explicitly from Recovery.',
       );
     }
   }
-  async save(state: State, forceBackup = false): Promise<void> {
+  async save(state: State, forceBackup = false, reviewed?: ReviewedView): Promise<void> {
     validateState(state);
     const db = await this.open();
     await new Promise<void>((resolve, reject) => {
@@ -98,25 +105,54 @@ export class Database implements Store {
           records.put({ at: Date.now(), raw: previous }, 'corrupt-primary');
           previous = undefined;
         }
-        if (previous) records.put({ at: Date.now(), state: previous }, 'previous');
-        const backup = records.get('backups');
-        backup.onsuccess = () => {
-          const backupRaw = backup.result;
-          const list = (Array.isArray(backupRaw) ? backupRaw : []) as {
-            at: number;
-            state: State;
-          }[];
-          if (backupRaw !== undefined && !Array.isArray(backupRaw))
-            records.put(backupRaw, 'corrupt-backups');
-          if (
-            previous &&
-            (forceBackup || !list.length || Date.now() - (list[0]?.at ?? 0) > 60_000)
-          ) {
-            list.unshift({ at: Date.now(), state: previous });
-            records.put(list.slice(0, 5), 'backups');
+        const write = (observed: State | undefined) => {
+          if (reviewed) {
+            // Compare inside the transaction that will replace the primary.
+            if (
+              datasetGeneration(observed) !== reviewed.generation ||
+              (observed && observed.revision !== reviewed.revision)
+            ) {
+              tx.abort();
+              reject(
+                new StaleViewError(
+                  'Your saved data changed. Reopen the backup view before replacing it.',
+                ),
+              );
+              return;
+            }
           }
-          records.put(structuredClone(state), 'current');
+          if (previous) records.put({ at: Date.now(), state: previous }, 'previous');
+          const backup = records.get('backups');
+          backup.onsuccess = () => {
+            const backupRaw = backup.result;
+            const list = (Array.isArray(backupRaw) ? backupRaw : []) as {
+              at: number;
+              state: State;
+            }[];
+            if (backupRaw !== undefined && !Array.isArray(backupRaw))
+              records.put(backupRaw, 'corrupt-backups');
+            if (
+              previous &&
+              (forceBackup || !list.length || Date.now() - (list[0]?.at ?? 0) > 60_000)
+            ) {
+              list.unshift({ at: Date.now(), state: previous });
+              records.put(list.slice(0, 5), 'backups');
+            }
+            records.put(state, 'current');
+          };
         };
+        if (reviewed && current.result === undefined) {
+          // A brand-new database and a missing primary have different consent.
+          const keys = records.getAllKeys();
+          keys.onsuccess = () =>
+            write(
+              keys.result.some((key) =>
+                ['previous', 'backups', 'corrupt-primary'].includes(String(key)),
+              )
+                ? undefined
+                : emptyState(),
+            );
+        } else write(previous);
       };
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error ?? new Error('Storage write failed'));
@@ -124,13 +160,14 @@ export class Database implements Store {
     });
   }
   async raw() {
-    return {
-      primary: await this.read('current'),
-      quarantined: await this.read('corrupt-primary'),
-      quarantinedBackups: await this.read('corrupt-backups'),
-      previous: await this.read('previous'),
-      backups: await this.read('backups'),
-    };
+    // One read transaction gives every part the same snapshot.
+    const records = (await this.open()).transaction('records', 'readonly').objectStore('records');
+    const [primary, quarantined, quarantinedBackups, previous, backups] = await Promise.all(
+      ['current', 'corrupt-primary', 'corrupt-backups', 'previous', 'backups'].map((key) =>
+        request(records.get(key)),
+      ),
+    );
+    return { primary, quarantined, quarantinedBackups, previous, backups };
   }
   async backups() {
     const raw = await this.read('backups');
@@ -153,7 +190,7 @@ export class Database implements Store {
       }
     });
   }
-  async restore(index: number, token?: string) {
+  async restore(index: number, token?: string, reviewed?: ReviewedView) {
     const snapshots = await this.backups();
     const backup = snapshots[index];
     if (!backup) throw new Error('Backup not found');
@@ -162,7 +199,7 @@ export class Database implements Store {
     validateState(backup.state);
     const next = pauseRestoredState(backup.state);
     next.revision++;
-    await this.save(next, true);
+    await this.save(next, true, reviewed);
     return next;
   }
 }

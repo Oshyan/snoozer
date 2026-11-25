@@ -90,6 +90,31 @@ export class ExtensionHarness {
     await this.command({ type: 'settings', patch: { notifications: false, sound: false } });
   }
 
+  // Use a real Chrome file in the disposable profile, substituting only the
+  // operating system's Save As dialog. Stream its disk-backed File to Playwright.
+  async saveBackupFile(button: string, success: string) {
+    await this.page.evaluate(() => {
+      if (typeof window.showSaveFilePicker !== 'function') throw new Error('Save As unavailable');
+      window.showSaveFilePicker = async () =>
+        (await navigator.storage.getDirectory()).getFileHandle('saved-fixture.json', {
+          create: true,
+        });
+    });
+    await this.page.getByRole('button', { name: button, exact: true }).click();
+    await expect(this.page.getByRole('status')).toContainText(success, { timeout: 120000 });
+    const download = this.page.waitForEvent('download');
+    await this.page.evaluate(async () => {
+      const handle = await (
+        await navigator.storage.getDirectory()
+      ).getFileHandle('saved-fixture.json');
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(await handle.getFile());
+      link.download = 'saved-fixture.json';
+      link.click();
+    });
+    return (await (await download).path())!;
+  }
+
   async worker(): Promise<Worker> {
     return (
       this.context.serviceWorkers().find((worker) => worker.url().endsWith('/background.js')) ??

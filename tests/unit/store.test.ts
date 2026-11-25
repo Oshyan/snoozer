@@ -1,7 +1,7 @@
 import { snapshotToken } from '../../src/core/view-command';
 import { beforeEach, describe, it, expect, vi } from 'vitest';
 import { IDBFactory, IDBObjectStore } from 'fake-indexeddb';
-import { Database } from '../../src/platform/store';
+import { Database, DamagedStateError } from '../../src/platform/store';
 import { emptyState, type Job } from '../../src/core/model';
 const job = (): Job => ({
   id: 'job',
@@ -221,4 +221,52 @@ it('snapshot selection includes the dataset generation when both clock and revis
   expect(restored.generation).toBeTruthy();
   expect(restored.generation).not.toBe(second.generation);
   expect((await db.load()).generation).toBe(restored.generation);
+});
+
+it('checks replacement consent inside the writing transaction', async () => {
+  const db = new Database();
+  const healthy = {
+    ...emptyState(),
+    generation: 'original-generation',
+    revision: 2,
+    jobs: [job()],
+  };
+  await db.save(healthy);
+  for (const reviewed of [
+    { generation: null },
+    { generation: 'original-generation', revision: 1 },
+  ]) {
+    await expect(db.save(emptyState(), true, reviewed)).rejects.toThrow(/changed/);
+    expect(await db.load()).toEqual(healthy);
+  }
+});
+
+it('distinguishes a new database from a missing primary at replacement', async () => {
+  const db = new Database();
+  await db.load();
+  await expect(db.save(emptyState(), true, { generation: null })).rejects.toThrow(/changed/);
+  await rawWrite('previous', { state: emptyState(), at: 1 });
+  await expect(db.save(emptyState(), true, { generation: '', revision: 0 })).rejects.toThrow(
+    /changed/,
+  );
+  await db.save(emptyState(), true, { generation: null });
+  expect(await db.load()).toEqual(emptyState());
+});
+
+it('keeps the raw recovery export available when a damaged primary cannot be copied', async () => {
+  const db = new Database();
+  await db.load();
+  const damaged = { sample: 'invalid primary' };
+  await rawWrite('current', damaged);
+  const put = IDBObjectStore.prototype.put;
+  vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (
+    this: IDBObjectStore,
+    value: unknown,
+    key?: IDBValidKey,
+  ) {
+    if (key === 'corrupt-primary') throw new DOMException('Storage full', 'QuotaExceededError');
+    return put.call(this, value, key);
+  });
+  await expect(db.load()).rejects.toBeInstanceOf(DamagedStateError);
+  expect((await db.raw()).primary).toEqual(damaged);
 });

@@ -32,9 +32,8 @@ test('a restored archive above the message limit can be reopened and exported lo
   await page.reload();
   await expect(page.getByText('Example 7', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Import & backups' }).click();
-  const download = page.waitForEvent('download');
-  await page.getByRole('button', { name: 'Export everything' }).click();
-  const exported = JSON.parse(await readFile((await (await download).path())!, 'utf8'));
+  const file = await app.saveBackupFile('Export everything', 'Backup file saved');
+  const exported = JSON.parse(await readFile(file, 'utf8'));
   expect(exported.state.jobs).toMatchObject([{ id: archive.jobs[0].id, status: 'paused' }]);
   expect(exported.state.quarantine[0].raw === archive.quarantine[0].raw).toBe(true);
 });

@@ -61,8 +61,14 @@ class BrowserFixture implements Browser {
     } as chrome.tabs.Tab);
     return id;
   }
+  private births = new Map<string, { windowId: number; tabId: number }>();
+  async windowBirth(marker: string) {
+    return this.births.get(marker);
+  }
   async createAnchor(_kind: Job['kind'], url: string) {
-    return { windowId: 1, tabId: this.add(url) };
+    const birth = { windowId: 1, tabId: this.add(url) };
+    this.births.set(url, birth);
+    return birth;
   }
   async createTab(_window: number, url: string) {
     return this.add(url);
@@ -579,7 +585,7 @@ describe('reviewed dashboard commands', () => {
         await engine.dispatch({ ...choice, reviewed: reviewedView(view, choice) }),
       ).toMatchObject({ ok: false, staleView: true });
     }
-    expect(store.state.jobs[0].capture).toEqual(capture);
+    expect(store.state.jobs[0].capture).toMatchObject(capture!);
     expect(browser.opened).toBe(0);
   });
 });

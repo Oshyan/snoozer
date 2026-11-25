@@ -113,6 +113,10 @@ function* chunks(pieces: Iterable<string>, size: number): Generator<string> {
   if (buffer) yield buffer;
 }
 
+export function* recoveryParts(data: unknown): Generator<string> {
+  yield* chunks(valueLines({ format: 'snoozer-recovery', version: 1, data }), partSize);
+}
+
 function* framed(state: State) {
   yield archiveHeader + '\n';
   yield* valueLines(state);

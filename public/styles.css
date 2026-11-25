@@ -404,6 +404,17 @@ div.job-meta {
   font-size: 0.85rem;
   overflow-wrap: anywhere;
 }
+.recovery-members li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 12px;
+}
+.recovery-members strong {
+  font-weight: 500;
+}
+.recovery-members span {
+  grid-column: 1 / -1;
+}
 .members span {
   display: block;
   color: var(--muted);

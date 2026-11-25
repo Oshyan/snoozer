@@ -1,5 +1,15 @@
 # Testing Snoozer
 
+## Release candidate 0.1.36
+
+All 264 unit tests and all 172 browser tests passed. The browser suite ran with retries disabled in disposable profiles using Chrome for Testing 158.0.8127.36. Formatting, type checking and the production build passed.
+
+The capture matrix stops the worker before closing a window, after each of two source tabs closes, after its closure is recorded, and after the schedule commits. The wake matrix exercises 14 points for both one-time and recurring windows. It checks unrelated window IDs, duplicate URLs, tab order, pinned tabs, groups, one history entry and the next recurring wake. Separate cases move an unacknowledged placeholder, close a delivered sibling, and restart Chrome after all pages have opened.
+
+Recovery UI tests check individual page outcomes and the actual actions for an interrupted capture. The popup and Chrome’s registered notification callback must open Recovery. Additional tests interrupt the first alert before and after Chrome accepts it and after the receipt commits.
+
+Storage tests abort checkpoints before the first close, between closes and after the last close with 4 MiB of retained import metadata. They also replay a History form after losing its reply and reject stale backup consent inside the replacement transaction. The emergency export test reads back eight 65 MiB records and checks their JSON structure and contents. Both normal and emergency exports stream to disk. Browser automation substitutes a real file handle in the disposable profile for the operating system’s Save As selection. Stopping the worker mid-transfer must preserve a previously saved destination file.
+
 ## Release candidate 0.1.35
 
 Formatting, type checking, the production build and all 261 unit tests passed. All 133 browser tests passed in one run with retries disabled, using disposable profiles in Chrome for Testing 158.0.8127.36.

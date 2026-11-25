@@ -40,11 +40,7 @@ test('a 129 MiB source retained by both history and trash round trips in a strea
     await page.getByRole('button', { name: 'Delete', exact: true }).click();
     await expect(page.getByRole('button', { name: 'Undo deletion' })).toBeVisible();
     await page.getByRole('button', { name: 'Import & backups', exact: true }).click();
-    const [download] = await Promise.all([
-      page.waitForEvent('download', { timeout: 90000 }),
-      page.getByRole('button', { name: 'Export everything' }).click(),
-    ]);
-    const file = (await download.path())!;
+    const file = await app.saveBackupFile('Export everything', 'Backup file saved');
     expect((await stat(file)).size).toBeGreaterThan(2 * size);
     await restore(file);
     // The dashboard restarts the worker over its production command port. A

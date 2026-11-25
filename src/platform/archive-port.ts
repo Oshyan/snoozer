@@ -1,14 +1,11 @@
-import { archiveParts } from '../core/archive-stream';
-import type { State } from '../core/model';
-
 export const archivePort = 'snoozer-archive-download';
+export const recoveryPort = 'snoozer-recovery-download';
 
-// The dashboard acknowledges only after the last part is backed by a Blob.
-// Keep one immutable journal snapshot for this download without holding the writer.
-export function serveArchive(
+// Read one consistent snapshot. Send the next chunk after the receiver writes the previous one.
+export function serveArchive<T>(
   port: chrome.runtime.Port,
-  snapshot: () => Promise<State>,
-  encode: (state: State) => Generator<string> = archiveParts,
+  snapshot: () => Promise<T>,
+  encode: (state: T) => Generator<string>,
 ) {
   let iterator: Generator<string> | undefined;
   let started = false;
@@ -49,47 +46,73 @@ export function serveArchive(
   });
 }
 
-export function receiveArchive(port: chrome.runtime.Port): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    const parts: Blob[] = [];
-    const encoder = new TextEncoder();
-    let size = 0;
-    let sequence = 0;
-    const fail = (error: unknown) => {
-      parts.length = 0;
-      reject(error);
-      port.disconnect();
-    };
-    port.onDisconnect.addListener(() => {
-      parts.length = 0;
-      reject(new Error(chrome.runtime.lastError?.message ?? 'Backup transfer was interrupted.'));
-    });
-    port.onMessage.addListener((part) => {
-      try {
-        if (part.error) throw new Error(part.error);
-        if (part.sequence !== sequence) throw new Error('Backup transfer was interrupted.');
-        if (part.done) {
-          if (!sequence) throw new Error('Received an empty backup.');
-          const file = new Blob(parts, { type: 'application/json' });
-          if (file.size !== size) throw new Error('The browser could not assemble this backup.');
-          resolve(file);
-          parts.length = 0;
-          port.disconnect();
-        } else {
+export async function readArchive(
+  port: chrome.runtime.Port,
+  write: (bytes: Uint8Array<ArrayBuffer>) => void | Promise<void>,
+) {
+  const encoder = new TextEncoder();
+  let sequence = 0;
+  let size = 0;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      port.onDisconnect.addListener(() =>
+        reject(new Error(chrome.runtime.lastError?.message ?? 'Backup transfer was interrupted.')),
+      );
+      port.onMessage.addListener(async (part) => {
+        try {
+          if (part.error) throw new Error(part.error);
+          if (part.sequence !== sequence) throw new Error('Backup transfer was interrupted.');
+          if (part.done) {
+            if (!sequence) throw new Error('Received an empty backup.');
+            resolve();
+            return;
+          }
           if (typeof part.text !== 'string' || !part.text.length)
             throw new Error('Invalid backup file data.');
           const bytes = encoder.encode(part.text);
-          const blob = new Blob([bytes]);
-          if (blob.size !== bytes.byteLength)
-            throw new Error('The browser could not retain a backup part.');
-          parts.push(blob);
-          size += blob.size;
+          await write(bytes);
+          size += bytes.byteLength;
           port.postMessage(++sequence);
+        } catch (error) {
+          reject(error);
         }
-      } catch (error) {
-        fail(error);
-      }
+      });
+      port.postMessage('start');
     });
-    port.postMessage('start');
-  });
+    return size;
+  } finally {
+    port.disconnect();
+  }
+}
+
+declare global {
+  interface Window {
+    showSaveFilePicker(options: { suggestedName: string }): Promise<FileSystemFileHandle>;
+  }
+}
+
+export async function saveArchiveFile(
+  portName: typeof recoveryPort | typeof archivePort,
+  suggestedName: string,
+) {
+  let handle: FileSystemFileHandle;
+  try {
+    handle = await window.showSaveFilePicker({ suggestedName });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') return false;
+    throw error;
+  }
+  const file = await handle.createWritable();
+  try {
+    const size = await readArchive(chrome.runtime.connect({ name: portName }), (bytes) =>
+      file.write(bytes),
+    );
+    await file.close();
+    if ((await handle.getFile()).size !== size)
+      throw new Error('The saved file has an unexpected size. Choose a new file and try again.');
+  } catch (error) {
+    await file.abort().catch(() => {});
+    throw error;
+  }
+  return true;
 }

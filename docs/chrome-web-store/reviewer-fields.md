@@ -6,13 +6,13 @@ Save tabs or windows you choose and reopen them at a one-time or recurring wake 
 
 ## Permission justifications
 
-**storage**. Keep a random identifier in Chrome’s session storage so recovery can tell a worker restart from a new browser session before reusing tab or window IDs. The context-menu chooser briefly uses session storage to identify the selected tab and window. Saved snoozes are held in IndexedDB.
+**storage**. Keep a random identifier in Chrome’s session storage so recovery can tell a worker restart from a new browser session before reusing tab or window IDs. The context-menu chooser briefly uses session storage to identify the selected tab and window. When creating a restore window, Snoozer briefly retains its original window and tab IDs in session storage. Saved snoozes are held in IndexedDB.
 
 **tabs**. Read the titles and addresses of the tabs you select, including the members of a selected window. During an interrupted wake, inspect open tabs for Snoozer’s own restore markers so the extension can identify work already completed.
 
 **alarms**. Schedule the next wake and periodically check for due or interrupted snoozes when the background worker resumes.
 
-**notifications**. Show a desktop notification when snoozed tabs wake if notifications are enabled. A failed shortcut or context-menu capture can also display an error notification.
+**notifications**. When notifications are enabled, announce completed wakes and link directly to Recovery the first time an interrupted snooze needs attention. A failed shortcut or context-menu capture can also display an error notification.
 
 **contextMenus**. Add snooze commands to Chrome’s page, tab, and link menus so you can schedule a tab, link, or window where you are working.
 

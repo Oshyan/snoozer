@@ -38,7 +38,7 @@ import {
   snapshotToken,
   StaleViewError,
 } from './view-command';
-import type { Store } from '../platform/store';
+import { DamagedStateError, type Store } from '../platform/store';
 import type { Browser } from '../platform/browser';
 const id = () => crypto.randomUUID();
 const digest = async (value: string) =>
@@ -74,6 +74,7 @@ export class Engine {
     return task.catch((e) => ({
       ok: false,
       error: errorText(e),
+      ...(e instanceof DamagedStateError ? { damagedState: true as const } : {}),
       ...(e instanceof StaleViewError ? { staleView: true as const } : {}),
     }));
   }
@@ -222,7 +223,7 @@ export class Engine {
       try {
         current = await this.store.load();
       } catch (error) {
-        if (c.reviewed.generation !== null) throw error;
+        if (!(error instanceof DamagedStateError) || c.reviewed.generation !== null) throw error;
       }
       assertReviewedView(current, c);
     }
@@ -230,12 +231,12 @@ export class Engine {
       const state =
         'archiveState' in c ? prepareNativeState(c.archiveState) : parseNativeRestore(c.text);
       state.revision++;
-      await this.store.save(state, true);
+      await this.store.save(state, true, c.reviewed);
       this.completed.clear();
       return this.afterCommit(state);
     }
     if (c.type === 'restore-backup') {
-      const state = await this.store.restore(c.index, c.token);
+      const state = await this.store.restore(c.index, c.token, c.reviewed);
       this.completed.clear();
       return this.afterCommit(state);
     }
@@ -586,6 +587,14 @@ export class Engine {
         break;
       }
       case 'resnooze': {
+        if (
+          c.requestId !== undefined &&
+          (typeof c.requestId !== 'string' || !c.requestId || c.requestId.length > 100)
+        )
+          throw new Error('Invalid request identity');
+        const receipt = c.requestId && 'history:' + c.requestId;
+        if (receipt && Object.hasOwn(s.requests, receipt))
+          return { ok: true, state: s, data: { ids: s.requests[receipt] } };
         const entry = s.history.find((h) => h.id === c.id);
         if (!entry) throw new Error('History entry not found');
         validateChosenInstant(c.wakeAt, this.now());
@@ -611,6 +620,11 @@ export class Engine {
         delete job.startupRecurring;
         delete job.startupSession;
         s.jobs.push(job);
+        if (receipt) {
+          s.requests[receipt] = [job.id];
+          this.prune(s);
+        }
+        data = { ids: [job.id] };
         await this.save(s);
         break;
       }
@@ -713,6 +727,29 @@ export class Engine {
       await this.cleanup(s);
     } catch (error) {
       warnings.push('Saved. Snoozer will retry placeholder cleanup. ' + errorText(error));
+    }
+    for (const job of s.jobs) {
+      const notice = (job.occurrence ?? job.capture)?.notice;
+      if (job.status !== 'recovery' || !notice || notice.delivered) continue;
+      try {
+        if (s.settings.notifications)
+          await this.browser.notify(
+            'A snooze needs your attention',
+            'Open Recovery to check which tabs need help.',
+            'recovery:' + notice.id,
+          );
+      } catch {
+        continue;
+      }
+      // A worker interrupted here retries with the same Chrome notification ID.
+      notice.delivered = true;
+      try {
+        await this.save(s);
+      } catch {
+        notice.delivered = false;
+        warnings.push('Saved. Snoozer will check the recovery notification again.');
+        break;
+      }
     }
     if (this.notices.length) {
       const total = this.notices.reduce((a, b) => a + b, 0);
@@ -911,6 +948,9 @@ export class Engine {
   private async recovery(s: State, j: Job, message: string) {
     // Each new decision, even a failed resume of the same journal, needs fresh consent.
     j.revision++;
+    const attempt = j.occurrence ?? j.capture;
+    if (attempt && !attempt.notice)
+      attempt.notice = { id: id(), delivered: !s.settings.notifications };
     j.status = 'recovery';
     j.error = message;
     await this.save(s);
@@ -996,7 +1036,14 @@ export class Engine {
     try {
       anchor = await this.browser.createAnchor(j.kind, occurrence.anchor, j.bounds);
     } catch (e) {
-      await this.recovery(s, j, 'Destination creation was not acknowledged: ' + errorText(e));
+      await this.recovery(
+        s,
+        j,
+        'Chrome could not confirm that the ' +
+          (j.kind === 'window' ? 'window' : 'tab') +
+          ' opened. ' +
+          errorText(e),
+      );
       return;
     }
     occurrence.windowId = anchor.windowId;
@@ -1015,11 +1062,16 @@ export class Engine {
       return;
     }
     const sameSession = o.session === (await this.browser.session());
+    // Once every page has opened, only the journal still needs finishing.
+    // Chrome IDs from a previous session cannot be used to reapply layout.
+    if (!sameSession && o.progress.every((p) => p.phase === 'done')) {
+      await this.finalize(s, j);
+      return;
+    }
     const first = o.progress[0];
     const sharedAnchor = o.anchor.startsWith('about:blank#');
-    // After the first member starts navigating, its saved same-session ID is
-    // the destination identity. Never rediscover a destination by its site URL.
-    const anchorNavigated = sharedAnchor && ['navigating', 'loading', 'done'].includes(first.phase);
+    const knownWindow = sameSession && o.windowId !== undefined;
+    // A delivered tab may have been closed. Its ID is never a prerequisite for its siblings.
     if (
       !sameSession &&
       o.progress.some((p) => ['done', 'loading', 'navigating'].includes(p.phase))
@@ -1027,74 +1079,58 @@ export class Engine {
       await this.recovery(
         s,
         j,
-        'The browser restarted after some tabs opened. Review them before completing or retrying this occurrence.',
+        'Chrome restarted after some pages may have opened. Check the listed tabs before continuing.',
       );
       return;
     }
-    // Once all IDs are durable, a delivered first member may legitimately be closed.
-    // Each unfinished member is still checked against the saved window below.
-    if (!(
-      sameSession &&
-      o.windowId !== undefined &&
-      o.progress.every(
-        (p) =>
-          p.phase === 'loading' ||
-          p.phase === 'done' ||
-          (first.phase === 'done' && p.phase === 'created' && p.preparingSince !== undefined),
-      )
-    )) {
-      let anchor: chrome.tabs.Tab | undefined;
-      if (anchorNavigated) {
-        if (first.tabId !== undefined) anchor = await this.browser.tab(first.tabId);
-      } else {
-        const matches = await this.browser.find(o.anchor);
-        if (matches.length === 1) anchor = matches[0];
-      }
+    if (!knownWindow || (sharedAnchor && first.phase === 'pending')) {
+      const matches = await this.browser.find(o.anchor);
+      const anchor = matches.length === 1 ? matches[0] : undefined;
+      const birth =
+        !knownWindow && j.kind === 'window' && sameSession
+          ? await this.browser.windowBirth?.(o.anchor)
+          : undefined;
+      const expectedWindow = knownWindow ? o.windowId : birth?.windowId;
+      const expectedTab = knownWindow ? o.anchorId : birth?.tabId;
       if (
         !anchor ||
-        (sameSession && o.windowId !== undefined && anchor.windowId !== o.windowId) ||
-        (sameSession && o.anchorId !== undefined && anchor.id !== o.anchorId)
+        anchor.id === undefined ||
+        (j.kind === 'window' && expectedWindow === undefined) ||
+        (expectedWindow !== undefined && anchor.windowId !== expectedWindow) ||
+        (expectedTab !== undefined && anchor.id !== expectedTab)
       ) {
         await this.recovery(
           s,
           j,
-          'The destination cannot be identified unambiguously. Review the open tabs before choosing a recovery action.',
+          'Snoozer could not tell which tab or window belongs to this wake. Check your open tabs before continuing.',
         );
         return;
       }
-      const needsSave =
-        !sameSession ||
-        o.windowId !== anchor.windowId ||
-        o.anchorId !== anchor.id ||
-        (sharedAnchor && first.phase === 'pending') ||
-        o.phase === 'opening';
-      o.windowId = anchor.windowId;
-      o.anchorId = anchor.id;
       if (!sameSession) {
-        for (const p of o.progress) {
-          if (p.phase === 'created') {
-            const matches = await this.browser.find(
-              sharedAnchor && p === first ? o.anchor : p.marker,
+        for (const p of o.progress.filter((p) => p.phase === 'created')) {
+          const markers = await this.browser.find(
+            sharedAnchor && p === first ? o.anchor : p.marker,
+          );
+          if (markers.length !== 1 || markers[0].windowId !== anchor.windowId) {
+            await this.recovery(
+              s,
+              j,
+              'A tab prepared before Chrome restarted could not be found. Check your open tabs before continuing.',
             );
-            if (matches.length !== 1 || matches[0].windowId !== o.windowId) {
-              await this.recovery(
-                s,
-                j,
-                'A saved placeholder could not be found after browser restart. Review the occurrence before retrying.',
-              );
-              return;
-            }
-            p.tabId = matches[0].id;
+            return;
           }
+          p.tabId = markers[0].id;
         }
       }
+      o.windowId = anchor.windowId;
+      o.anchorId = anchor.id;
       if (sharedAnchor && first.phase === 'pending') {
         first.tabId = anchor.id;
         first.phase = 'created';
       }
       o.session = await this.browser.session();
       o.phase = 'restoring';
-      if (needsSave) await this.save(s);
+      await this.save(s);
     }
     for (const p of o.progress) {
       if (p.phase === 'pending') {
@@ -1303,12 +1339,20 @@ export class Engine {
     const markerBase = this.browser.marker('');
     const legacyBase = markerBase.replace(/^about:blank#/, '');
     for (const entry of s.cleanup.slice(0, 100)) {
-      const identity = typeof entry === 'object' && 'marker' in entry ? entry : undefined;
+      let identity = typeof entry === 'object' && 'marker' in entry ? entry : undefined;
       // Chrome's tab/window IDs expire across browser sessions. A unique remaining
       // marker can be the user's copy from the old session, so retire this receipt.
       if (identity && identity.session !== session) {
         resolved.add(entry);
         continue;
+      }
+      if (identity && identity.tabId === undefined && identity.windowId === undefined) {
+        const birth = await this.browser.windowBirth?.(identity.marker);
+        if (!birth) {
+          resolved.add(entry);
+          continue;
+        }
+        identity = { ...identity, ...birth };
       }
       const candidates = new Set<string>();
       if (typeof entry === 'string') candidates.add(entry);

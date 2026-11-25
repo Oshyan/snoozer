@@ -46,7 +46,9 @@ export type Progress = {
   tabId?: number;
   marker: string;
 };
+export type RecoveryNotice = { id: string; delivered: boolean };
 export type Occurrence = {
+  notice?: RecoveryNotice;
   id: string;
   scheduledAt: number;
   consume: boolean;
@@ -77,6 +79,7 @@ export type Job = {
   bounds?: { left: number; top: number; width: number; height: number };
   occurrence?: Occurrence;
   capture?: {
+    notice?: RecoveryNotice;
     session: string;
     windowId?: number;
     sources: { id: number; url: string; closed: boolean }[];
@@ -296,7 +299,7 @@ type CommandBody =
         Pick<Job, 'title' | 'wakeAt' | 'members' | 'wakeOnStartup' | 'startupRecurring'>
       > & { recurrence?: Recurrence | null };
     }
-  | { type: 'resnooze'; id: string; wakeAt: number; wallChoice?: WallChoice }
+  | { type: 'resnooze'; id: string; requestId?: string; wakeAt: number; wallChoice?: WallChoice }
   | {
       type: 'settings';
       patch: Partial<Settings>;
@@ -320,7 +323,7 @@ type CommandBody =
   | { type: 'restore-archive-file'; token: string; streamed?: boolean };
 export type Response =
   | { ok: true; state?: State; data?: unknown; warning?: string }
-  | { ok: false; error: string; staleView?: true };
+  | { ok: false; error: string; staleView?: true; damagedState?: true };
 export type ImportConflict = {
   incomingId: string;
   existingId: string;

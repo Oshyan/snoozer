@@ -3,7 +3,7 @@ import { archiveHeader, archiveParts, readStreamedArchive } from '../../src/core
 import { emptyState } from '../../src/core/model';
 import { MAX_METADATA_DEPTH } from '../../src/core/archive';
 import { prepareNativeState } from '../../src/core/migration';
-import { receiveArchive, serveArchive } from '../../src/platform/archive-port';
+import { readArchive, serveArchive } from '../../src/platform/archive-port';
 
 function sample() {
   const state = emptyState();
@@ -99,7 +99,11 @@ it('round trips through the acknowledged export port and rejects a partial trans
       async () => source,
       (state) => archiveParts(state, { partSize: 91 }),
     );
-    const file = await receiveArchive(dashboard);
+    const bytes: BlobPart[] = [];
+    await readArchive(dashboard, (chunk) => {
+      bytes.push(chunk);
+    });
+    const file = new Blob(bytes);
     expect(await readStreamedArchive(file.stream())).toEqual(source);
     const [failing, receiver] = ports();
     serveArchive(
@@ -110,7 +114,7 @@ it('round trips through the acknowledged export port and rejects a partial trans
         throw new Error('Synthetic interruption');
       },
     );
-    await expect(receiveArchive(receiver)).rejects.toThrow('Synthetic interruption');
+    await expect(readArchive(receiver, () => {})).rejects.toThrow('Synthetic interruption');
   } finally {
     vi.unstubAllGlobals();
   }

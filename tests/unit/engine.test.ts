@@ -91,10 +91,15 @@ class FakeBrowser implements Browser {
     } as chrome.tabs.Tab);
     return id;
   }
+  private births = new Map<string, { windowId: number; tabId: number }>();
+  async windowBirth(marker: string) {
+    return this.births.get(marker);
+  }
   async createAnchor(kind: Job['kind'], url: string) {
     if (this.createFail) throw new Error('create rejected');
     const windowId = kind === 'window' ? 100 + ++this.windows : 1;
     const tabId = this.add(url, windowId);
+    this.births.set(url, { tabId, windowId });
     this.afterCreate?.();
     return { windowId, tabId };
   }

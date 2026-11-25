@@ -13,6 +13,7 @@ export interface Browser {
   window(id: number): Promise<chrome.windows.Window>;
   group(id: number): Promise<chrome.tabGroups.TabGroup>;
   close(id: number, windowId: number, url: string): Promise<void>;
+  windowBirth?(marker: string): Promise<{ windowId: number; tabId: number } | undefined>;
   createAnchor(
     kind: Job['kind'],
     url: string,
@@ -31,7 +32,7 @@ export interface Browser {
   find(url: string): Promise<chrome.tabs.Tab[]>;
   finish(job: Job, ids: number[]): Promise<void>;
   sound?(): Promise<void>;
-  notify(title: string, message: string): Promise<void>;
+  notify(title: string, message: string, notificationId?: string): Promise<void>;
   alarm(when?: number): Promise<void>;
   marker(token: string): string;
 }
@@ -111,22 +112,57 @@ export class ChromeBrowser implements Browser {
         return { windowId: target.id, tabId: tab.id! };
       }
     }
-    const created = await chrome.windows.create({
-      url,
-      type: 'normal',
-      focused: false,
-      ...(bounds
-        ? {
-            width: Math.max(300, bounds.width),
-            height: Math.max(200, bounds.height),
-            left: bounds.left,
-            top: bounds.top,
-          }
-        : {}),
-    });
-    if (created?.id === undefined || created.tabs?.[0]?.id === undefined)
-      throw new Error('Chrome did not acknowledge the destination window.');
-    return { windowId: created.id, tabId: created.tabs[0].id };
+    // Observe the original window and first tab independently of the create reply.
+    // Only a matching receipt from this Chrome session can recover a lost reply.
+    const windows = new Set<number>();
+    const onWindow = (w: chrome.windows.Window) => {
+      if (w.id !== undefined) windows.add(w.id);
+    };
+    let receipt: Promise<void> | undefined;
+    const onTab = (tab: chrome.tabs.Tab) => {
+      if (
+        receipt ||
+        !windows.has(tab.windowId) ||
+        tab.id === undefined ||
+        (tab.pendingUrl || tab.url) !== url
+      )
+        return;
+      receipt = chrome.storage.session
+        .set({ windowBirth: { marker: url, windowId: tab.windowId, tabId: tab.id } })
+        .catch(() => {});
+    };
+    chrome.windows.onCreated.addListener(onWindow);
+    chrome.tabs.onCreated.addListener(onTab);
+    try {
+      const created = await chrome.windows.create({
+        url,
+        type: 'normal',
+        focused: false,
+        ...(bounds
+          ? {
+              width: Math.max(300, bounds.width),
+              height: Math.max(200, bounds.height),
+              left: bounds.left,
+              top: bounds.top,
+            }
+          : {}),
+      });
+      if (created?.id === undefined || created.tabs?.[0]?.id === undefined)
+        throw new Error('The destination window is unavailable.');
+      return { windowId: created.id, tabId: created.tabs[0].id };
+    } finally {
+      chrome.windows.onCreated.removeListener(onWindow);
+      chrome.tabs.onCreated.removeListener(onTab);
+      await receipt;
+    }
+  }
+  async windowBirth(marker: string) {
+    const { windowBirth } = await chrome.storage.session.get<{
+      windowBirth?: { marker: string; windowId: number; tabId: number };
+    }>('windowBirth');
+    return windowBirth?.marker === marker
+      ? (windowBirth as { windowId: number; tabId: number })
+      : undefined;
   }
   async createTab(windowId: number, url: string) {
     const tab = await chrome.tabs.create({ windowId, url, active: false });
@@ -297,8 +333,12 @@ export class ChromeBrowser implements Browser {
       });
     await chrome.runtime.sendMessage({ type: 'sound' });
   }
-  async notify(title: string, message: string) {
-    await chrome.notifications.create({ type: 'basic', iconUrl: 'icons/128.png', title, message });
+  async notify(title: string, message: string, notificationId?: string) {
+    const options = { type: 'basic' as const, iconUrl: 'icons/128.png', title, message };
+    if (notificationId) {
+      if (Object.hasOwn(await chrome.notifications.getAll(), notificationId)) return;
+      await chrome.notifications.create(notificationId, options);
+    } else await chrome.notifications.create(options);
   }
   async alarm(when?: number) {
     const watchdog = await chrome.alarms.get('watchdog');

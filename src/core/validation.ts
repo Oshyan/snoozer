@@ -24,6 +24,7 @@ const integer = (v: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): v is numbe
 const timestamp = (v: unknown): v is number => integer(v, 0, 8.64e15);
 const bool = (v: unknown): v is boolean => typeof v === 'boolean';
 // Both journal formats carry the extension identity and exact occurrence token.
+const validNotice = (v: unknown) => v === undefined || (record(v) && id(v.id) && bool(v.delivered));
 const markerURL = (v: unknown) => new URL(String(v).replace(/^about:blank#/, ''));
 const marker = (v: unknown): boolean => {
   if (!str(v, 65536)) return false;
@@ -186,6 +187,7 @@ export function validateJob(v: unknown): asserts v is Job {
   if (v.capture !== undefined) {
     if (
       !record(v.capture) ||
+      !validNotice(v.capture.notice) ||
       !id(v.capture.session) ||
       (v.capture.windowId !== undefined && !integer(v.capture.windowId)) ||
       !Array.isArray(v.capture.sources) ||
@@ -214,6 +216,7 @@ export function validateJob(v: unknown): asserts v is Job {
     if (
       !record(o) ||
       !id(o.id) ||
+      !validNotice(o.notice) ||
       !timestamp(o.scheduledAt) ||
       !bool(o.consume) ||
       (o.layoutApplied !== undefined && !bool(o.layoutApplied)) ||

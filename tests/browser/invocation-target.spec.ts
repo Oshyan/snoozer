@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { ExtensionHarness, expect, test as base } from './harness';
 
 type Listeners = {
+  invokeNotification: (id: string) => void;
   invokeMenu: (info: { menuItemId: string }, tab: chrome.tabs.Tab) => void;
   invokeShortcut: (command: string, tab: chrome.tabs.Tab) => void;
 };
@@ -20,7 +21,7 @@ const test = base.extend<{ app: ExtensionHarness }>({
       await cp(resolve('dist'), extension, { recursive: true });
       const path = join(extension, 'background.js');
       const worker = await readFile(path, 'utf8');
-      const capture = `for (const [key, event] of [['invokeMenu', chrome.contextMenus.onClicked], ['invokeShortcut', chrome.commands.onCommand]]) {
+      const capture = `for (const [key, event] of [['invokeNotification', chrome.notifications.onClicked], ['invokeMenu', chrome.contextMenus.onClicked], ['invokeShortcut', chrome.commands.onCommand]]) {
         const register = event.addListener.bind(event);
         event.addListener = listener => { self[key] = listener; return register(listener); };
       }\n`;
@@ -211,4 +212,54 @@ test('a rejected context-menu link reports the outcome and preserves the source 
     .toBe('Invalid link snooze');
   expect((await app.state()).jobs).toHaveLength(0);
   expect((await app.tabs()).some((t) => t.id === tab.id)).toBe(true);
+});
+
+test('first failure leads directly to Recovery from the alert and popup', async ({ app }) => {
+  const job = await app.captureWindow(['https://example.com/one', 'https://example.com/two']);
+  await app.command({ type: 'settings', patch: { notifications: true } });
+  const worker = await app.worker();
+  await worker.evaluate(() => {
+    chrome.windows.create = (async () => {
+      throw new Error('Example creation failed');
+    }) as typeof chrome.windows.create;
+    chrome.notifications.create = (async (id: string) => {
+      (globalThis as typeof globalThis & { noticeIds: string[] }).noticeIds.push(id);
+      return id;
+    }) as unknown as typeof chrome.notifications.create;
+    Object.assign(globalThis, { noticeIds: [] });
+  });
+  await app.command({ type: 'wake', ids: [job.id] });
+  const attempt = (await app.state()).jobs[0].occurrence!;
+  const noticeId = 'recovery:' + attempt.notice!.id;
+  await app.command({ type: 'recover', id: job.id, action: 'resume' });
+  await app.command({ type: 'reconcile' });
+  expect(
+    await worker.evaluate(
+      () => (globalThis as typeof globalThis & { noticeIds: string[] }).noticeIds,
+    ),
+  ).toEqual([noticeId]);
+  await app.stopWorker();
+  await app.command({ type: 'reconcile' });
+  expect((await app.state()).jobs[0].occurrence?.notice).toEqual(attempt.notice);
+  const opened = app.context.waitForEvent('page');
+  await (
+    await app.worker()
+  ).evaluate(
+    (id) => (globalThis as typeof globalThis & Listeners).invokeNotification(id),
+    noticeId,
+  );
+  const review = await opened;
+  await expect(review).toHaveURL(/dashboard\.html#recovery$/);
+  await review.getByRole('button', { name: 'Review recovery' }).click();
+  await expect(review.locator('form ol.members li strong')).toHaveText([
+    'Not opened yet',
+    'Not opened yet',
+  ]);
+  const popup = await app.context.newPage();
+  await popup.goto('chrome-extension://' + app.id + '/popup.html');
+  const link = popup.getByRole('link', { name: 'Review interrupted snoozes (1)' });
+  await expect(link).toBeVisible();
+  const viaPopup = app.context.waitForEvent('page');
+  await link.click();
+  await expect(await viaPopup).toHaveURL(/dashboard\.html#recovery$/);
 });

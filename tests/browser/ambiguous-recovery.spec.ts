@@ -55,7 +55,7 @@ test('an ambiguous destination stays visible in Recovery and resumes once the du
     members: job.members,
     recurrence: job.recurrence,
     wakeAt: job.wakeAt,
-    error: expect.stringMatching(/unambiguously/),
+    error: expect.stringMatching(/could not tell which tab or window/),
   });
   expect(interrupted.occurrence?.id).toBeTruthy();
   await app.stopWorker();
