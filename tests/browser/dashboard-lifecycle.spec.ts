@@ -1,0 +1,109 @@
+import { expect, syntheticJob, test } from './harness';
+
+test('only an explicit settings limit may trim retained history', async ({ app }) => {
+  const [job] = await app.importJobs([syntheticJob(1)]);
+  await app.command({ type: 'delete', ids: [job.id] });
+  const before = await app.state();
+  expect(before.history).toHaveLength(1);
+  const page = app.page;
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const history = page.getByLabel('Recent history limit');
+  const save = page.getByRole('button', { name: 'Save settings' });
+  for (const field of await page.getByRole('spinbutton').all()) {
+    const original = await field.inputValue();
+    await field.fill('');
+    await save.click();
+    await expect(field).toBeFocused();
+    expect((await app.state()).settings).toEqual(before.settings);
+    expect((await app.state()).history).toEqual(before.history);
+    await field.fill(original);
+  }
+  await history.fill('0');
+  await save.click();
+  await expect(page.getByRole('status')).toContainText('Settings saved');
+  await page.reload();
+  await expect(history).toHaveValue('0');
+  expect((await app.state()).history).toEqual([]);
+});
+
+for (const paused of [false, true]) {
+  test(
+    'reopened Recovery reads current evidence for a ' +
+      (paused ? 'paused' : 'scheduled') +
+      ' repeat',
+    async ({ app }) => {
+      const url = 'https://example.com/library/article';
+      const other = 'https://example.com/library/index';
+      const login = 'https://example.com/account/sign-in';
+      const job = await app.captureWindow([url, other], true);
+      const release = Promise.withResolvers<void>();
+      let redirect = true;
+      await app.context.route(url, async (route) => {
+        if (redirect) {
+          await release.promise;
+          await route.fulfill({ status: 302, headers: { location: login } });
+        } else await route.fulfill({ contentType: 'text/html', body: '<title>Article</title>' });
+      });
+      if (paused) {
+        await app.command({ type: 'pause', ids: [job.id], paused: true });
+        await app.page.getByRole('button', { name: 'Wake now', exact: true }).click();
+      } else {
+        await app.command({ type: 'edit', id: job.id, patch: { wakeAt: Date.now() + 1500 } });
+      }
+      try {
+        await expect
+          .poll(async () => (await app.state()).jobs[0].occurrence?.progress.map((p) => p.phase))
+          .toEqual(['loading', 'done']);
+      } finally {
+        release.resolve();
+      }
+      await expect.poll(async () => (await app.state()).jobs[0]?.status).toBe('recovery');
+      const page = app.page;
+      await page.goto('chrome-extension://' + app.id + '/dashboard.html#recovery');
+      const review = page.getByRole('button', { name: 'Review recovery' });
+      await review.focus();
+      await review.press('Enter');
+      const editor = page.locator('.recovery-editor');
+      await expect(
+        editor.getByRole('heading', { name: 'Review interrupted snooze' }),
+      ).toBeFocused();
+      const complete = editor.getByRole('button', { name: 'These tabs are already open' });
+      await expect(complete).toHaveAccessibleDescription(
+        paused ? /stays paused/ : /remaining repeats/,
+      );
+      const missing = editor.getByRole('link', { name: url, exact: true });
+      await expect(missing).toHaveAttribute('href', url);
+      const signin = app.context.pages().find((p) => p.url() === login)!;
+      redirect = false;
+      if (paused) {
+        await signin.close();
+        await expect(
+          editor.getByRole('button', { name: 'Finish opening the tabs' }),
+        ).toHaveAccessibleDescription(/open the missing page/);
+        await missing.click();
+        await expect
+          .poll(async () => (await app.tabs()).filter((t) => t.url === url).length)
+          .toBe(1);
+      } else {
+        await page.getByRole('button', { name: 'Refresh' }).click();
+        await expect(editor).toHaveCount(0);
+        await signin.goto(url);
+        await expect
+          .poll(async () => (await app.state()).jobs[0].occurrence!.progress.map((p) => p.phase))
+          .toEqual(['done', 'done']);
+        await page.bringToFront();
+        await review.click();
+        await expect(editor.locator('.recovery-members strong')).toHaveText(['Opened', 'Opened']);
+      }
+      await complete.click();
+      await expect
+        .poll(async () => (await app.state()).jobs[0].status)
+        .toBe(paused ? 'paused' : 'scheduled');
+      expect((await app.state()).history).toHaveLength(1);
+      const restored = (await app.tabs())
+        .map((tab) => tab.url)
+        .filter((u) => u === url || u === other);
+      expect(restored.sort()).toEqual([url, other].sort());
+    },
+  );
+}

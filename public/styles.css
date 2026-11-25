@@ -467,7 +467,8 @@ div.job-meta {
 .recovery-members strong {
   font-weight: 500;
 }
-.recovery-members span {
+.recovery-members :is(span, a) {
+  overflow-wrap: anywhere;
   grid-column: 1 / -1;
 }
 .members span {

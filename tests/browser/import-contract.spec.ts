@@ -30,6 +30,12 @@ test('preview distinguishes browser-startup triggers and month-end policies in t
       period: { type: 'monthly', hour: 9, day: 30 },
     },
     {
+      title: 'Unsupported reading',
+      url: 'chrome://bookmarks/',
+      when: january,
+      sleepStart: record.timeCreated,
+    },
+    {
       title: 'Overdue reading',
       url: 'https://example.com/overdue-reading',
       when: Date.now() - 60000,
@@ -40,7 +46,7 @@ test('preview distinguishes browser-startup triggers and month-end policies in t
   await page.getByLabel('Export contents').fill(JSON.stringify(input));
   await page.getByRole('button', { name: 'Preview import' }).click();
   await expect(
-    page.getByRole('heading', { name: '5 snoozes · 0 records preserved for review' }),
+    page.getByRole('heading', { name: '5 snoozes · 1 record preserved for review' }),
   ).toBeVisible();
   expect((await app.state()).jobs).toHaveLength(0);
   const rows = page.locator('.import-schedule-preview li');
@@ -50,6 +56,12 @@ test('preview distinguishes browser-startup triggers and month-end policies in t
   await expect(rows.nth(3)).toContainText('Missing dates use the last day of the month.');
   await page.getByRole('button', { name: 'Import paused' }).click();
   await expect(page.getByRole('status')).toContainText('Imported paused');
+  const retained = page.getByText('1 preserved record needs review', { exact: true });
+  await expect(retained).toBeVisible();
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect(retained).toBeVisible();
+  await retained.click();
+  await expect(page.locator('details[open]')).toContainText('Unsupported');
   const jobs = (await app.state()).jobs;
   expect(jobs.every((job) => job.status === 'paused')).toBe(true);
   await app.command({ type: 'reconcile' });
