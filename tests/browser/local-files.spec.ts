@@ -163,9 +163,8 @@ test('a mixed recurring window waits for file access before opening any member, 
   await setFileAccess(app, true);
   await app.page.getByRole('button', { name: 'Review recovery' }).click();
   await expect(
-    app.page.getByRole('radio', { name: 'Finish opening the tabs', exact: true }),
-  ).toBeChecked();
-  await app.page.getByRole('checkbox', { name: /I checked my open tabs/ }).check();
+    app.page.getByRole('button', { name: 'Finish opening the tabs', exact: true }),
+  ).toBeEnabled();
   await app.page.getByRole('button', { name: 'Finish opening the tabs', exact: true }).click();
   await app.waitForUrls([web, local]);
   await app.stopWorker();
@@ -200,13 +199,11 @@ test('a permission reload after partial delivery offers actions that work in the
   await setFileAccess(app, true);
   await app.page.getByRole('button', { name: 'Review recovery' }).click();
   await expect(
-    app.page.getByRole('radio', { name: 'Finish opening the tabs', exact: true }),
+    app.page.getByRole('button', { name: 'Finish opening the tabs', exact: true }),
   ).toBeDisabled();
   await expect(app.page.getByText(/You can open any missing pages yourself/)).toBeVisible();
   const missing = await app.context.newPage();
   await missing.goto(local);
-  await app.page.getByRole('radio', { name: 'These tabs are already open', exact: true }).check();
-  await app.page.getByRole('checkbox', { name: /I checked my open tabs/ }).check();
   await app.page.getByRole('button', { name: 'These tabs are already open', exact: true }).click();
   await expect
     .poll(async () => (await app.state()).history.map((h) => h.id))

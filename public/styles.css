@@ -48,7 +48,7 @@ button {
   cursor: pointer;
 }
 button:disabled {
-  cursor: wait;
+  cursor: not-allowed;
   opacity: 0.55;
 }
 a {
@@ -306,21 +306,52 @@ small {
 .job.review-only .job-body {
   grid-column: 1 / 3;
 }
+.editor.recovery-editor {
+  container-type: inline-size;
+  max-width: 50rem;
+  min-width: 0;
+  gap: var(--space-md);
+}
+.recovery-editor > :is(h3, p, ol) {
+  margin-block: 0;
+}
 .recovery-choices {
   display: grid;
-  gap: var(--space-xs);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: var(--space-sm);
 }
-.recovery-choices .check {
-  margin-top: var(--space-sm);
+button.recovery-choice {
+  display: block;
+  min-width: 0;
+  text-align: start;
+  align-content: start;
+  padding: var(--space-sm) var(--space-md);
 }
-.recovery-choices input[type='radio'] {
-  width: 17px;
-  height: 17px;
-  margin: 0;
-  accent-color: var(--accent);
+.recovery-choice b {
+  font-size: 1rem;
 }
-.recovery-choices .hint {
-  margin-inline-start: 25px;
+.recovery-choice .hint {
+  display: block;
+  margin: var(--space-xs) 0 0;
+  font-weight: 400;
+}
+.recovery-confirm {
+  width: min(28rem, calc(100% - 2rem));
+  padding: var(--space-lg);
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.recovery-confirm h2 {
+  margin: 0 0 var(--space-sm);
+}
+.recovery-confirm .row {
+  justify-content: flex-end;
+}
+.recovery-confirm::backdrop {
+  background: rgb(0 0 0 / 40%);
 }
 .job-title {
   font-weight: 650;
@@ -427,6 +458,11 @@ div.job-meta {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 2px 12px;
+}
+@container (max-width: 30rem) {
+  .recovery-members li {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .recovery-members strong {
   font-weight: 500;

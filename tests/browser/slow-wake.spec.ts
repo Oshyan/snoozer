@@ -113,13 +113,37 @@ for (const scenario of [
           'Opened',
         ]);
         const deleteSchedule = scenario === 'late redirect';
+        if (deleteSchedule) {
+          for (const width of [1160, 390]) {
+            await app.page.setViewportSize({ width, height: 850 });
+            const layout = await app.page.locator('.recovery-choices').evaluate((el) => ({
+              columns: getComputedStyle(el).gridTemplateColumns.split(' ').length,
+              fits: document.documentElement.scrollWidth <= innerWidth,
+            }));
+            expect(layout).toEqual({ columns: width === 390 ? 1 : 2, fits: true });
+          }
+        }
         const choice = deleteSchedule ? 'Delete this snooze' : 'These tabs are already open';
         const priorTabs = (await app.tabs()).map((tab) => [tab.id, tab.url]);
-        await app.page.getByRole('radio', { name: choice, exact: true }).check();
+        if (!deleteSchedule) {
+          await app.page.getByRole('button', { name: 'Reopen all saved tabs' }).click();
+          const confirm = app.page.getByRole('dialog', { name: 'Reopen all tabs?' });
+          await confirm.getByRole('button', { name: 'Cancel' }).click();
+          expect((await app.tabs()).map((tab) => [tab.id, tab.url])).toEqual(priorTabs);
+        }
         const submit = app.page.getByRole('button', { name: choice, exact: true });
-        await expect(submit).toBeDisabled();
-        await app.page.getByRole('checkbox', { name: /I checked my open tabs/ }).check();
+        await expect(submit).toBeEnabled();
         await submit.click();
+        if (deleteSchedule) {
+          const confirm = app.page.getByRole('dialog', { name: 'Delete snooze?' });
+          await expect(confirm.getByRole('button', { name: 'Cancel' })).toBeFocused();
+          await app.page.keyboard.press('Escape');
+          await expect(confirm).toHaveCount(0);
+          expect((await app.state()).jobs[0].status).toBe('recovery');
+          await expect(submit).toBeFocused();
+          await submit.press('Enter');
+          await confirm.getByRole('button', { name: 'Delete snooze', exact: true }).click();
+        }
         await expect(
           app.page.getByRole('heading', { name: 'Nothing needs recovery.' }),
         ).toBeVisible();

@@ -70,9 +70,8 @@ test('an ambiguous destination stays visible in Recovery and resumes once the du
       app.page.getByRole('heading', { name: 'Review interrupted snooze' }),
     ).toBeVisible();
     await expect(
-      app.page.getByRole('radio', { name: 'Finish opening the tabs', exact: true }),
-    ).toBeChecked();
-    await app.page.getByRole('checkbox', { name: 'I checked my open tabs' }).check();
+      app.page.getByRole('button', { name: 'Finish opening the tabs', exact: true }),
+    ).toBeEnabled();
     await app.page.getByRole('button', { name: 'Finish opening the tabs', exact: true }).click();
     await expect(app.page.getByRole('heading', { name: 'Review interrupted snooze' })).toHaveCount(
       0,

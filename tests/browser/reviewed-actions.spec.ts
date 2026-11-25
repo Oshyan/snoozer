@@ -26,8 +26,6 @@ test('an open recovery decision cannot complete a later recurring window after a
   expect(first.status).toBe('recovery');
   await app.page.goto('chrome-extension://' + app.id + '/dashboard.html#recovery');
   await app.page.getByRole('button', { name: 'Review recovery' }).click();
-  await app.page.getByRole('radio', { name: 'These tabs are already open', exact: true }).check();
-  await app.page.getByRole('checkbox', { name: 'I checked my open tabs' }).check();
   await app.command({ type: 'recover', id: job.id, action: 'retry' });
   expect((await app.state()).jobs[0].wakeAt).toBeGreaterThan(first.wakeAt);
   await failNextCreate();

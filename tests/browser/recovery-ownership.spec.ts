@@ -36,9 +36,11 @@ test('an interrupted capture explains which source tabs closed and how to pause 
     'May still be open',
     'Snoozer hasn’t tried to close it',
   ]);
-  await app.page.getByRole('radio', { name: 'Leave my tabs open and pause', exact: true }).check();
+  await app.page.getByRole('button', { name: 'Finish snoozing these tabs' }).click();
+  const confirm = app.page.getByRole('dialog', { name: 'Close remaining tabs?' });
+  await confirm.getByRole('button', { name: 'Cancel' }).click();
+  expect((await app.tabs()).filter((tab) => tab.url === url)).toHaveLength(1);
   await expect(app.page.getByText('This snooze will stay paused', { exact: false })).toBeVisible();
-  await app.page.getByRole('checkbox', { name: 'I checked my open tabs' }).check();
   await app.page.getByRole('button', { name: 'Leave my tabs open and pause', exact: true }).click();
   await expect.poll(async () => (await app.state()).jobs[0].status).toBe('paused');
   const after = await app.state();

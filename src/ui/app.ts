@@ -1988,6 +1988,7 @@ async function recoveryEditor(job: Job, content: HTMLElement, view: State): Prom
     ),
     recoveryMemberList(job),
   );
+  form.classList.add('recovery-editor');
   const capture = Boolean(job.capture);
   type RecoveryAction = Extract<Command, { type: 'recover' }>['action'];
   const repeating = Boolean(job.recurrence || job.startupRecurring);
@@ -2016,12 +2017,12 @@ async function recoveryEditor(job: Job, content: HTMLElement, view: State): Prom
         [
           'resume',
           'Finish opening the tabs',
-          'Use this if some pages are missing. Snoozer continues the interrupted attempt and leaves confirmed pages alone.',
+          'Continue opening missing pages. Pages already confirmed stay open.',
         ],
         [
           'retry',
           'Reopen all saved tabs',
-          'Start over if the pages are missing and resuming did not work. This can duplicate any pages already open.',
+          'Start over with a fresh copy of every saved page. Pages already open may be duplicated.',
         ],
       ];
   options.push([
@@ -2029,47 +2030,16 @@ async function recoveryEditor(job: Job, content: HTMLElement, view: State): Prom
     'Delete this snooze',
     'Remove the schedule and cancel future wakes. Open pages stay open. You can restore the schedule as paused for seven days.',
   ]);
-  const choices = node('fieldset', '', 'recovery-choices');
-  choices.append(node('legend', 'What would you like to do?'));
-  const ack = checkbox('I checked my open tabs.');
-  const submit = node('button', '', 'primary');
-  submit.type = 'submit';
-  submit.disabled = true;
-  let action: RecoveryAction = sessionReason ? 'complete' : 'resume';
-  for (const [value, title, description] of options) {
-    const radio = input('radio', value);
-    radio.name = 'recovery-action';
-    radio.checked = value === action;
-    radio.disabled = value === 'resume' && Boolean(sessionReason);
-    const choice = node('label', '', 'check');
-    const help = node('span', description, 'hint');
-    help.id = 'recovery-help-' + value;
-    radio.setAttribute('aria-describedby', help.id);
-    choice.append(radio, node('b', title));
-    choices.append(choice, help);
-    if (radio.checked) submit.textContent = title;
-    radio.addEventListener('change', () => {
-      action = value;
-      submit.textContent = title;
-      submit.className = value === 'delete' ? 'danger' : 'primary';
-      ack.input.checked = false;
-      submit.disabled = true;
-    });
-  }
-  ack.input.addEventListener('change', () => {
-    submit.disabled = !ack.input.checked;
-  });
-  form.append(choices, ack.label, submit);
-  form.addEventListener('submit', (e) => {
-    e.preventDefault();
-    void run(async () => {
-      if (!ack.input.checked)
-        throw new Error('Check the acknowledgement before applying a recovery choice.');
-      await send({
-        type: 'recover',
-        id: job.id,
-        action,
-      });
+  const choices = group('recovery-choices');
+  choices.setAttribute('role', 'group');
+  choices.setAttribute('aria-label', 'Recovery actions');
+  form.append(choices);
+
+  const apply = async (action: RecoveryAction) => {
+    if (form.inert) return;
+    form.inert = true;
+    try {
+      await send({ type: 'recover', id: job.id, action });
       editorOpen = false;
       renderDashboard();
       const current = state.jobs.find((item) => item.id === job.id);
@@ -2081,8 +2051,69 @@ async function recoveryEditor(job: Job, content: HTMLElement, view: State): Prom
         feedback('Snooze paused. Activate it in Scheduled tabs when you want it to wake.');
       else if (current?.status === 'restoring') feedback('Chrome is opening the remaining tabs.');
       else feedback(capture ? 'Snooze saved.' : 'Recovery finished.');
-    }, submit);
-  });
+    } finally {
+      form.inert = false;
+    }
+  };
+
+  for (const [action, title, description] of options) {
+    const confirmation =
+      action === 'delete'
+        ? 'Delete snooze'
+        : action === 'retry'
+          ? 'Reopen all tabs'
+          : capture && action === 'resume'
+            ? 'Close remaining tabs'
+            : undefined;
+    const choice = button(
+      '',
+      async () => {
+        if (!confirmation) return apply(action);
+        const dialog = node('dialog', '', 'recovery-confirm');
+        const heading = node('h2', confirmation + '?');
+        heading.id = 'recovery-confirm-title';
+        const detail = node('p', description);
+        detail.id = 'recovery-confirm-detail';
+        dialog.setAttribute('aria-labelledby', heading.id);
+        dialog.setAttribute('aria-describedby', detail.id);
+        const cancel = button('Cancel', () => dialog.close());
+        cancel.autofocus = true;
+        const confirm = button(
+          confirmation,
+          async () => {
+            dialog.close();
+            await apply(action);
+          },
+          action === 'delete' ? 'danger' : 'primary',
+        );
+        dialog.append(heading, node('b', job.title), detail, group('row', cancel, confirm));
+        dialog.addEventListener(
+          'close',
+          () => {
+            dialog.remove();
+            if (choice.isConnected && !form.inert) choice.focus();
+          },
+          { once: true },
+        );
+        form.append(dialog);
+        dialog.showModal();
+      },
+      'recovery-choice',
+    );
+    const name = node('b', title);
+    name.id = 'recovery-label-' + action;
+    const help = node('span', description, 'hint');
+    help.id = 'recovery-help-' + action;
+    choice.setAttribute('aria-labelledby', name.id);
+    choice.setAttribute('aria-describedby', help.id);
+    if (confirmation) choice.setAttribute('aria-haspopup', 'dialog');
+    if (action === 'delete') choice.classList.add('danger');
+    choice.disabled = action === 'resume' && Boolean(sessionReason);
+    if (choice.disabled)
+      help.textContent = 'The original browser session ended. Choose another action.';
+    choice.append(name, help);
+    choices.append(choice);
+  }
 }
 
 function renderHistory(content: HTMLElement, view = state): void {
