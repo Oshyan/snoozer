@@ -147,6 +147,23 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
   void handleCommand(message as Command).then(respond);
   return true;
 });
+// Browser commands have no form of their own. Review any pending input in
+// its owning document before dispatching the command against the original tab.
+async function allowBrowserAction() {
+  let draft;
+  try {
+    draft = await chrome.runtime.sendMessage({ type: 'find-draft' });
+  } catch (error) {
+    return error instanceof Error && error.message.includes('Receiving end does not exist');
+  }
+  if (!draft?.documentKey) return true;
+  return await chrome.runtime
+    .sendMessage({ type: 'review-draft', documentKey: draft.documentKey })
+    .then(
+      (answer) => answer === true,
+      () => false,
+    );
+}
 async function quickSnooze(
   scope: 'tab' | 'window',
   tab?: chrome.tabs.Tab,
@@ -155,6 +172,7 @@ async function quickSnooze(
 ) {
   // Snapshot the invocation before a queued journal read can outlast a focus change.
   const target = tab ?? (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
+  if (!(await allowBrowserAction())) return;
   const state = await engine.dispatch({ type: 'state' });
   let result = state;
   if (state.ok && state.state) {
@@ -201,6 +219,9 @@ async function quickSnooze(
   }
   await signal();
 }
+chrome.tabGroups.onRemoved.addListener((group) => {
+  void chrome.storage.session.remove('group-source:' + group.id);
+});
 chrome.alarms.onAlarm.addListener(reconcile);
 chrome.runtime.onStartup.addListener(
   () => void engine.dispatch({ type: 'reconcile', browserStarted: true }).then(signal),
@@ -246,6 +267,7 @@ chrome.runtime.onInstalled.addListener(() => {
   reconcile();
 });
 async function openChooser(tab: chrome.tabs.Tab) {
+  if (!(await allowBrowserAction())) return;
   const key = 'chooser-' + crypto.randomUUID();
   await chrome.storage.session.set({
     [key]: { tabId: tab.id, windowId: tab.windowId, url: tab.url },
@@ -273,20 +295,18 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   else if (info.menuItemId === 'choose') void openChooser(tab);
 });
 chrome.commands.onCommand.addListener((command, tab) => {
-  if (command === 'open-dashboard')
-    void chrome.tabs.create({ url: chrome.runtime.getURL('dashboard.html') });
+  if (command === 'open-dashboard') void openDashboard('dashboard.html');
   else if (command === 'snooze-tab-tomorrow') void quickSnooze('tab', tab);
   else if (command === 'snooze-window-tomorrow') void quickSnooze('window', tab);
   else if (command === 'repeat-last') void quickSnooze('tab', tab, undefined, true);
   else void chrome.action.openPopup();
 });
+async function openDashboard(page: string) {
+  if (await allowBrowserAction()) await chrome.tabs.create({ url: chrome.runtime.getURL(page) });
+}
 chrome.notifications.onClicked.addListener(
   (id) =>
-    void chrome.tabs.create({
-      url: chrome.runtime.getURL(
-        id.startsWith('recovery:') ? 'dashboard.html#recovery' : 'dashboard.html',
-      ),
-    }),
+    void openDashboard(id.startsWith('recovery:') ? 'dashboard.html#recovery' : 'dashboard.html'),
 );
 void chrome.commands.getAll().then(updateToolbarTooltip);
 reconcile();

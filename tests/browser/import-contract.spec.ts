@@ -295,3 +295,55 @@ test('every preserved record is reachable in preview and after import', async ({
   await page.getByRole('button', { name: 'Previous records' }).click();
   await expect(page.getByText('1–100 of 101')).toBeVisible();
 });
+
+test('a corrected preview retires its earlier error and repeated snapshot reviews have one confirmation', async ({
+  app,
+}) => {
+  const page = app.page;
+  await page.getByRole('button', { name: 'Import & backups' }).click();
+  const text = page.getByLabel('Export contents');
+  const preview = page.getByRole('button', { name: 'Preview import' });
+  await text.fill('{');
+  await preview.click();
+  await expect(page.getByRole('status')).toContainText('not valid JSON');
+  await text.fill(
+    JSON.stringify([
+      {
+        title: 'Example reading',
+        url: 'https://example.com/read',
+        when: Date.now() + 86400000,
+        sleepStart: Date.now(),
+      },
+    ]),
+  );
+  await preview.click();
+  await expect(page.getByRole('button', { name: 'Import paused' })).toBeVisible();
+  await expect(page.getByRole('status', { includeHidden: true })).not.toContainText(
+    'not valid JSON',
+  );
+  await page.getByRole('button', { name: 'Import paused' }).click();
+  await page.getByRole('button', { name: 'Show local backups' }).click();
+  const review = page.getByRole('button', { name: 'Review restore' }).first();
+  await review.click();
+  await review.click();
+  await expect(page.getByRole('button', { name: 'Restore paused', exact: true })).toHaveCount(1);
+});
+
+test('a complete restore displays matching paused schedules together before activation', async ({
+  app,
+}) => {
+  const archive = emptyState();
+  archive.settings.groupMatchingSchedules = true;
+  archive.jobs = [syntheticJob(1, { wakeAt: future }), syntheticJob(2, { wakeAt: future })];
+  await app.command({
+    type: 'restore-archive',
+    text: JSON.stringify({ format: 'snoozer', version: 1, state: archive }),
+  });
+  await app.page.reload();
+  await expect(app.page.locator('.schedule-group')).toHaveCount(1);
+  await expect(app.page.getByRole('button', { name: 'Wake now', exact: true })).not.toBeVisible();
+  expect((await app.state()).jobs.map((j) => [j.status, j.error])).toEqual([
+    ['paused', undefined],
+    ['paused', undefined],
+  ]);
+});

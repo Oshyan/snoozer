@@ -1,4 +1,4 @@
-import { recurrenceKey, type Job } from '../core/model';
+import { recurrenceKey, scheduleError, type Job } from '../core/model';
 
 /** Display groups only. Jobs, identities, windows and wake behavior stay intact.
  * Groups follow their first occurrence in the input; members retain input order.
@@ -14,13 +14,13 @@ export function groupMatchingSchedules(jobs: readonly Job[]): Job[][] {
       !['scheduled', 'paused'].includes(job.status) ||
       job.occurrence ||
       job.capture ||
-      job.error
+      scheduleError(job)
     ) {
       groups.push([job]);
       continue;
     }
     const key = JSON.stringify([
-      job.wakeAt,
+      job.wakeOnStartup ? null : job.wakeAt,
       job.status,
       Boolean(job.wakeOnStartup),
       Boolean(job.startupRecurring),

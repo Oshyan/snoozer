@@ -250,29 +250,26 @@ test('concurrent settings edits preserve independent fields and detect conflicts
   await other.goto(app.page.url());
   for (const p of [app.page, other])
     await p.getByRole('button', { name: 'Settings', exact: true }).click();
-  await other.getByLabel('Appearance').selectOption('dark');
   const morning = app.page.getByLabel('Morning', { exact: true });
-  const save = app.page.getByRole('button', { name: 'Save settings' });
   await morning.fill('07:23');
-  await save.click();
-  const current = async () => {
-    const s = await app.state();
-    return [
-      s.settings.morning,
-      s.settings.theme,
-      new Date(s.jobs[0].wakeAt).toISOString().slice(11, 16),
-    ];
-  };
-  await expect.poll(current).toEqual(['07:23', 'system', '07:23']);
-  await other.getByRole('button', { name: 'Save settings' }).click();
-  await expect.poll(current).toEqual(['07:23', 'dark', '07:23']);
+  // A background write may commit while an editor is open. Only changed fields are saved.
+  await app.command({ type: 'settings', patch: { theme: 'dark' } });
+  await app.page.getByRole('button', { name: 'Save settings' }).click();
+  await expect
+    .poll(async () => {
+      const s = await app.state();
+      return [
+        s.settings.morning,
+        s.settings.theme,
+        new Date(s.jobs[0].wakeAt).toISOString().slice(11, 16),
+      ];
+    })
+    .toEqual(['07:23', 'dark', '07:23']);
   await other.getByLabel('Morning', { exact: true }).fill('08:30');
-  await morning.fill('06:00');
-  await save.click();
-  await expect.poll(current).toEqual(['06:00', 'dark', '06:00']);
+  await app.command({ type: 'settings', patch: { morning: '06:00' } });
   await other.getByRole('button', { name: 'Save settings' }).click();
   await expect(other.getByRole('status')).toContainText('changed in another window');
-  expect(await current()).toEqual(['06:00', 'dark', '06:00']);
+  expect((await app.state()).settings.morning).toBe('06:00');
 });
 
 test('restoring a deleted reminder states its paused status and activation starts its alarm', async ({

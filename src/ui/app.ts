@@ -1,8 +1,14 @@
+import { beforeDraftAction, trackDraft, hasDraft, installDraftGuard } from './drafts';
 import { archiveHeader } from '../core/archive-stream';
 import { archivePort, recoveryPort, saveArchiveFile } from '../platform/archive-port';
 import { datasetGeneration, jobVersion, reviewedView } from '../core/view-command';
 import { readBrowserSession } from '../platform/browser';
-import { importDisplayZone, recurrenceKey, recoverySessionMessage } from '../core/model';
+import {
+  importDisplayZone,
+  recurrenceKey,
+  recoverySessionMessage,
+  scheduleError,
+} from '../core/model';
 import { sendCommand } from '../platform/command-port';
 import {
   ARCHIVE_FILE_LIMIT,
@@ -83,10 +89,12 @@ function reloadAfterRestore() {
 let state: State;
 let updateCaptureFeedback: ((snapshot: State) => void) | undefined;
 let section = location.hash.slice(1) || 'pending';
+let sectionEntry = navigation.currentEntry?.key;
 let settingsDirty = false;
 let lastImportedText = '';
 let pendingRefresh = false;
 let historyPage = 0;
+let revealScheduledId: string | undefined;
 const lists = {
   pending: { query: '', filter: 'all', limit: 100 },
   recovery: { query: '', filter: 'all', limit: 100 },
@@ -137,6 +145,11 @@ function button(
     void run(() => action(b), b);
   });
   return b;
+}
+function independentButton(text: string, action: () => Promise<void>) {
+  const control = button(text, action);
+  control.dataset.independentAction = '';
+  return control;
 }
 function input(type: string, value = ''): HTMLInputElement {
   const e = node('input');
@@ -318,6 +331,7 @@ function recurrenceLabel(
 }
 async function refresh(force = false): Promise<void> {
   const editing = () =>
+    (!force && hasDraft()) ||
     settingsDirty ||
     root.querySelector('[data-import-draft]') ||
     (!force &&
@@ -351,7 +365,14 @@ async function mutate(command: ReviewedCommand, message: string): Promise<void> 
       return;
     }
   }
-  feedback(message);
+  if (
+    command.type === 'wake' &&
+    command.consume &&
+    command.ids.length === 1 &&
+    !state.jobs.some((j) => j.id === command.ids[0])
+  ) {
+    feedback('Opened the final occurrence. This repeat schedule has ended.');
+  } else feedback(message);
 }
 
 // Bind a control to the snapshot from which it was drawn, including across async confirmations.
@@ -453,6 +474,10 @@ function scheduleForm(
     rule?.frequency ?? 'daily',
   );
   const time = input('time', rule?.time ?? clock.value);
+  let exactTime = time.value;
+  time.addEventListener('input', () => {
+    exactTime = time.value;
+  });
   time.required = true;
   const timeSource = select(
     [
@@ -585,6 +610,10 @@ function scheduleForm(
       hour: 'numeric',
       minute: '2-digit',
       timeZone: resolveTimezone(zone.value),
+      ...(frequency.value === 'yearly' ||
+      localValue(ms, zone.value).slice(0, 4) !== localValue(Date.now(), zone.value).slice(0, 4)
+        ? { year: 'numeric' as const }
+        : {}),
       ...(zone.value !== 'local' ? { timeZoneName: 'short' as const } : {}),
     }).format(ms);
   const read = (): ScheduleChoice => {
@@ -647,7 +676,9 @@ function scheduleForm(
     timeSourceField.hidden = frequency.value === 'hourly';
     const followsDefault = frequency.value !== 'hourly' && timeSource.value !== 'custom';
     time.disabled = fields.hidden || frequency.value === 'hourly' || followsDefault;
-    if (followsDefault) time.value = state.settings[timeSource.value as 'morning' | 'evening'];
+    time.value = followsDefault
+      ? state.settings[timeSource.value as 'morning' | 'evening']
+      : exactTime;
     every.hidden = anchored.hidden = frequency.value !== 'interval';
     firstDate.hidden = frequency.value === 'interval' && !rule?.startDate;
     for (const control of fields.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
@@ -731,9 +762,12 @@ function scheduleForm(
   const zoneField = label('Time zone', zone);
   // Carry the chosen clock time into a newly enabled recurrence.
   let recurrenceInitialized = Boolean(rule || template);
+  clock.addEventListener('input', () => {
+    recurrenceInitialized = false;
+  });
   repeat.input.addEventListener('input', () => {
     if (repeat.input.checked && !recurrenceInitialized && clock.value) {
-      time.value = clock.value;
+      exactTime = time.value = clock.value;
       minute.value = String(Number(clock.value.slice(3)));
       recurrenceInitialized = true;
     }
@@ -1001,7 +1035,7 @@ async function renderPopup(): Promise<void> {
         );
       } else {
         feedback(
-          `${repeated ? 'Last schedule applied. ' : ''}Saved for ${wakeOnStartup ? 'the next browser startup' : formatTime(wakeAt)}.${excluded}`,
+          `${repeated ? 'Last schedule applied. ' : ''}Saved for ${wakeOnStartup ? 'the next browser startup' : formatTime(wakeAt)}.${excluded}${jobs.some((job) => job.kind === 'window') ? ' To bring this window back early, choose Wake now in Scheduled tabs.' : ''}`,
         );
       }
     };
@@ -1224,7 +1258,9 @@ async function renderPopup(): Promise<void> {
   drawChoices();
   const panel = group('shortcut-panel');
   panel.hidden = true;
+  const panelDraft = trackDraft(panel, 'shortcut customization', () => closeEditor());
   const closeEditor = () => {
+    panelDraft.clear();
     panel.hidden = true;
     panel.replaceChildren();
     customize.setAttribute('aria-expanded', 'false');
@@ -1233,7 +1269,7 @@ async function renderPopup(): Promise<void> {
   const customize = button(
     'Customize',
     () => {
-      if (!panel.hidden) return closeEditor();
+      if (!panel.hidden) return beforeDraftAction(null, closeEditor);
       panel.hidden = false;
       calendar.preview();
       customize.setAttribute('aria-expanded', 'true');
@@ -1257,12 +1293,14 @@ async function renderPopup(): Promise<void> {
             const form = scheduleForm(undefined, { rule });
             return { element: form.element, read: () => form.read().recurrence! };
           },
+          panelDraft.change,
         ),
       );
       panel.querySelector<HTMLElement>('input,button')?.focus();
     },
     'quiet small',
   );
+  panelDraft.related(customize);
   customize.setAttribute('aria-label', 'Customize shortcuts');
   customize.setAttribute('aria-expanded', 'false');
   const quick = group(
@@ -1300,6 +1338,18 @@ async function renderPopup(): Promise<void> {
     if (schedule) return schedule;
     const form = node('form', '', 'stack');
     form.id = 'popup-schedule';
+    const edit = trackDraft(form, 'the custom schedule', () => {
+      custom.open = false;
+      form.remove();
+      confirmation.replaceChildren();
+      schedule = undefined;
+      calendar.sync(Temporal.Now.plainDateISO(resolveTimezone(state.settings.timezone)));
+    });
+    edit.related(calendar.element);
+    edit.related(custom);
+    edit.related(confirmation);
+    edit.related(scopePicker);
+    edit.related(bundle.label);
     const submit = node('button', 'Snooze with this schedule', 'primary capture-submit');
     submit.type = 'submit';
     submit.setAttribute('form', form.id);
@@ -1328,6 +1378,7 @@ async function renderPopup(): Promise<void> {
             undefined,
             value.wallChoice,
           );
+          edit.clear();
         } finally {
           saving = false;
           draft.refresh();
@@ -1350,6 +1401,22 @@ async function renderPopup(): Promise<void> {
   main.append(footer);
   root.replaceChildren(main);
   updateRecoveryLink();
+}
+
+function showSection(next: string): void {
+  if (section === next) return;
+  section = next;
+  sectionEntry = navigation.currentEntry?.key;
+  lastImportedText = '';
+  selected.clear();
+  document.getElementById('content')?.replaceChildren(node('p', 'Loading…', 'hint'));
+  void run(async () => {
+    await send({ type: 'state' });
+    if (section === next) {
+      pendingRefresh = false;
+      renderDashboard();
+    }
+  });
 }
 
 function renderDashboard(): void {
@@ -1385,7 +1452,10 @@ function renderDashboard(): void {
     ['settings', 'Settings'],
   ]) {
     const b = button(title, () => {
-      location.hash = id;
+      if (section === id) return;
+      // The click already resolved conflicting drafts. Commit navigation in the same event.
+      history.pushState(null, '', '#' + id);
+      showSection(id);
     });
     b.setAttribute('aria-pressed', String(section === id));
     nav.append(b);
@@ -1401,6 +1471,16 @@ function renderDashboard(): void {
   root.replaceChildren(page);
 }
 
+function savedAddress(url: string): HTMLElement {
+  if (!eligibleUrl(url)) return node('span', url);
+  const link = node('a', url);
+  link.href = url;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.title = 'Open this saved page in a new tab';
+  return link;
+}
+
 function memberList(job: Job): HTMLDetailsElement {
   const details = node('details', '', 'member-details');
   details.append(
@@ -1414,7 +1494,7 @@ function memberList(job: Job): HTMLDetailsElement {
     const list = node('ol', '', 'members');
     for (const member of job.members) {
       const li = node('li', `${member.pinned ? 'Pinned · ' : ''}${member.title || member.url}`);
-      li.append(node('span', member.url));
+      li.append(savedAddress(member.url));
       if (member.group) li.append(node('span', `Group: ${member.group.title || 'Unnamed'}`));
       list.append(li);
     }
@@ -1600,7 +1680,8 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     }
     const body = group('job-body', heading, meta);
     if (job.members.length > 1) body.append(memberList(job));
-    if (job.error) body.append(node('p', job.error, 'notice'));
+    const error = scheduleError(job);
+    if (error) body.append(node('p', error, 'notice'));
     const actions = group('row job-actions');
     if (job.status === 'recovery') {
       actions.append(
@@ -1724,6 +1805,27 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     const currentKeys = new Set(groups.filter((jobs) => jobs.length > 1).map(scheduleGroupKey));
     for (const key of expandedGroups) if (!currentKeys.has(key)) expandedGroups.delete(key);
     for (const key of expandedLimits.keys()) if (!currentKeys.has(key)) expandedLimits.delete(key);
+    // Show the new result even when a previous search, group or page hid it.
+    if (revealScheduledId && !recovery) {
+      const groupIndex = groups.findIndex((jobs) =>
+        jobs.some((job) => job.id === revealScheduledId),
+      );
+      if (groupIndex >= 0) {
+        listView.limit = Math.max(listView.limit, groupIndex + 1);
+        const members = groups[groupIndex];
+        if (members.length > 1) {
+          const key = scheduleGroupKey(members);
+          expandedGroups.add(key);
+          expandedLimits.set(
+            key,
+            Math.max(
+              expandedLimits.get(key) ?? 100,
+              members.findIndex((job) => job.id === revealScheduledId) + 1,
+            ),
+          );
+        }
+      }
+    }
     displayedJobs = groups.slice(0, listView.limit).flat();
     const visibleIds = new Set(displayedJobs.filter(canManageSchedule).map((job) => job.id));
     for (const id of selected.keys()) if (!visibleIds.has(id)) selected.delete(id);
@@ -1831,6 +1933,7 @@ function openEditor(content: HTMLElement, title: string): HTMLFormElement {
   content.querySelector('.editor')?.remove();
   const form = node('form', '', 'editor');
   form.dataset.jobEditor = '';
+  trackDraft(form, title, () => form.remove());
   const heading = node('h2', title);
   heading.tabIndex = -1;
   form.append(
@@ -1907,7 +2010,7 @@ function editJob(job: Job, content: HTMLElement, view: State): void {
       save,
       ...(job.recurrence
         ? [
-            button('Open and consume next occurrence', async () => {
+            independentButton('Open and consume next occurrence', async () => {
               await mutate(
                 { type: 'wake', ids: [job.id], consume: true, expectedWakeAt: job.wakeAt },
                 'Opened and advanced to the following occurrence.',
@@ -1993,7 +2096,7 @@ function recoveryMemberList(job: Job, view: State, session?: string): HTMLElemen
         ? openingLabels[progress.phase]
         : 'Status unknown';
     const row = node('li');
-    let address: HTMLElement = node('span', member.url);
+    let address: HTMLElement = source?.closed ? savedAddress(member.url) : node('span', member.url);
     if (progress && progress.phase !== 'done' && eligibleUrl(member.url)) {
       const link = node('a', member.url);
       link.href = member.url;
@@ -2293,16 +2396,23 @@ function renderHistory(content: HTMLElement, view = state): void {
             void run(async () => {
               const requestId = submissions.get(at) ?? crypto.randomUUID();
               submissions.set(at, requestId);
-              await send({
+              const result = await send({
                 type: 'resnooze',
                 requestId,
                 id: entry.id,
                 wakeAt: at,
                 wallChoice: { value: when.value, zone: view.settings.timezone },
               });
+              const [created] = (result.data as { ids: string[] }).ids;
+              revealScheduledId = created;
+              Object.assign(lists.pending, { query: '', filter: 'all', limit: 100 });
               section = 'pending';
               location.hash = 'pending';
               renderDashboard();
+              root
+                .querySelector('[data-job-id="' + CSS.escape(created) + '"]')
+                ?.scrollIntoView({ block: 'nearest' });
+              revealScheduledId = undefined;
               feedback('New snooze created.');
             }, save);
           });
@@ -2363,6 +2473,10 @@ function archiveFileForm(view: State | undefined): HTMLFormElement {
     ack.label,
     submit,
   );
+  trackDraft(archiveForm, 'backup file restoration', () => {
+    file.value = '';
+    ack.input.checked = false;
+  });
   archiveForm.addEventListener('submit', (e) => {
     e.preventDefault();
     void run(async () => {
@@ -2467,6 +2581,7 @@ function renderData(content: HTMLElement): void {
               button(
                 'Review restore',
                 () => {
+                  backupList.querySelector('[data-restore-confirmation]')?.remove();
                   const confirm = group(
                     'notice stack',
                     node(
@@ -2496,6 +2611,8 @@ function renderData(content: HTMLElement): void {
                       'danger',
                     ),
                   );
+                  trackDraft(confirm, 'snapshot restoration', () => confirm.remove());
+                  confirm.dataset.restoreConfirmation = '';
                   backupList.append(confirm);
                 },
                 'small',
@@ -2545,6 +2662,14 @@ function renderData(content: HTMLElement): void {
     previewArea.replaceChildren();
     redrawPreview = undefined;
   };
+  const discardImport = () => {
+    text.value = file.value = lastImportedText = '';
+    groupImported.input.checked = Boolean(reviewedGrouping);
+    invalidatePreview();
+    delete form.dataset.importDraft;
+    feedback('');
+  };
+  const importDraft = trackDraft(form, 'the import preview', discardImport);
   file.addEventListener('change', () => {
     void run(async () => {
       invalidatePreview();
@@ -2580,11 +2705,8 @@ function renderData(content: HTMLElement): void {
       button(
         'Clear draft',
         () => {
-          text.value = '';
-          file.value = '';
-          invalidatePreview();
-          lastImportedText = '';
-          delete form.dataset.importDraft;
+          discardImport();
+          importDraft.clear();
           if (pendingRefresh) void refresh(true);
         },
         'quiet',
@@ -2601,6 +2723,7 @@ function renderData(content: HTMLElement): void {
       const approvedText = text.value;
       const r = await send({ type: 'preview-import', text: approvedText });
       if (version !== draftVersion || approvedText !== text.value || !form.isConnected) return;
+      feedback('');
       const data = r.data as ImportPlan;
       if (
         !data?.clock ||
@@ -2960,8 +3083,17 @@ function renderSettings(content: HTMLElement): void {
     );
   const updateDraft = () => {
     settingsDirty = changedControls().length > 0;
+    if (!settingsDirty) settingsDraft.clear();
     feedback('');
   };
+  const settingsDraft = trackDraft(form, 'Settings', () => {
+    settingsDirty = false;
+    // Rebuild just this form. The independent action that requested the discard stays connected.
+    const replacement = node('section');
+    renderSettings(replacement);
+    form.replaceWith(replacement.querySelector('form')!);
+    feedback('');
+  });
   form.addEventListener('input', updateDraft);
   form.addEventListener('change', updateDraft);
   form.addEventListener('submit', (e) => {
@@ -3050,19 +3182,23 @@ async function start(): Promise<void> {
   if (!popup)
     window.addEventListener('hashchange', () => {
       const next = location.hash.slice(1) || 'pending';
-      if (section === next) return;
-      section = next;
-      lastImportedText = '';
-      selected.clear();
-      const content = document.getElementById('content');
-      content?.replaceChildren(node('p', 'Loading…', 'hint'));
-      void run(async () => {
-        await send({ type: 'state' });
-        if (section === next) {
-          pendingRefresh = false;
-          renderDashboard();
-        }
-      });
+      if (section === next) {
+        sectionEntry = navigation.currentEntry?.key;
+        return;
+      }
+      const destination = navigation.currentEntry?.key;
+      beforeDraftAction(
+        null,
+        () => {
+          if ((location.hash.slice(1) || 'pending') !== next) return;
+          showSection(next);
+        },
+        () => {
+          // Return to the original entry so cancelling Back also preserves its destination.
+          if (sectionEntry && navigation.currentEntry?.key === destination)
+            void navigation.traverseTo(sectionEntry).finished?.catch(() => {});
+        },
+      );
     });
   window.addEventListener('focus', () => {
     if (!popup) void run(() => refresh());
@@ -3161,6 +3297,7 @@ function renderStartupRecovery(error: unknown): void {
   root.replaceChildren(main);
   main.insertBefore(archiveFileForm(undefined), status);
 }
+installDraftGuard();
 void start().catch((error) => {
   feedback(error instanceof Error ? error.message : String(error), true);
   root.append(

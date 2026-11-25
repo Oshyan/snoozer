@@ -88,7 +88,7 @@ export type Job = {
   wakeOnStartup?: boolean;
   startupRecurring?: boolean;
   startupSession?: string;
-  bounds?: { left: number; top: number; width: number; height: number };
+  bounds?: { left: number; top: number; width: number; height: number; state?: 'maximized' };
   occurrence?: Occurrence;
   capture?: {
     notice?: RecoveryNotice;
@@ -400,6 +400,12 @@ export type ImportPlan = ImportPreview & {
 export function importDisplayZone(rule: Recurrence | undefined, clock: ImportClock): string {
   const zone = rule?.timezone ?? clock.timezone;
   return zone === 'local' ? clock.localZone : zone;
+}
+
+// Older archives encoded a successful restore as a per-job error.
+export const legacyRestoreNotice = 'Restored from a complete backup. Review before activating.';
+export function scheduleError(job: Job): string | undefined {
+  return job.status === 'paused' && job.error === legacyRestoreNotice ? undefined : job.error;
 }
 
 export function recurrenceKey(rule: Recurrence | undefined): unknown {

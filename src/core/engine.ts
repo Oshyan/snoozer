@@ -1056,6 +1056,7 @@ export class Engine {
           ? {
               bounds: {
                 width: window.width,
+                ...(window.state === 'maximized' ? { state: 'maximized' as const } : {}),
                 height: window.height,
                 left: window.left ?? 0,
                 top: window.top ?? 0,

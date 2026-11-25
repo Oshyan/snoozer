@@ -126,5 +126,7 @@ test('leaving an edit reads the newly committed section on the first visit', asy
   await expect.poll(async () => (await app.state()).history.length).toBe(1);
   await expect(page.getByLabel('Title', { exact: true })).toHaveValue('Draft title');
   await page.getByRole('button', { name: 'History', exact: true }).click();
+  await page.getByRole('button', { name: 'Discard and continue' }).click();
+  await expect(page.getByRole('heading', { name: 'Snooze history', exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: reading.title, exact: true })).toBeVisible();
 });

@@ -175,3 +175,19 @@ describe('display-only schedule grouping', () => {
     ).toEqual([['calendar'], ['startup'], ['repeating', 'matching'], ['other-session']]);
   });
 });
+
+it('groups the actual trigger even after paused backup restoration, keeping genuine failures visible', () => {
+  const startup = { wakeOnStartup: true, status: 'paused' as const };
+  expect(
+    ids([
+      tab('first', { ...startup, wakeAt: 1000 }),
+      tab('earlier restore', {
+        ...startup,
+        wakeAt: 3000,
+        error: 'Restored from a complete backup. Review before activating.',
+      }),
+      tab('failure', { ...startup, error: 'The destination window is unavailable.' }),
+      tab('timed', { status: 'paused' }),
+    ]),
+  ).toEqual([['first', 'earlier restore'], ['failure'], ['timed']]);
+});

@@ -199,6 +199,7 @@ export function createShortcutEditor(
   onError: (message: string) => void,
   titles: ReadonlyMap<string, string> | undefined,
   recurringEditor: RecurringEditor,
+  changed: () => void,
 ): HTMLElement {
   const pinned = [...(settings.popupShortcuts ?? defaultPopupShortcuts)];
   const custom = [...(settings.customShortcuts ?? [])];
@@ -230,6 +231,7 @@ export function createShortcutEditor(
       settings,
       recurringEditor,
       (item) => {
+        changed();
         if (previous) custom.splice(custom.indexOf(previous), 1, item);
         else {
           custom.push(item);
@@ -256,6 +258,7 @@ export function createShortcutEditor(
       const option = button(
         title,
         () => {
+          changed();
           if (value) icons[key] = value;
           else delete icons[key];
           back();
@@ -314,6 +317,7 @@ export function createShortcutEditor(
         const editButton = button('Edit', () => edit(item));
         editButton.setAttribute('aria-label', `Edit ${name}`);
         const remove = button('Delete', () => {
+          changed();
           custom.splice(custom.indexOf(item), 1);
           delete icons[key];
           if (index !== -1) pinned.splice(index, 1);
@@ -327,6 +331,7 @@ export function createShortcutEditor(
         for (const step of [-1, 1]) {
           const direction = step < 0 ? 'up' : 'down';
           const order = button(step < 0 ? '↑' : '↓', () => {
+            changed();
             const target = index + step;
             [pinned[index], pinned[target]] = [pinned[target], pinned[index]];
             draw();

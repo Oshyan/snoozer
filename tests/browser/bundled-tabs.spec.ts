@@ -282,6 +282,7 @@ for (const keepOriginal of [true, false]) {
       selected.some((source) => source.url === tab.url),
     );
     expect(returned).toHaveLength(2);
+    expect(new Set(returned.map((tab) => tab.groupId)).size).toBe(1);
     for (const tab of returned) {
       expect(tab.windowId).toBe(selected[0].windowId);
       expect(tab.groupId).toBeGreaterThanOrEqual(0);

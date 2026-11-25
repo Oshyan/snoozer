@@ -180,6 +180,10 @@ export class ChromeBrowser implements Browser {
     );
     if (created?.id === undefined || created.tabs?.[0]?.id === undefined)
       throw new Error('The destination window is unavailable.');
+    // Chrome rejects a maximized initial state with an unfocused window on some platforms.
+    // Once Chrome acknowledges creation, layout is best effort and must never retry creation.
+    if (bounds?.state === 'maximized')
+      await chrome.windows.update(created.id, { state: 'maximized' }).catch(() => {});
     return { windowId: created.id, tabId: created.tabs[0].id };
   }
   async createTab(windowId: number, url: string) {
@@ -332,27 +336,33 @@ export class ChromeBrowser implements Browser {
       const present = new Set(tabs.map((tab) => tab.id));
       const remaining = members.filter((id) => present.has(id));
       if (!remaining.length) continue;
-      const original =
-        job.kind === 'tab'
-          ? tabs.find(
-              (tab) =>
-                tab.groupId >= 0 &&
-                capturedGroupKey(job.occurrence!.session, windowId, tab.groupId) === meta.id,
-            )
-          : undefined;
-      if (original) {
+      const liveGroups = [...new Set(tabs.map((t) => t.groupId).filter((id) => id >= 0))];
+      const nativeSource = job.kind === 'tab' && /^[a-f0-9-]{36}:\d+:\d+$/i.test(meta.id);
+      let groupId = nativeSource
+        ? liveGroups.find(
+            (id) => capturedGroupKey(job.occurrence!.session, windowId, id) === meta.id,
+          )
+        : undefined;
+      if (nativeSource && groupId === undefined && liveGroups.length) {
+        const sources = await chrome.storage.session.get(
+          liveGroups.map((id) => 'group-source:' + id),
+        );
+        groupId = liveGroups.find((id) => sources['group-source:' + id] === meta.id);
+      }
+      if (groupId !== undefined) {
         await chrome.tabs.group({
-          groupId: original.groupId,
+          groupId,
           tabIds: remaining as [number, ...number[]],
         });
         // Activating a tab in a collapsed group would expand the user's group.
-        if (activate >= 0 && (await this.group(original.groupId)).collapsed) activate = -1;
+        if (activate >= 0 && (await this.group(groupId)).collapsed) activate = -1;
         continue;
       }
-      const groupId = await chrome.tabs.group({
+      groupId = await chrome.tabs.group({
         tabIds: remaining as [number, ...number[]],
         createProperties: { windowId },
       });
+      if (nativeSource) await chrome.storage.session.set({ ['group-source:' + groupId]: meta.id });
       await chrome.tabGroups.update(groupId, {
         title: meta.title,
         color: meta.color as chrome.tabGroups.Color,

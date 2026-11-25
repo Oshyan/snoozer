@@ -312,3 +312,32 @@ for (const origin of ['History', 'link menu']) {
       .toBe(newest.wakeAt);
   });
 }
+
+test('a browser shortcut resolves pending edits before closing its original target', async ({
+  app,
+}) => {
+  const page = app.page;
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const morning = page.getByLabel('Morning', { exact: true });
+  const saved = await morning.inputValue();
+  await morning.fill('14:15');
+  const target = await app.context.newPage();
+  await target.goto('https://example.com/invoked');
+  const tab = (await app.tabs()).find((t) => t.url === target.url())!;
+  const worker = await app.worker();
+  const invoke = () =>
+    worker.evaluate(
+      (t) => (globalThis as typeof globalThis & Listeners).invokeShortcut('snooze-tab-tomorrow', t),
+      tab,
+    );
+  await invoke();
+  await page.getByRole('button', { name: 'Keep editing' }).click();
+  expect(await morning.inputValue()).toBe('14:15');
+  expect((await app.tabs()).some((t) => t.id === tab.id)).toBe(true);
+  await invoke();
+  await page.getByRole('button', { name: 'Discard and continue' }).click();
+  await expect
+    .poll(async () => (await app.state()).jobs.map((j) => j.members[0].url))
+    .toEqual(['https://example.com/invoked']);
+  expect((await app.state()).settings.morning).toBe(saved);
+});

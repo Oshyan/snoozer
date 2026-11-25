@@ -354,6 +354,15 @@ for (const desktop of ['wide', 'narrow'] as const) {
       await app.page.evaluate(() => {
         const doc = chrome.extension.getViews({ type: 'popup' })[0].document;
         doc.querySelector<HTMLElement>('.more-times summary')!.click();
+        const discard = [...doc.querySelectorAll<HTMLButtonElement>('dialog[open] button')].find(
+          (b) => b.textContent === 'Discard and continue',
+        );
+        if (!discard) throw new Error('A new action must confirm discarding the calendar choice');
+        discard.click();
+        if (doc.querySelector('#popup-schedule'))
+          throw new Error('The discarded schedule is still open');
+        const dates = doc.querySelectorAll<HTMLButtonElement>('.month-grid button:not(:disabled)');
+        dates[1].click();
       });
       await expect
         .poll(geometry)

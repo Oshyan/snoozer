@@ -43,6 +43,10 @@ The biggest improvement for me over the other snoozers I’ve used is the little
 
 Backup files include tab titles and URLs, so keep them somewhere private. See the [privacy policy](PRIVACY.md).
 
+## How do I undo a whole-window snooze?
+
+Open **Scheduled tabs** and choose **Wake now** on the window. Snoozer closes its tabs individually so it can preserve progress if a page asks about unsaved changes. Chrome’s **Reopen closed tab** can reopen one of those pages while the saved window is still scheduled.
+
 ## Why does Snoozer briefly open a blank tab?
 
 Opening a saved URL directly works well for an uninterrupted wake. Now say you already have an article open, and a snoozed window contains two more copies. If Chrome opens one and then stops Snoozer’s background worker, the address alone can’t tell Snoozer whether it already created that copy.

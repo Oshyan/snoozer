@@ -14,6 +14,7 @@ import {
   eligibleUrl,
   importDisplayZone,
   recurrenceKey,
+  scheduleError,
 } from './model';
 import { checkNativeStateDepth, fitsArchive } from './archive';
 import { MAX_JOB_MEMBERS, record, validateJob, validateState } from './validation';
@@ -462,7 +463,7 @@ export function prepareNativeState(state: unknown): State {
 export function pauseRestoredState(next: State): State {
   // An archive or snapshot may contain the same IDs and revisions as the current installation.
   next.generation = crypto.randomUUID();
-  const restoredMessage = 'Restored from a complete backup. Review before activating.';
+
   const pause = (job: Job): void => {
     const journal = {
       status: job.status,
@@ -473,7 +474,8 @@ export function pauseRestoredState(next: State): State {
     };
     if (
       job.status !== 'paused' ||
-      job.error !== restoredMessage ||
+      !job.restoreJournals ||
+      scheduleError(job) ||
       job.occurrence ||
       job.capture ||
       job.startupSession
@@ -490,7 +492,7 @@ export function pauseRestoredState(next: State): State {
     delete job.capture;
     delete job.occurrence;
     delete job.startupSession;
-    job.error = restoredMessage;
+    delete job.error;
   };
   next.jobs.forEach(pause);
   next.trash.forEach((entry) => pause(entry.job));

@@ -145,6 +145,7 @@ test('unsaved import and settings drafts survive unrelated background changes', 
   );
   await expect(app.page.getByLabel('Export contents')).toHaveValue(draft);
   await app.page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await app.page.getByRole('button', { name: 'Discard and continue' }).click();
   await app.page.getByLabel('Morning', { exact: true }).fill('08:25');
   await app.page.getByRole('heading', { name: 'Settings', exact: true }).click();
   await app.command({
@@ -341,6 +342,7 @@ test('Settings reports only changes belonging to the current draft', async ({ ap
   await expect(status).toBeEmpty();
   await appearance.selectOption('dark');
   await go('Scheduled');
+  await go('Discard and continue');
   await expect(status).toBeEmpty();
   await go('Settings');
   await expect(appearance).toHaveValue('system');

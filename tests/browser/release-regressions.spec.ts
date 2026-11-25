@@ -6,12 +6,10 @@ import { test, expect, syntheticJob } from './harness';
 test('a stale title edit cannot rewind a consumed occurrence', async ({ app }) => {
   const job = await app.captureWindow(['https://example.com/series'], true);
   await app.page.reload();
-  const second = await app.context.newPage();
-  await second.goto(app.page.url());
-  for (const page of [app.page, second])
-    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+  await app.page.getByRole('button', { name: 'Edit', exact: true }).click();
   await app.page.getByLabel('Title', { exact: true }).fill('Updated title');
-  await second.getByRole('button', { name: 'Open and consume next occurrence' }).click();
+  // Exercise a concurrent worker mutation independently of user-action draft confirmation.
+  await app.command({ type: 'wake', ids: [job.id], consume: true, expectedWakeAt: job.wakeAt });
   await expect.poll(async () => (await app.state()).history.length).toBe(1);
   const advanced = (await app.state()).jobs[0].wakeAt;
   expect(advanced).toBeGreaterThan(job.wakeAt);
