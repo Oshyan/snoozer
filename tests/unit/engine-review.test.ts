@@ -346,15 +346,52 @@ describe('floating hourly deadline after travel', () => {
       const j = job({ wakeAt: saved, deadlineBasis: basis, recurrence: rule });
       const rebased = reboundDeadline(j, emptyState().settings, to, clock(reference))!;
       expect(rebased.wakeAt).toBe(clock(expected));
-      expect(
-        reboundDeadline(
-          { ...j, wakeAt: rebased.wakeAt, deadlineBasis: rebased.basis },
-          emptyState().settings,
-          to,
-          clock(reference),
-        ),
-      ).toBeUndefined();
+      const away = { ...j, wakeAt: rebased.wakeAt, deadlineBasis: rebased.basis };
+      expect(reboundDeadline(away, emptyState().settings, to, clock(reference))).toBeUndefined();
+      expect(reboundDeadline(away, emptyState().settings, from, clock(reference))?.wakeAt).toBe(
+        saved,
+      );
     });
+  }
+});
+
+it('realigns a revised pre-upgrade hourly wake without regaining an unknown consumed hour', async () => {
+  const { reboundDeadline } = await import('../../src/core/recurrence');
+  const saved = now + 45 * 60000;
+  const j = job({
+    wakeAt: saved,
+    revision: 2,
+    recurrence: { frequency: 'hourly', time: '00:15', timezone: 'local' },
+    deadlineBasis: { zone: 'Asia/Kolkata', date: '2026-01-15', time: '18:15' },
+  });
+  // This 12:45Z wake could already be the result of travel after consuming 12:15Z.
+  expect(reboundDeadline(j, emptyState().settings, 'UTC', now)?.wakeAt).toBe(now + 75 * 60000);
+});
+
+it('retains the consumed instant even when an explicit first wake is off the hourly grid', async () => {
+  const first = now + 50 * 60000;
+  const { engine, store } = setup(
+    job({
+      wakeAt: first,
+      recurrence: { frequency: 'hourly', time: '00:15', timezone: 'local' },
+    }),
+  );
+  store.state.settings.historyLimit = 0;
+  const oldZone = process.env.TZ;
+  try {
+    process.env.TZ = 'UTC';
+    expect(await engine.dispatch({ type: 'wake', ids: ['job'], consume: true })).toMatchObject({
+      ok: true,
+    });
+    expect(store.state.history).toEqual([]);
+    expect(store.state.jobs[0].wakeAt).toBe(now + 75 * 60000);
+    process.env.TZ = 'Asia/Kolkata';
+    expect(await engine.dispatch({ type: 'reconcile' })).toMatchObject({ ok: true });
+    // Local :15 occurs at 12:45Z and 13:45Z. 12:45Z predates the consumed 12:50Z.
+    expect(store.state.jobs[0].wakeAt).toBe(now + 105 * 60000);
+  } finally {
+    if (oldZone === undefined) delete process.env.TZ;
+    else process.env.TZ = oldZone;
   }
 });
 

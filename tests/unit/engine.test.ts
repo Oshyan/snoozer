@@ -168,6 +168,45 @@ const capture = (tabId: number, scope: 'tab' | 'window' = 'tab') => ({
   request: { scope, windowId: 1, tabId, wakeAt: now + 10000, requestId: 'capture-one' },
 });
 describe('durable engine invariants', () => {
+  it.each(['closed', 'moved', 'navigated', 'navigating'] as const)(
+    'validates the entire submitted selection before capturing when a member has %s',
+    async (change) => {
+      const { store, browser, engine } = setup();
+      const url = 'https://example.com/selected';
+      const ids = [browser.add(url), browser.add(url)];
+      const selectedTabs = ids.map((id) => ({ id, url }));
+      const changed = browser.items.get(ids[1])!;
+      switch (change) {
+        case 'closed':
+          browser.items.delete(ids[1]);
+          break;
+        case 'moved':
+          changed.windowId = 2;
+          break;
+        case 'navigated':
+          changed.url = url + '/new';
+          break;
+        case 'navigating':
+          changed.pendingUrl = url + '/pending';
+          break;
+      }
+      const result = await engine.dispatch({
+        type: 'capture',
+        request: {
+          ...capture(ids[0]).request,
+          scope: 'selected',
+          selectedTabs,
+        },
+      });
+      expect(result).toMatchObject({
+        ok: false,
+        error: expect.stringContaining('selected page changed'),
+      });
+      expect(store.state.jobs).toEqual([]);
+      expect(browser.closed).toEqual([]);
+    },
+  );
+
   it('twenty pending sites leave capacity for newly due jobs and idle checks do not write state', async () => {
     const { store, browser, engine } = setup(Array.from({ length: 21 }, (_, i) => job(i)));
     browser.confirmNavigation = async (id) =>

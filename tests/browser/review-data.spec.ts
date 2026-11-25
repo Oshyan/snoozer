@@ -3,6 +3,52 @@ import { emptyState } from '../../src/core/model';
 import { reboundDeadline } from '../../src/core/recurrence';
 import { test, expect, syntheticJob } from './harness';
 
+test('older history can be re-snoozed and lowering retention takes effect on save', async ({
+  app,
+}) => {
+  const archive = emptyState();
+  archive.settings.historyLimit = 400;
+  archive.history = Array.from({ length: 301 }, (_, i) => ({
+    id: `history-${i}`,
+    at: Date.now() - i * 60000,
+    action: 'woke',
+    job: syntheticJob(i, { status: 'paused' }),
+  }));
+  await app.command({ type: 'restore-archive', archiveState: archive });
+  const page = app.page;
+  await page.reload();
+  await page.getByRole('button', { name: 'History', exact: true }).click();
+  const older = page.getByRole('button', { name: 'Older history' });
+  const newer = page.getByRole('button', { name: 'Newer history' });
+  await expect(newer).toBeDisabled();
+  for (let i = 0; i < 3; i++) {
+    await expect(page.locator('.list article')).toHaveCount(100);
+    await older.click();
+  }
+  await expect(older).toBeDisabled();
+  await expect(page.locator('.list article')).toHaveCount(1);
+  await expect(page.getByRole('heading', { name: 'Example 300' })).toBeVisible();
+  await newer.click();
+  await expect(page.getByRole('heading', { name: 'Example 200' })).toBeVisible();
+  await older.click();
+  await page.getByRole('button', { name: 'Snooze again' }).click();
+  await page.getByRole('button', { name: 'Create snooze' }).click();
+  await expect(page.getByRole('link', { name: 'Example 300' })).toBeVisible();
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByLabel('Recent history limit').fill('0');
+  await page.getByRole('button', { name: 'Save settings' }).click();
+  await expect(page.getByRole('status')).toContainText('Settings saved');
+  await app.stopWorker();
+  await page.getByRole('button', { name: 'History', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Nothing has woken yet.' })).toBeVisible();
+  const saved = await app.state();
+  expect(saved.settings.historyLimit).toBe(0);
+  expect(saved.history).toEqual([]);
+  expect(saved.jobs.map((job) => job.members[0].url)).toEqual([
+    archive.history[300].job.members[0].url,
+  ]);
+});
+
 test('a restored archive above the message limit can be reopened and exported losslessly', async ({
   app,
 }, info) => {

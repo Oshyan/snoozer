@@ -1,4 +1,19 @@
-import { test, expect } from './harness';
+import { test, expect, type ExtensionHarness } from './harness';
+
+// Change Chrome's selection after submission but before the worker reads window membership.
+async function changeHighlightDuringCapture(app: ExtensionHarness, keepId: number) {
+  await (
+    await app.worker()
+  ).evaluate((id) => {
+    const get = chrome.windows.get.bind(chrome.windows);
+    chrome.windows.get = (async (windowId: number) => {
+      chrome.windows.get = get;
+      const other = await chrome.tabs.get(id);
+      await chrome.tabs.highlight({ windowId, tabs: [other.index] });
+      return get(windowId);
+    }) as typeof chrome.windows.get;
+  }, keepId);
+}
 
 test('popup saves selected tabs as one bundle regardless of display grouping and restores their own window', async ({
   app,
@@ -28,6 +43,7 @@ test('popup saves selected tabs as one bundle regardless of display grouping and
   await popup.reload();
   await popup.getByRole('combobox', { name: 'Tabs to snooze' }).selectOption('selected');
   await popup.getByLabel('Wake selected tabs together in a new window', { exact: true }).check();
+  await changeHighlightDuringCapture(app, sources.tabs[1].id!);
   await popup.locator('[data-preset="tomorrow"]').click();
   await expect(popup.getByRole('status')).toContainText('Saved for');
   const captured = (await app.state()).jobs;
@@ -128,6 +144,7 @@ for (const bundle of [false, true]) {
     await popup
       .getByLabel('Wake selected tabs together in a new window', { exact: true })
       .setChecked(bundle);
+    await changeHighlightDuringCapture(app, sources.keepId!);
     await popup.getByRole('button', { name: 'Repeat last', exact: true }).click();
     await expect(popup.getByRole('status')).toContainText('Last schedule applied');
     const jobs = (await app.state()).jobs.filter((job) => job.id !== previous.id);

@@ -1,3 +1,4 @@
+import { Temporal } from '@js-temporal/polyfill';
 import { emptyState } from '../../src/core/model';
 import { expect, syntheticJob, test } from './harness';
 
@@ -73,4 +74,102 @@ test('a clock-rule change in one saved series leaves its neighbors, history and 
   expect(backup.state.trash.map((t) => t.job.id)).toEqual(['discarded-series']);
   await app.command({ type: 'restore-archive', text: JSON.stringify(backup) });
   expect((await app.state()).jobs.map((j) => j.status)).toEqual(['paused', 'paused']);
+});
+
+test('repeated fractional-zone travel keeps a consumed hour past the Chrome alarm and survives a worker restart', async ({
+  app,
+}) => {
+  const cdp = await app.context.newCDPSession(app.page);
+  await cdp.send('Emulation.setTimezoneOverride', { timezoneId: 'UTC' });
+  await app.command({ type: 'settings', patch: { historyLimit: 0 } });
+  const minute = 60000;
+  const first = Math.ceil(Date.now() / minute) * minute + 15 * minute;
+  const time = new Date(first).toISOString().slice(11, 16);
+  const urls = ['https://example.com/floating-hour', 'https://example.com/fixed-hour'];
+  for (const [index, zone] of ['local', 'UTC'].entries()) {
+    const win = await app.createWindow([urls[index]]);
+    await app.command({
+      type: 'capture',
+      request: {
+        scope: 'window',
+        windowId: win.id!,
+        requestId: 'hour-' + index,
+        wakeAt: first,
+        derivedWake: true,
+        recurrence: { frequency: 'hourly', time, timezone: zone },
+      },
+    });
+  }
+  const ids = (await app.state()).jobs.map((j) => j.id);
+  await app.command({ type: 'wake', ids, consume: true });
+  for (const [zone, minutesAfterFirst] of [
+    ['Asia/Kolkata', 30],
+    ['Asia/Kathmandu', 15],
+    ['UTC', 60],
+  ] as const) {
+    await cdp.send('Emulation.setTimezoneOverride', { timezoneId: zone });
+    await app.command({ type: 'reconcile' });
+    const state = await app.state();
+    const expected = first + minutesAfterFirst * minute;
+    expect(state.jobs.map((j) => j.wakeAt)).toEqual([expected, first + 60 * minute]);
+    expect((await app.page.evaluate(() => chrome.alarms.get('due')))?.scheduledTime).toBe(expected);
+    if (zone === 'Asia/Kolkata') await app.stopWorker();
+  }
+  expect((await app.state()).history).toHaveLength(0);
+  const tabs = await app.tabs();
+  expect(urls.map((url) => tabs.filter((tab) => tab.url === url).length)).toEqual([1, 1]);
+  await cdp.detach();
+});
+
+test('a floating daily series finishes its final two civil dates across the date line', async ({
+  app,
+}) => {
+  const origin = 'Pacific/Honolulu',
+    target = 'Pacific/Kiritimati';
+  const cdp = await app.context.newCDPSession(app.page);
+  await cdp.send('Emulation.setTimezoneOverride', { timezoneId: origin });
+  const date = Temporal.Now.plainDateISO(origin).add({ days: 3 });
+  const tomorrow = date.add({ days: 1 });
+  const at = (d: Temporal.PlainDate, z: string) =>
+    d.toPlainDateTime('09:00').toZonedDateTime(z).epochMilliseconds;
+  const url = 'https://example.com/daily';
+  const win = await app.createWindow([url]);
+  await app.command({
+    type: 'capture',
+    request: {
+      scope: 'window',
+      windowId: win.id!,
+      wakeAt: at(date, origin),
+      derivedWake: true,
+      requestId: 'daily',
+      recurrence: {
+        frequency: 'daily',
+        time: '09:00',
+        timezone: 'local',
+        until: tomorrow.toString(),
+      },
+    },
+  });
+  const { promise, resolve } = Promise.withResolvers<void>();
+  await app.context.route(url, async (route) => {
+    await promise;
+    await route.fulfill({ body: 'Ready', contentType: 'text/html' });
+  });
+  try {
+    const ids = (await app.state()).jobs.map((j) => j.id);
+    await app.command({ type: 'wake', ids, consume: true });
+    expect((await app.state()).jobs[0].status).toBe('restoring');
+    await cdp.send('Emulation.setTimezoneOverride', { timezoneId: target });
+    resolve();
+    await expect.poll(async () => (await app.state()).history.length).toBe(1);
+    const last = at(tomorrow, target);
+    expect((await app.state()).jobs).toMatchObject([{ status: 'scheduled', wakeAt: last }]);
+    expect((await app.page.evaluate(() => chrome.alarms.get('due')))?.scheduledTime).toBe(last);
+    await app.command({ type: 'wake', ids, consume: true });
+    await expect.poll(async () => (await app.state()).jobs.length).toBe(0);
+    expect((await app.state()).history.map((h) => h.job.wakeAt)).toEqual([last, at(date, origin)]);
+  } finally {
+    resolve();
+    await cdp.detach();
+  }
 });

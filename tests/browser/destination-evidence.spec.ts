@@ -1,3 +1,4 @@
+import { reviewedView } from '../../src/core/view-command';
 import { expect, test, type ExtensionHarness } from './harness';
 
 // Chrome still creates the real tab. Only the create reply is lost when this worker stops.
@@ -236,4 +237,85 @@ test('a later copy cannot supply a missing original creation event URL', async (
   await app.command({ type: 'reconcile' });
   expect((await app.state()).jobs).toMatchObject([{ id: job.id, status: 'recovery' }]);
   expect((await app.tabs()).find((t) => t.id === copy)?.url).toBe(original.url);
+});
+
+test('Recovery records late deliveries in the original window and waits for a fresh decision', async ({
+  app,
+}) => {
+  const urls = ['reading', 'moved', 'already-open'].map((path) => 'https://example.com/' + path);
+  const job = await app.captureWindow(urls, true);
+  const control = await app.createWindow(['https://example.com/control']);
+  const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  for (const [index, gate] of gates.entries()) {
+    await app.context.route(urls[index], async (route) => {
+      await gate.promise;
+      await route.fulfill({ contentType: 'text/html', body: '<title>Saved page</title>' });
+    });
+  }
+  try {
+    await app.command({ type: 'wake', ids: [job.id], consume: true });
+    const occurrence = (await app.state()).jobs[0].occurrence!;
+    expect(occurrence.progress.map((p) => p.phase)).toEqual(['loading', 'loading', 'done']);
+    const [first, moved] = occurrence.progress.map((p) => p.tabId!);
+    const move = (windowId: number) =>
+      app.page.evaluate(({ id, windowId }) => chrome.tabs.move(id, { windowId, index: -1 }), {
+        id: moved,
+        windowId,
+      });
+    await move(control.id!);
+    await app.command({ type: 'reconcile' });
+    const recovery = await app.state();
+    expect(recovery.jobs[0].status).toBe('recovery');
+    const decision = { type: 'recover' as const, id: job.id, action: 'complete' as const };
+    const reviewed = reviewedView(recovery, decision);
+    await app.stopWorker();
+    gates[1].resolve();
+    await app.waitForUrls([urls[1]]);
+    gates[0].resolve();
+    await app.waitForUrls([urls[0]]);
+    // Read-only polls allow Chrome's delivery event to drive the journal.
+    await expect
+      .poll(async () => (await app.state()).jobs[0].occurrence!.progress.map((p) => p.phase))
+      .toEqual(['done', 'loading', 'done']);
+    const recorded = await app.state();
+    expect(recorded.jobs[0]).toMatchObject({
+      status: 'recovery',
+      error: recovery.jobs[0].error,
+      wakeAt: job.wakeAt,
+    });
+    expect(recorded.history).toHaveLength(0);
+    expect(await app.raw({ ...decision, reviewed })).toMatchObject({ ok: false, staleView: true });
+    await app.command({ type: 'reconcile' });
+    expect((await app.state()).revision).toBe(recorded.revision);
+    expect((await app.tabs()).find((tab) => tab.id === moved)?.windowId).toBe(control.id);
+    await app.page.evaluate((id) => chrome.tabs.remove(id), first);
+    await move(occurrence.windowId!);
+    await app.command({ type: 'reconcile' });
+    const ready = await app.state();
+    expect(ready.jobs[0].occurrence!.progress.map((p) => p.phase)).toEqual([
+      'done',
+      'done',
+      'done',
+    ]);
+    expect(ready.jobs[0].status).toBe('recovery');
+    expect(ready.history).toHaveLength(0);
+    await app.command({ type: 'recover', action: 'resume', id: job.id });
+    const finished = await app.state();
+    expect(finished.history.map((h) => h.id)).toEqual([occurrence.id]);
+    expect(finished.jobs[0].status).toBe('scheduled');
+    expect(finished.jobs[0].wakeAt).toBeGreaterThan(job.wakeAt);
+    expect(
+      (await app.tabs())
+        .filter((tab) => urls.includes(tab.url ?? ''))
+        .map((tab) => tab.id)
+        .sort(),
+    ).toEqual(
+      occurrence.progress
+        .slice(1)
+        .map((p) => p.tabId)
+        .sort(),
+    );
+  } finally {
+    gates.forEach((gate) => gate.resolve());
+  }
 });

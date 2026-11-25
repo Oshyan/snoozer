@@ -2,6 +2,70 @@ import { emptyState, type ImportPreview } from '../../src/core/model';
 import { test, expect, syntheticJob } from './harness';
 
 const future = Date.now() + 7 * 86400000;
+
+test('preview distinguishes browser-startup triggers and month-end policies in the same import', async ({
+  app,
+}) => {
+  const page = app.page;
+  await app.command({ type: 'settings', patch: { timezone: 'UTC' } });
+  const january = Date.UTC(2040, 0, 31, 9);
+  const record = {
+    timeCreated: Date.UTC(2040, 0, 1),
+    wakeUpTime: january,
+    url: 'https://example.com/reading',
+  };
+  const input = [
+    { ...record, title: 'Next launch', startUp: true },
+    { ...record, title: 'Each launch', repeat: { type: 'startup' } },
+    {
+      ...record,
+      title: 'Skip short months',
+      repeat: { type: 'monthly', time: [9, 0], monthly: [31] },
+    },
+    {
+      title: 'Last available day',
+      when: january,
+      sleepStart: record.timeCreated,
+      url: record.url,
+      period: { type: 'monthly', hour: 9, day: 30 },
+    },
+    {
+      title: 'Overdue reading',
+      url: 'https://example.com/overdue-reading',
+      when: Date.now() - 60000,
+      sleepStart: Date.now() - 3600000,
+    },
+  ];
+  await page.getByRole('button', { name: 'Import & backups' }).click();
+  await page.getByLabel('Export contents').fill(JSON.stringify(input));
+  await page.getByRole('button', { name: 'Preview import' }).click();
+  await expect(
+    page.getByRole('heading', { name: '5 snoozes · 0 records preserved for review' }),
+  ).toBeVisible();
+  expect((await app.state()).jobs).toHaveLength(0);
+  const rows = page.locator('.import-schedule-preview li');
+  await expect(rows.nth(0)).toHaveText('Next launch · 1 tab · Next browser startup');
+  await expect(rows.nth(1)).toHaveText('Each launch · 1 tab · Every browser startup');
+  await expect(rows.nth(2)).toContainText('Missing dates are skipped.');
+  await expect(rows.nth(3)).toContainText('Missing dates use the last day of the month.');
+  await page.getByRole('button', { name: 'Import paused' }).click();
+  await expect(page.getByRole('status')).toContainText('Imported paused');
+  const jobs = (await app.state()).jobs;
+  expect(jobs.every((job) => job.status === 'paused')).toBe(true);
+  await app.command({ type: 'reconcile' });
+  expect((await app.tabs()).some((tab) => tab.url === jobs[4].members[0].url)).toBe(false);
+  await page.getByRole('button', { name: 'Scheduled', exact: true }).click();
+  await page.locator(`[data-job-id="${jobs[2].id}"]`).getByRole('button', { name: 'Edit' }).click();
+  const form = page.locator('form.editor');
+  await expect(form.getByText(/Missing dates are skipped/)).toBeVisible();
+  await form.getByLabel('Pattern').selectOption('yearly');
+  await expect(form.getByText(/Missing dates use the last day/)).toBeVisible();
+  await form.getByRole('button', { name: 'Cancel' }).click();
+  await app.command({ type: 'wake', ids: [jobs[2].id, jobs[3].id], consume: true });
+  await expect
+    .poll(async () => (await app.state()).jobs.slice(2, 4).map((job) => job.wakeAt))
+    .toEqual([Date.UTC(2040, 2, 31, 9), Date.UTC(2040, 1, 29, 9)]);
+});
 const recurring = {
   title: 'Monthly reading',
   url: 'https://example.com/monthly-reading',

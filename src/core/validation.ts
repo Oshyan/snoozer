@@ -165,12 +165,20 @@ export function validateJob(v: unknown): asserts v is Job {
     validateDate(v.deadlineBasis.date);
     validateTime(v.deadlineBasis.time);
     validateTimezone(v.deadlineBasis.zone);
+    const rule = v.recurrence as NonNullable<Job['recurrence']>;
+    if (
+      v.deadlineBasis.hourlyAfter !== undefined &&
+      (rule.frequency !== 'hourly' ||
+        rule.timezone !== 'local' ||
+        !integer(v.deadlineBasis.hourlyAfter, -3_600_000, (v.wakeAt as number) - 1))
+    )
+      fail('Invalid floating hourly deadline.');
     if (v.deadlineBasis.zone === 'local') throw new Error('Expected a resolved time zone.');
     if (v.deadlineBasis.fixed !== undefined && v.deadlineBasis.fixed !== true)
       throw new Error('Invalid recurring deadline.');
     if (
       !plausibleDeadlineBasis(
-        v.recurrence as NonNullable<Job['recurrence']>,
+        rule,
         v.wakeAt as number,
         v.deadlineBasis as NonNullable<Job['deadlineBasis']>,
       )

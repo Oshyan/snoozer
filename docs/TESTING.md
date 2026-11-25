@@ -1,5 +1,19 @@
 # Testing Snoozer
 
+## Assessing release findings
+
+Record the user action, what was observed, how to recover, and what the test controlled. Rate likely exposure separately from the consequence. A forced delay can reliably demonstrate a wrong-tab close without telling us how often people change their selection during that delay. A deterministic error on every applicable import is more relevant to migration users than a rare sequence of device-zone changes is to most users.
+
+Prioritize wrong-target actions, lost schedules, silent missed wakes and failures of ordinary recovery. For narrow, reversible cases, weigh the repair against the complexity and regression risk it introduces. Mark a limitation accepted when the impact and workaround justify shipping it. This extension collects no usage telemetry. A claimed percentage of unaffected users would need separate evidence.
+
+Prefer a test that exercises one decision across entry points or event orderings. Keep separate browser cases when they prove different external effects, such as an alarm firing, a worker stopping, or a change to a real tab. Remove examples whose guarantees another test already covers.
+
+## Release candidate 0.1.38
+
+Formatting, type checking, the production build, 290 unit tests and 192 disposable Chrome tests passed. Browser retries were disabled. Two narrower browser cases were folded into tests that also check the identity of submitted tabs and the behavior of imported schedules.
+
+A separate timed run let Chrome reach a previously consumed hour after a device time zone round trip. An independent one-time reminder opened at that instant. The floating and fixed-zone controls each retained one destination and one History entry. The Recovery test also stopped the service worker between a sibling entering Recovery and the late delivery of another member.
+
 ## Release candidate 0.1.37
 
 Formatting, type checking and the production build passed. All 284 unit tests and all 189 browser tests passed. The full browser run used Chrome for Testing 158.0.8127.36, disposable profiles, two workers and zero retries.

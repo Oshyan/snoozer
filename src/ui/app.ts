@@ -77,6 +77,7 @@ let editorOpen = false;
 let settingsDirty = false;
 let dataDraft = false;
 let pendingRefresh = false;
+let historyPage = 0;
 const lists = {
   pending: { query: '', filter: 'all', limit: 100 },
   recovery: { query: '', filter: 'all', limit: 100 },
@@ -224,6 +225,7 @@ async function send(
   if (wakeKey) pendingWakeRequests.delete(wakeKey);
   if (response.state) {
     if (state && datasetGeneration(state) !== datasetGeneration(response.state)) {
+      historyPage = 0;
       selected.clear();
       expandedGroups.clear();
       expandedLimits.clear();
@@ -254,6 +256,20 @@ function applyTheme(): void {
 }
 function formatTime(ms: number, zone = state.settings.timezone): string {
   return formatScheduledTime(ms, zone);
+}
+function wakeLabel(job: Job, zone = job.recurrence?.timezone): string {
+  if (job.wakeOnStartup)
+    return job.startupRecurring ? 'Every browser startup' : 'Next browser startup';
+  return formatTime(job.wakeAt, zone);
+}
+function monthEndPolicy(
+  frequency: string,
+  missingMonthDay?: Recurrence['missingMonthDay'],
+): string {
+  if (frequency !== 'monthly' && frequency !== 'yearly') return '';
+  return frequency === 'monthly' && missingMonthDay === 'skip'
+    ? 'Missing dates are skipped.'
+    : 'Missing dates use the last day of the month.';
 }
 function localValue(ms: number, zone: string): string {
   return Temporal.Instant.fromEpochMilliseconds(ms)
@@ -470,6 +486,7 @@ function scheduleForm(
     minuteField = label('Minute past the hour', minute),
     timeField = label('Time', time);
   const lastDate = label('Last date (optional)', until);
+  const calendarNote = node('p', '', 'hint');
   until.title = 'The schedule includes this date.';
   until.setAttribute('aria-description', until.title);
   const fields = group(
@@ -488,11 +505,7 @@ function scheduleForm(
       lastDate,
     ),
     daySet,
-    node(
-      'p',
-      'Month-end dates clamp to the last day. A missing daylight-saving time shifts forward; repeated times use the earlier occurrence.',
-      'hint',
-    ),
+    calendarNote,
   );
   const preview = node('p', '', 'date-preview');
   preview.setAttribute('aria-live', 'polite');
@@ -594,6 +607,15 @@ function scheduleForm(
     daySet.hidden = frequency.value !== 'weekly';
     monthly.hidden = yearly.hidden = frequency.value !== 'yearly';
     monthlyDates.hidden = frequency.value !== 'monthly';
+    calendarNote.textContent = [
+      monthEndPolicy(frequency.value, rule?.missingMonthDay),
+      frequency.value === 'hourly'
+        ? ''
+        : 'A missing daylight-saving time shifts forward. Repeated times use the earlier occurrence.',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    calendarNote.hidden = !calendarNote.textContent;
     minuteField.hidden = frequency.value !== 'hourly';
     timeField.hidden = frequency.value === 'hourly';
     timeSourceField.hidden = frequency.value === 'hourly';
@@ -869,11 +891,20 @@ async function renderPopup(): Promise<void> {
     captureState = 'saving';
     let result;
     try {
+      // Ask Chrome for the selected pages at submission, before queueing the worker command.
+      const selectedTabs =
+        request.scope === 'selected'
+          ? (await chrome.tabs.query({ windowId, highlighted: true }))
+              .sort((a, b) => a.index - b.index)
+              .filter((tab) => tab.id !== undefined)
+              .map((tab) => ({ id: tab.id!, url: tab.url, pendingUrl: tab.pendingUrl }))
+          : undefined;
       result = await send(
         repeated
           ? {
               type: 'repeat-last',
-              scope,
+              scope: request.scope,
+              selectedTabs,
               windowId,
               tabId: active?.id,
               expectedUrl: active?.url,
@@ -881,7 +912,7 @@ async function renderPopup(): Promise<void> {
               requestId,
               displayed: { schedule: repeated, wakeAt },
             }
-          : { type: 'capture', request: { ...request, requestId } },
+          : { type: 'capture', request: { ...request, selectedTabs, requestId } },
       );
     } catch (error) {
       captureState = 'ready';
@@ -1344,14 +1375,17 @@ function memberList(job: Job): HTMLDetailsElement {
       `${job.members.length} ${job.members.length === 1 ? 'tab' : 'tabs'}${job.kind === 'window' ? ' · separate window' : ''}`,
     ),
   );
-  const list = node('ol', '', 'members');
-  for (const member of job.members) {
-    const li = node('li', `${member.pinned ? 'Pinned · ' : ''}${member.title || member.url}`);
-    li.append(node('span', member.url));
-    if (member.group) li.append(node('span', `Group: ${member.group.title || 'Unnamed'}`));
-    list.append(li);
-  }
-  details.append(list);
+  details.addEventListener('toggle', () => {
+    if (!details.open || details.querySelector('ol')) return;
+    const list = node('ol', '', 'members');
+    for (const member of job.members) {
+      const li = node('li', `${member.pinned ? 'Pinned · ' : ''}${member.title || member.url}`);
+      li.append(node('span', member.url));
+      if (member.group) li.append(node('span', `Group: ${member.group.title || 'Unnamed'}`));
+      list.append(li);
+    }
+    details.append(list);
+  });
   return details;
 }
 
@@ -1476,12 +1510,6 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
       ),
     );
   };
-  const wakeLabel = (job: Job): string =>
-    job.wakeOnStartup
-      ? job.startupRecurring
-        ? 'Every browser startup'
-        : 'Next browser startup'
-      : formatTime(job.wakeAt, job.recurrence?.timezone);
   const jobRow = (job: Job): HTMLElement => {
     const row = node('article', '', 'job');
     row.dataset.jobId = job.id;
@@ -1995,7 +2023,11 @@ function renderHistory(content: HTMLElement, view = state): void {
     node('p', 'Revisit a completed snooze or schedule its saved template again.', 'hint'),
   );
   const list = node('div', '', 'list');
-  for (const entry of state.history.slice(0, 300)) {
+  const pageSize = 100;
+  const pageCount = Math.ceil(view.history.length / pageSize);
+  historyPage = Math.max(0, Math.min(historyPage, pageCount - 1));
+  const offset = historyPage * pageSize;
+  for (const entry of view.history.slice(offset, offset + pageSize)) {
     const row = node('article', '', 'job');
     row.append(
       node('span', entry.action === 'woke' ? '✓' : '−', 'muted'),
@@ -2085,7 +2117,7 @@ function renderHistory(content: HTMLElement, view = state): void {
     );
     list.append(row);
   }
-  if (!state.history.length)
+  if (!view.history.length)
     list.append(
       group(
         'empty',
@@ -2097,6 +2129,21 @@ function renderHistory(content: HTMLElement, view = state): void {
         ),
       ),
     );
+  if (pageCount > 1) {
+    const turnPage = (delta: number) => {
+      historyPage += delta;
+      editorOpen = false;
+      renderDashboard();
+      document.querySelector<HTMLElement>('.history-pages span')?.focus();
+    };
+    const newer = button('Newer history', () => turnPage(-1), 'small');
+    const older = button('Older history', () => turnPage(1), 'small');
+    newer.disabled = historyPage === 0;
+    older.disabled = historyPage === pageCount - 1;
+    const position = node('span', `Page ${historyPage + 1} of ${pageCount}`);
+    position.tabIndex = -1;
+    content.append(group('row history-pages', newer, position, older));
+  }
   content.append(list);
 }
 
@@ -2353,13 +2400,7 @@ function renderData(content: HTMLElement): void {
       );
       for (const warning of data.warnings) previewArea.append(node('p', warning, 'notice'));
       if (data.jobs.some((job) => job.recurrence))
-        previewArea.append(
-          node(
-            'p',
-            'First imported wake times are preserved. Future monthly and leap-day occurrences clamp to the last valid day. Daylight-saving gaps move forward; repeated times use the earlier occurrence.',
-            'notice',
-          ),
-        );
+        previewArea.append(node('p', 'First imported wake times are preserved.', 'notice'));
       const conflicts = data.conflicts ?? [];
       const allowDuplicates = checkbox('Import these as additional snoozes; keep existing records');
       if (conflicts.length) {
@@ -2392,7 +2433,14 @@ function renderData(content: HTMLElement): void {
         list.replaceChildren();
         for (const jobs of groups.slice(0, 10)) {
           const job = jobs[0];
-          const schedule = `${formatTime(job.wakeAt, importDisplayZone(job.recurrence, data.clock))}${job.recurrence ? ` · ${recurrenceLabel(job.recurrence, false, data.clock)}` : ''}`;
+          const rule = job.recurrence;
+          const schedule = [
+            wakeLabel(job, importDisplayZone(rule, data.clock)),
+            rule && recurrenceLabel(rule, false, data.clock),
+            rule && monthEndPolicy(rule.frequency, rule.missingMonthDay),
+          ]
+            .filter(Boolean)
+            .join(' · ');
           const item = node('li');
           if (jobs.length > 1) {
             const details = node('details');

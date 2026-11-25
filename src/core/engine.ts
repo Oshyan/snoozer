@@ -50,6 +50,11 @@ const digest = async (value: string) =>
     (b) => b.toString(16).padStart(2, '0'),
   ).join('');
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const awaitingDelivery = (p: Progress) => p.phase === 'navigating' || p.phase === 'loading';
+const hasRecoveryDeliveries = (j: Job) =>
+  j.status === 'recovery' &&
+  j.occurrence?.windowId !== undefined &&
+  j.occurrence.progress.some(awaitingDelivery);
 export class Engine {
   private tail: Promise<unknown> = Promise.resolve();
   private completionSerial = 0;
@@ -111,16 +116,27 @@ export class Engine {
     const active = s.jobs.filter(
       (j) => (j.status === 'scheduled' && !j.wakeOnStartup) || j.status === 'restoring',
     );
+    const recoverySession = s.jobs.some(hasRecoveryDeliveries)
+      ? await this.browser.session()
+      : undefined;
     this.browser.watchPending?.(
-      s.jobs.flatMap((j) =>
-        j.status === 'restoring'
-          ? (j.occurrence?.progress ?? [])
-              .filter((p) => p.phase === 'loading' || p.preparingSince !== undefined)
-              .map((p) => p.tabId!)
-          : j.status === 'recovery' && j.capture
-            ? j.capture.sources.filter((source) => source.closeAttempt).map((source) => source.id)
-            : [],
-      ),
+      s.jobs.flatMap((j) => {
+        if (j.status === 'restoring')
+          return (j.occurrence?.progress ?? [])
+            .filter((p) => p.phase === 'loading' || p.preparingSince !== undefined)
+            .map((p) => p.tabId!);
+        if (j.status !== 'recovery') return [];
+        if (j.capture)
+          return j.capture.sources
+            .filter((source) => source.closeAttempt)
+            .map((source) => source.id);
+        const occurrence = j.occurrence;
+        return occurrence &&
+          occurrence.windowId !== undefined &&
+          occurrence.session === recoverySession
+          ? occurrence.progress.filter(awaitingDelivery).map((p) => p.tabId!)
+          : [];
+      }),
     );
     await this.browser.alarm(
       active.length
@@ -358,6 +374,7 @@ export class Engine {
           s,
           {
             scope: c.scope,
+            selectedTabs: c.selectedTabs,
             bundle: c.scope === 'selected' && c.bundle === true,
             windowId: c.windowId,
             tabId: c.tabId,
@@ -519,6 +536,7 @@ export class Engine {
           else if (job.status === 'restoring') await this.resume(s, job);
           else await this.beginWake(s, job, true);
         }
+        await this.recordLateDeliveries(s);
         break;
       }
       case 'pause':
@@ -695,6 +713,8 @@ export class Engine {
             );
         }
         Object.assign(s.settings, c.patch);
+        if (c.patch.historyLimit !== undefined && s.history.length > s.settings.historyLimit)
+          s.history = s.history.slice(0, s.settings.historyLimit);
         this.refreshDeadlines(s);
         await this.save(s);
         break;
@@ -888,7 +908,24 @@ export class Engine {
     )
       throw new Error('The selected page changed. Open Snoozer again on the page you want.');
     if (r.scope === 'tab') tabs = tabs.filter((t) => t.id === r.tabId);
-    else if (r.scope === 'selected') tabs = tabs.filter((t) => t.highlighted);
+    else if (r.scope === 'selected') {
+      if (!Array.isArray(r.selectedTabs) || !r.selectedTabs.length)
+        throw new Error('Select the tabs to snooze and try again.');
+      const available = new Map(tabs.map((tab) => [tab.id, tab]));
+      tabs = r.selectedTabs.map((selected) => {
+        const tab = available.get(selected.id);
+        if (
+          !tab ||
+          tab.url !== selected.url ||
+          (tab.pendingUrl || tab.url) !== (selected.pendingUrl || selected.url)
+        )
+          throw new Error(
+            'A selected page changed, closed, or moved. Review the selection and try again.',
+          );
+        available.delete(selected.id);
+        return tab;
+      });
+    }
     const eligible = tabs.filter(
       (t) =>
         t.id !== undefined &&
@@ -1167,6 +1204,40 @@ export class Engine {
     )
       return original;
   }
+  private async recordLateDeliveries(s: State) {
+    const recovering = s.jobs.filter(hasRecoveryDeliveries);
+    if (!recovering.length) return;
+    const session = await this.browser.session();
+    const current = recovering.filter((j) => j.occurrence!.session === session);
+    if (!current.length) return;
+    // A recovery decision can stay open while other members land. One Chrome
+    // snapshot records their exact committed addresses without retrying any effect.
+    const tabs = new Map((await this.browser.tabs()).map((tab) => [tab.id, tab]));
+    let changed = false;
+    for (const job of current) {
+      const occurrence = job.occurrence!;
+      let delivered = false;
+      for (const [index, progress] of occurrence.progress.entries()) {
+        if (!awaitingDelivery(progress)) continue;
+        const tab = tabs.get(progress.tabId);
+        if (
+          tab &&
+          !tab.incognito &&
+          tab.windowId === occurrence.windowId &&
+          matchesDestination(tab.url, job.members[index].url)
+        ) {
+          progress.phase = 'done';
+          delivered = true;
+        }
+      }
+      if (delivered) {
+        // The member evidence used by an open Recovery decision has changed.
+        job.revision++;
+        changed = true;
+      }
+    }
+    if (changed) await this.save(s);
+  }
   private async resume(s: State, j: Job, explicitResume = false) {
     const o = j.occurrence;
     if (!o) return;
@@ -1328,7 +1399,7 @@ export class Engine {
     // Even after a failure, observe every previously issued operation by its saved IDs.
     // A navigating intent may already have landed before its loading checkpoint was saved.
     for (const [index, p] of o.progress.entries())
-      if (!observations.has(p) && (p.phase === 'navigating' || p.phase === 'loading'))
+      if (!observations.has(p) && awaitingDelivery(p))
         observations.set(p, observe(p, index, false));
     let changed = false;
     for (const result of await Promise.all(observations.values())) {
@@ -1398,21 +1469,25 @@ export class Engine {
     returnStatus: 'paused' | 'scheduled',
   ) {
     let next: number | null = null;
-    const adjusted =
-      consume && reboundDeadline(j, s.settings, resolveTimezone('local'), this.now());
-    if (j.recurrence)
-      next = consume
-        ? nextOccurrence(
-            j.recurrence,
-            Math.max(this.now(), scheduledAt, adjusted ? adjusted.wakeAt : 0),
-            s.settings,
-          )
-        : j.wakeAt;
-    if (j.wakeOnStartup && j.startupRecurring) {
-      next = this.now();
+    if (j.recurrence) {
+      next = j.wakeAt;
+      if (consume) {
+        const now = this.now();
+        const adjusted = reboundDeadline(j, s.settings, resolveTimezone('local'), now);
+        // Calendar series consume the nominal day in the current zone. An hourly
+        // series must also stay past the real instant which was already claimed.
+        const consumedAt = adjusted?.wakeAt ?? scheduledAt;
+        const after = Math.max(
+          now,
+          consumedAt,
+          j.recurrence.frequency === 'hourly' ? scheduledAt : 0,
+        );
+        next = nextOccurrence(j.recurrence, after, s.settings);
+        if (next !== null) j.deadlineBasis = deadlineBasis(j.recurrence, next, s.settings, after);
+      }
     }
+    if (j.wakeOnStartup && j.startupRecurring) next = this.now();
     if ((j.recurrence || j.startupRecurring) && next !== null) {
-      if (j.recurrence && consume) j.deadlineBasis = deadlineBasis(j.recurrence, next, s.settings);
       j.wakeAt = next;
       j.status = returnStatus;
       j.updatedAt = this.now();

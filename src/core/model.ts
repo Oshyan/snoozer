@@ -68,7 +68,14 @@ export type Job = {
   kind: 'tab' | 'window';
   members: Member[];
   wakeAt: number;
-  deadlineBasis?: { date: string; time: string; zone: string; fixed?: true };
+  deadlineBasis?: {
+    date: string;
+    time: string;
+    zone: string;
+    fixed?: true;
+    // Exclusive instant from which this floating hourly occurrence was generated.
+    hourlyAfter?: number;
+  };
   createdAt: number;
   updatedAt: number;
   status: 'capturing' | 'scheduled' | 'paused' | 'restoring' | 'recovery';
@@ -254,7 +261,9 @@ export const eligibleUrl = (url: string): boolean => {
   }
 };
 export type WallChoice = { value: string; zone: string };
+export type SelectedTab = { id: number; url?: string; pendingUrl?: string };
 export type CaptureRequest = {
+  selectedTabs?: SelectedTab[];
   wallChoice?: WallChoice;
   derivedWake?: boolean;
   scope: 'tab' | 'selected' | 'window';
@@ -284,6 +293,7 @@ type CommandBody =
       type: 'repeat-last';
       displayed?: { schedule: LastSchedule; wakeAt: number };
       scope: CaptureRequest['scope'];
+      selectedTabs?: SelectedTab[];
       bundle?: boolean;
       windowId: number;
       tabId?: number;

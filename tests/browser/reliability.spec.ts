@@ -361,43 +361,6 @@ test('missing alarms are reconstructed from durable schedules after worker resta
   expect(alarms.length).toBeGreaterThan(0);
 });
 
-test('selected tabs capture only highlighted members and preserve a bundled destination', async ({
-  app,
-}) => {
-  const win = await app.createWindow([
-    'https://example.com/selected/one',
-    'https://example.com/selected/two',
-    'https://example.com/selected/three',
-  ]);
-  const originals = (await app.tabs())
-    .filter((tab) => tab.windowId === win.id)
-    .sort((a, b) => a.index - b.index);
-  await app.page.evaluate(async (windowId) => {
-    await chrome.tabs.highlight({ windowId, tabs: [0, 2] });
-  }, win.id!);
-  await app.command({
-    type: 'capture',
-    request: {
-      scope: 'selected',
-      windowId: win.id!,
-      bundle: true,
-      wakeAt: Date.now() + 3_600_000,
-      requestId: 'selected-bundle',
-    },
-  });
-  const job = (await app.state()).jobs[0];
-  expect(job.members.map((member) => member.url)).toEqual([originals[0].url, originals[2].url]);
-  expect((await app.tabs()).find((tab) => tab.id === originals[1].id)?.url).toBe(originals[1].url);
-  await app.command({ type: 'wake', ids: [job.id] });
-  await app.waitForUrls(job.members.map((member) => member.url));
-  const restored = (await app.tabs()).filter((tab) =>
-    job.members.some((member) => member.url === tab.url),
-  );
-  expect(restored).toHaveLength(2);
-  expect(new Set(restored.map((tab) => tab.windowId)).size).toBe(1);
-  expect(restored[0].windowId).not.toBe(win.id);
-});
-
 test('window capture preserves pinned state and native group metadata', async ({ app }) => {
   const win = await app.createWindow([
     'https://example.com/fidelity/pinned',

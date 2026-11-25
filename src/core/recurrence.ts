@@ -133,6 +133,7 @@ export function deadlineBasis(
   rule: Recurrence,
   wakeAt: number,
   settings: Settings,
+  after?: number,
 ): NonNullable<Job['deadlineBasis']> {
   const zone = resolveTimezone(rule.timezone);
   const local = Temporal.Instant.fromEpochMilliseconds(wakeAt).toZonedDateTimeISO(zone);
@@ -148,7 +149,14 @@ export function deadlineBasis(
     const previous = day.subtract({ days: 1 });
     if (wallTime(previous.toString(), time, zone) === wakeAt) day = previous;
   }
-  return { date: day.toString(), time, zone };
+  return {
+    date: day.toString(),
+    time,
+    zone,
+    ...(rule.frequency === 'hourly' && rule.timezone === 'local'
+      ? { hourlyAfter: after ?? wakeAt - 3_600_000 }
+      : {}),
+  };
 }
 
 // Stored wall time and instant imply the offset used when the occurrence was generated.
@@ -214,9 +222,10 @@ export function inferredDeadlineBases(s: State): Map<string, NonNullable<Job['de
       job.capture
     )
       continue;
-    const generated = nextOccurrence(rule, Math.max(entry.at, entry.job.wakeAt), s.settings);
+    const after = Math.max(entry.at, entry.job.wakeAt);
+    const generated = nextOccurrence(rule, after, s.settings);
     if (generated === null) continue;
-    const basis = deadlineBasis(rule, generated, s.settings);
+    const basis = deadlineBasis(rule, generated, s.settings, after);
     if (generated === job.wakeAt) result.set(job.id, basis);
     else if (s.deadlineVersion === 1 && rule.timezone !== 'local' && !rule.timeSource) {
       // The prior engine omitted the basis of fixed named-zone recurrences. A
@@ -328,10 +337,13 @@ export function reboundDeadline(job: Job, settings: Settings, deviceZone: string
   if (rule.frequency === 'hourly') {
     let local = Temporal.Instant.fromEpochMilliseconds(job.wakeAt).toZonedDateTimeISO(zone);
     const minute = Number(rule.time.slice(3));
+    // A revised legacy job might already have consumed a future hour. Without its
+    // lower bound, realign at or after the saved instant on this first change.
+    const hourlyAfter = basis.hourlyAfter ?? job.wakeAt - (job.revision === 0 ? 3_600_000 : 1);
     // Keep an overdue occurrence for catch-up, and an aligned future instant even in a fold.
     // A deliberately advanced series must not regain an already-consumed hour.
     if (job.wakeAt > now && local.minute !== minute) {
-      const after = Math.max(now, job.wakeAt - 3_600_000);
+      const after = Math.max(now, hourlyAfter);
       local = nextHourly(
         Temporal.Instant.fromEpochMilliseconds(after).toZonedDateTimeISO(zone),
         minute,
@@ -343,6 +355,7 @@ export function reboundDeadline(job: Job, settings: Settings, deviceZone: string
         date: local.toPlainDate().toString(),
         time: local.toPlainTime().toString().slice(0, 5),
         zone,
+        ...(rule.timezone === 'local' ? { hourlyAfter } : {}),
       },
     };
   }

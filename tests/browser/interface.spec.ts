@@ -83,32 +83,6 @@ test('editing through the dashboard can end recurrence without losing the snooze
   expect(updated.wakeAt).toBe(job.wakeAt);
 });
 
-test('import interface previews first and saves inactive schedules', async ({ app }) => {
-  await app.page.getByRole('button', { name: 'Import & backups', exact: true }).click();
-  await app.page.getByLabel('Export contents').fill(
-    JSON.stringify([
-      {
-        url: 'https://example.com/import-interface',
-        title: 'Example imported reminder',
-        when: Date.now() - 60_000,
-        sleepStart: Date.now() - 3_600_000,
-        type: 'custom',
-      },
-    ]),
-  );
-  await app.page.getByRole('button', { name: 'Preview import', exact: true }).click();
-  await expect(
-    app.page.getByRole('heading', { name: '1 snoozes · 0 records preserved for review' }),
-  ).toBeVisible();
-  expect((await app.state()).jobs).toHaveLength(0);
-  await app.page.getByRole('button', { name: 'Import paused', exact: true }).click();
-  await expect(app.page.getByRole('status')).toContainText('Imported paused');
-  expect((await app.state()).jobs[0].status).toBe('paused');
-  expect(
-    (await app.tabs()).filter((tab) => tab.url === 'https://example.com/import-interface'),
-  ).toHaveLength(0);
-});
-
 test('representative popup and dashboard visual captures', async ({ app }, testInfo) => {
   const window = await app.captureWindow([
     'https://example.com/reading/one',
