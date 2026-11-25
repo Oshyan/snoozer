@@ -329,3 +329,25 @@ test('search, filtering and selection keep the list in place and leave schedules
     .poll(async () => (await app.state()).jobs.map((job) => job.status))
     .toEqual(['scheduled', 'paused']);
 });
+
+test('Settings reports only changes belonging to the current draft', async ({ app }) => {
+  const go = (name: string) => app.page.getByRole('button', { name, exact: true }).click();
+  await go('Settings');
+  const appearance = app.page.getByLabel('Appearance');
+  const status = app.page.getByRole('status', { includeHidden: true });
+  await appearance.selectOption('dark');
+  await expect(status).toContainText('unsaved changes');
+  await appearance.selectOption('system');
+  await expect(status).toBeEmpty();
+  await appearance.selectOption('dark');
+  await go('Scheduled');
+  await expect(status).toBeEmpty();
+  await go('Settings');
+  await expect(appearance).toHaveValue('system');
+  await expect(status).toBeEmpty();
+  await appearance.selectOption('dark');
+  await go('Save settings');
+  await expect(status).toHaveText('Settings saved.');
+  await app.page.reload();
+  await expect(appearance).toHaveValue('dark');
+});

@@ -8,7 +8,7 @@ Status: implemented development baseline; qualification results and limits are i
 - Presets: later today, tonight, tomorrow, weekend, next week, next month, someday; editable defaults and arbitrary date/time. Someday is a deliberate future date, never an invisible indefinite queue.
 - Hourly, daily, selected weekdays/weekly, multiple monthly dates, yearly, day-interval and browser-startup recurrence. Stable series IDs, named timezone (or explicit floating-local option), original civil time, month-end clamp, leap-day clamp, compatible DST disambiguation. One catch-up after downtime, then next future occurrence. Wake now preserves a future scheduled recurrence by default; an already-due occurrence is consumed once. Consume-next is also available explicitly. Paused series stay paused after early wake.
 - Browse, search, filter, edit title/URL/template, reschedule, pause/resume recurrence, early wake, delete/undo, history and re-snooze. Batch actions apply to complete jobs. Pending and failed jobs remain visible.
-- Preserve pinned tabs, native tab-group names/colors, window bounds and active member when supported. Chrome requires pinned tabs first; original Chrome order already follows that rule. Recovery must retain member identities even for duplicate URLs.
+- Preserve pinned tabs, native tab-group names/colors, window bounds and active member when supported. Chrome requires pinned tabs first; original Chrome order already follows that rule. An individual tab rejoins its surviving group when the capture session, destination window and native group ID match. Its current group settings take precedence. Older records with only a numeric group ID recreate their saved layout. Recovery must retain member identities even for duplicate URLs.
 - Shortcut and context-menu capture, visual notifications and optional sound. No general bookmark, task-list, or tab-organizer features.
 - Full export/import, rotating local backups, explicit recovery preview, lossless legacy migration, unknown-field quarantine. No automatic activation of imported overdue jobs.
 
@@ -47,6 +47,8 @@ A dashboard control carries the dataset generation and the versions of the jobs 
 A persistent chooser binds the displayed page and schedule and accepts one capture. For selected tabs it snapshots the highlighted tab IDs and addresses on submission. The worker validates the whole submitted selection against the original window before saving a capture. Whole window binds to the window ID. It includes eligible tabs present when the worker reads the window, including arrivals since the click. After that read, the saved member list is fixed. A startup shortcut stays usable as the clock advances because its wake trigger is a browser startup.
 
 A restore member whose blank placeholder is still loading stays in the journal. Its siblings may navigate while it waits. Chrome events and the watchdog resume the pending member by its own identity, even if the user has since closed a delivered sibling. A persistently unready placeholder enters Recovery with its original identity. Once Chrome accepts the destinations, Snoozer applies pins in saved order so faster members cannot reorder the window.
+
+Deleting a snooze from Recovery retires the interrupted attempt and moves its schedule to Trash in one write. Undo restores it paused. Completed pages and uncertain navigations stay open. Ordinary bulk controls operate only on scheduled or paused jobs.
 
 ### Scheduled instants and civil time
 

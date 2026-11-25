@@ -1,4 +1,5 @@
 import {
+  capturedGroupKey,
   eligibleUrl,
   isFileUrl,
   matchesDestination,
@@ -234,7 +235,7 @@ export class ChromeBrowser implements Browser {
       if (tab.url && eligibleUrl(tab.url)) {
         if (immediate) return true; // An immediate redirect during the original request.
         throw new Error(
-          'The tab reached a different address while loading. Review it before completing this wake.',
+          'Chrome opened a different address. Check whether the tab shows the page you wanted.',
         );
       }
       return false;
@@ -323,12 +324,31 @@ export class ChromeBrowser implements Browser {
         groups.set(m.group.id, entry);
       }
     });
+    let activate = job.members.findIndex((member) => member.active);
     for (const { meta, ids: members } of groups.values()) {
-      // Grouping can move tabs between windows. Check this group's members
-      // immediately before grouping, after any previous group's async work.
-      const present = new Set((await this.tabs(windowId)).map((tab) => tab.id));
+      // Grouping can move tabs. Check the destination members and the original
+      // group in the same window snapshot immediately before asking Chrome.
+      const tabs = await this.tabs(windowId);
+      const present = new Set(tabs.map((tab) => tab.id));
       const remaining = members.filter((id) => present.has(id));
       if (!remaining.length) continue;
+      const original =
+        job.kind === 'tab'
+          ? tabs.find(
+              (tab) =>
+                tab.groupId >= 0 &&
+                capturedGroupKey(job.occurrence!.session, windowId, tab.groupId) === meta.id,
+            )
+          : undefined;
+      if (original) {
+        await chrome.tabs.group({
+          groupId: original.groupId,
+          tabIds: remaining as [number, ...number[]],
+        });
+        // Activating a tab in a collapsed group would expand the user's group.
+        if (activate >= 0 && (await this.group(original.groupId)).collapsed) activate = -1;
+        continue;
+      }
       const groupId = await chrome.tabs.group({
         tabIds: remaining as [number, ...number[]],
         createProperties: { windowId },
@@ -339,9 +359,8 @@ export class ChromeBrowser implements Browser {
         collapsed: meta.collapsed,
       });
     }
-    const active = job.members.findIndex((m) => m.active);
-    if (active >= 0 && (await this.tab(ids[active]))?.windowId === windowId)
-      await chrome.tabs.update(ids[active], { active: true });
+    if (activate >= 0 && (await this.tab(ids[activate]))?.windowId === windowId)
+      await chrome.tabs.update(ids[activate], { active: true });
   }
   async sound() {
     if (!(await chrome.offscreen.hasDocument()))

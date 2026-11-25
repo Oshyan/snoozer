@@ -392,7 +392,9 @@ for (const desktop of ['wide', 'narrow'] as const) {
           const boxes = labels.map((label) => label.getBoundingClientRect());
           const gap = parseFloat(view.getComputedStyle(controls).columnGap);
           return {
-            width: Math.round(bounds.width),
+            width: bounds.width,
+            singleRowWidth:
+              boxes.reduce((sum, box) => sum + box.width, 0) + (boxes.length - 1) * gap,
             rows: new Set(boxes.map((b) => Math.round(b.bottom))).size,
             lastDateWidth: Math.round(
               controls.querySelector('label:last-child input[type="date"]')!.getBoundingClientRect()
@@ -411,9 +413,11 @@ for (const desktop of ['wide', 'narrow'] as const) {
         }, pattern);
         expect(layout, pattern).toMatchObject({ fits: true, wrapsOnlyWhenNeeded: true });
         expect(layout.lastDateWidth, pattern).toBeLessThan(155);
-        if (['daily', 'hourly'].includes(pattern)) {
-          expect(layout.rows, pattern).toBe(1);
-        }
+        // Native date/time controls and font metrics vary by platform.
+        // Require a single row whenever the measured controls can share it.
+        if (layout.singleRowWidth <= layout.width)
+          expect(layout.rows, JSON.stringify({ pattern, ...layout })).toBe(1);
+        else expect(layout.rows, JSON.stringify({ pattern, ...layout })).toBeGreaterThan(1);
       }
       await cdp.detach();
       expect((await app.state()).jobs).toHaveLength(1);

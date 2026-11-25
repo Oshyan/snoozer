@@ -26,8 +26,8 @@ test('an open recovery decision cannot complete a later recurring window after a
   expect(first.status).toBe('recovery');
   await app.page.goto('chrome-extension://' + app.id + '/dashboard.html#recovery');
   await app.page.getByRole('button', { name: 'Review recovery' }).click();
-  await app.page.getByRole('combobox', { name: 'Recovery action' }).selectOption('complete');
-  await app.page.getByRole('checkbox', { name: 'I checked the browser windows' }).check();
+  await app.page.getByRole('radio', { name: 'These tabs are already open', exact: true }).check();
+  await app.page.getByRole('checkbox', { name: 'I checked my open tabs' }).check();
   await app.command({ type: 'recover', id: job.id, action: 'retry' });
   expect((await app.state()).jobs[0].wakeAt).toBeGreaterThan(first.wakeAt);
   await failNextCreate();
@@ -36,7 +36,7 @@ test('an open recovery decision cannot complete a later recurring window after a
   expect(second.jobs[0].occurrence!.id).not.toBe(first.occurrence!.id);
   expect(second.jobs[0].status).toBe('recovery');
   await app.stopWorker();
-  await app.page.getByRole('button', { name: 'Apply recovery choice' }).click();
+  await app.page.getByRole('button', { name: 'These tabs are already open', exact: true }).click();
   await expect(app.page.getByRole('status')).toContainText('occurrence has changed');
   const final = await app.state();
   expect(final.jobs).toEqual(second.jobs);

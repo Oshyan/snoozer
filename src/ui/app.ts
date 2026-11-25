@@ -8,6 +8,7 @@ import {
   ARCHIVE_FILE_LIMIT,
   ARCHIVE_LIMIT_MESSAGE,
   IMPORT_FILE_LIMIT,
+  canManageSchedule,
   matchesSource,
 } from '../core/model';
 import { Temporal } from '@js-temporal/polyfill';
@@ -164,7 +165,12 @@ function select(options: [string, string][], value: string): HTMLSelectElement {
 }
 function feedback(message: string, error = false): void {
   statusMessage = message;
-  status.textContent = [message, maintenanceWarning].filter(Boolean).join(' ');
+  status.textContent = [
+    message || (settingsDirty ? 'Settings have unsaved changes.' : ''),
+    maintenanceWarning,
+  ]
+    .filter(Boolean)
+    .join(' ');
   status.classList.toggle('error', error);
 }
 async function run(action: () => void | Promise<void>, b?: HTMLButtonElement): Promise<void> {
@@ -1318,6 +1324,9 @@ async function renderPopup(): Promise<void> {
 }
 
 function renderDashboard(): void {
+  // Rendering replaces the form, so any previous form's draft is gone.
+  settingsDirty = false;
+  feedback(statusMessage, status.classList.contains('error'));
   rememberOpenScheduleGroups();
   const page = node('main', '', 'page');
   const version = chrome.runtime.getManifest().version;
@@ -1347,13 +1356,7 @@ function renderDashboard(): void {
     ['settings', 'Settings'],
   ]) {
     const b = button(title, () => {
-      section = id;
       location.hash = id;
-      editorOpen = false;
-      settingsDirty = false;
-      dataDraft = false;
-      selected.clear();
-      renderDashboard();
     });
     b.setAttribute('aria-pressed', String(section === id));
     nav.append(b);
@@ -1403,7 +1406,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
         node(
           'p',
           recovery
-            ? 'Review uncertain outcomes before opening anything again.'
+            ? 'Check your open tabs, then review each interrupted snooze.'
             : 'Tabs and windows, ready when you are.',
           'hint',
         ),
@@ -1450,9 +1453,13 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     group(
       'toolbar list-toolbar',
       group('search', search),
-      group('list-filters', filterSelect, groupSchedules.label, groupingHelp),
+      group(
+        'list-filters',
+        filterSelect,
+        ...(recovery ? [] : [groupSchedules.label, groupingHelp]),
+      ),
     ),
-    group('selection-toolbar', selectAll.label, bulk),
+    ...(recovery ? [] : [group('selection-toolbar', selectAll.label, bulk)]),
     list,
   );
   const show = (): Job[] =>
@@ -1477,7 +1484,8 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
   };
   const updateBulk = (): void => {
     const ids = [...selected.keys()];
-    const visible = displayedJobs;
+    const visible = displayedJobs.filter(canManageSchedule);
+    selectAll.input.disabled = !visible.length;
     for (const [check, jobs] of groupSelections) {
       const count = jobs.filter((job) => selected.has(job.id)).length;
       check.checked = count === jobs.length;
@@ -1609,7 +1617,9 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
         ),
       );
     }
-    row.append(check, body, actions);
+    if (canManageSchedule(job)) row.append(check);
+    else row.classList.add('review-only');
+    row.append(body, actions);
     return row;
   };
   const scheduleGroup = (jobs: Job[]): HTMLElement => {
@@ -1686,7 +1696,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     for (const key of expandedGroups) if (!currentKeys.has(key)) expandedGroups.delete(key);
     for (const key of expandedLimits.keys()) if (!currentKeys.has(key)) expandedLimits.delete(key);
     displayedJobs = groups.slice(0, listView.limit).flat();
-    const visibleIds = new Set(displayedJobs.map((job) => job.id));
+    const visibleIds = new Set(displayedJobs.filter(canManageSchedule).map((job) => job.id));
     for (const id of selected.keys()) if (!visibleIds.has(id)) selected.delete(id);
     list.replaceChildren();
     groupSelections.clear();
@@ -1760,7 +1770,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
   search.addEventListener('input', changeScope);
   filterSelect.addEventListener('change', changeScope);
   selectAll.input.addEventListener('change', () => {
-    for (const j of displayedJobs)
+    for (const j of displayedJobs.filter(canManageSchedule))
       if (selectAll.input.checked) selected.set(j.id, selectedVersion(snapshot, j));
       else selected.delete(j.id);
     draw();
@@ -1938,7 +1948,7 @@ function recoveryMemberList(job: Job): HTMLElement {
       creating: 'Not opened yet',
       created: 'Not opened yet',
       navigating: 'May have opened',
-      loading: 'Waiting for Chrome to confirm',
+      loading: 'Page not confirmed. Check your open tabs.',
       done: 'Opened',
     };
   for (const [i, member] of job.members.entries()) {
@@ -1979,40 +1989,77 @@ async function recoveryEditor(job: Job, content: HTMLElement, view: State): Prom
     recoveryMemberList(job),
   );
   const capture = Boolean(job.capture);
-  const choices = select(
-    capture
-      ? [
-          ['resume', 'Finish snoozing these tabs'],
-          ['complete', 'Leave my tabs as they are and pause this snooze'],
-        ]
-      : [
-          ['resume', 'Finish opening the tabs'],
-          ['complete', 'These tabs are already open'],
-          ['retry', 'Reopen all saved tabs'],
+  type RecoveryAction = Extract<Command, { type: 'recover' }>['action'];
+  const repeating = Boolean(job.recurrence || job.startupRecurring);
+  const options: [RecoveryAction, string, string][] = capture
+    ? [
+        [
+          'resume',
+          'Finish snoozing these tabs',
+          'Close the remaining original tabs Snoozer can identify and keep the wake time.',
         ],
-    sessionReason ? 'complete' : 'resume',
-  );
-  if (sessionReason)
-    choices.querySelector<HTMLOptionElement>('option[value="resume"]')!.disabled = true;
-  const explanation = node('p', '', 'hint');
-  const ack = checkbox('I checked the browser windows and understand this choice.');
-  const explain = () => {
-    explanation.textContent = capture
-      ? choices.value === 'resume'
-        ? 'Close the remaining original tabs that Snoozer can identify and keep their wake time.'
-        : 'Leave your browser as it is. This snooze will stay paused until you activate it in Scheduled tabs.'
-      : choices.value === 'resume'
-        ? 'Continue from the last confirmed step. Pages already confirmed as opened will be left alone.'
-        : choices.value === 'complete'
-          ? 'Finish this wake without opening any pages. Choose this if all the pages you wanted have already opened.'
-          : 'Open the entire saved set again. This can create a second copy of pages that already opened.';
-  };
-  choices.addEventListener('change', explain);
-  explain();
-  form.append(label('Recovery action', choices), explanation, ack.label);
-  const submit = node('button', 'Apply recovery choice', 'primary');
+        [
+          'complete',
+          'Leave my tabs open and pause',
+          'This snooze will stay paused until you activate it in Scheduled tabs.',
+        ],
+      ]
+    : [
+        [
+          'complete',
+          'These tabs are already open',
+          'Mark this wake complete without opening another copy.' +
+            (repeating
+              ? ' Future wakes still follow the saved schedule.'
+              : ' This one-time snooze will be complete.'),
+        ],
+        [
+          'resume',
+          'Finish opening the tabs',
+          'Use this if some pages are missing. Snoozer continues the interrupted attempt and leaves confirmed pages alone.',
+        ],
+        [
+          'retry',
+          'Reopen all saved tabs',
+          'Start over if the pages are missing and resuming did not work. This can duplicate any pages already open.',
+        ],
+      ];
+  options.push([
+    'delete',
+    'Delete this snooze',
+    'Remove the schedule and cancel future wakes. Open pages stay open. You can restore the schedule as paused for seven days.',
+  ]);
+  const choices = node('fieldset', '', 'recovery-choices');
+  choices.append(node('legend', 'What would you like to do?'));
+  const ack = checkbox('I checked my open tabs.');
+  const submit = node('button', '', 'primary');
   submit.type = 'submit';
-  form.append(submit);
+  submit.disabled = true;
+  let action: RecoveryAction = sessionReason ? 'complete' : 'resume';
+  for (const [value, title, description] of options) {
+    const radio = input('radio', value);
+    radio.name = 'recovery-action';
+    radio.checked = value === action;
+    radio.disabled = value === 'resume' && Boolean(sessionReason);
+    const choice = node('label', '', 'check');
+    const help = node('span', description, 'hint');
+    help.id = 'recovery-help-' + value;
+    radio.setAttribute('aria-describedby', help.id);
+    choice.append(radio, node('b', title));
+    choices.append(choice, help);
+    if (radio.checked) submit.textContent = title;
+    radio.addEventListener('change', () => {
+      action = value;
+      submit.textContent = title;
+      submit.className = value === 'delete' ? 'danger' : 'primary';
+      ack.input.checked = false;
+      submit.disabled = true;
+    });
+  }
+  ack.input.addEventListener('change', () => {
+    submit.disabled = !ack.input.checked;
+  });
+  form.append(choices, ack.label, submit);
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     void run(async () => {
@@ -2021,14 +2068,16 @@ async function recoveryEditor(job: Job, content: HTMLElement, view: State): Prom
       await send({
         type: 'recover',
         id: job.id,
-        action: choices.value as 'resume' | 'complete' | 'retry',
+        action,
       });
       editorOpen = false;
       renderDashboard();
       const current = state.jobs.find((item) => item.id === job.id);
-      if (current?.status === 'recovery')
+      if (action === 'delete')
+        feedback('Snooze deleted. You can restore it as paused for seven days.');
+      else if (current?.status === 'recovery')
         feedback(current.error || 'Some tabs still need your help.', true);
-      else if (capture && choices.value === 'complete')
+      else if (capture && action === 'complete')
         feedback('Snooze paused. Activate it in Scheduled tabs when you want it to wake.');
       else if (current?.status === 'restoring') feedback('Chrome is opening the remaining tabs.');
       else feedback(capture ? 'Snooze saved.' : 'Recovery finished.');
@@ -2732,14 +2781,6 @@ function renderSettings(content: HTMLElement): void {
   const save = node('button', 'Save settings', 'primary');
   save.type = 'submit';
   form.append(group('row wide', save));
-  form.addEventListener('input', () => {
-    settingsDirty = true;
-    feedback('Settings have unsaved changes.');
-  });
-  form.addEventListener('change', () => {
-    settingsDirty = true;
-    feedback('Settings have unsaved changes.');
-  });
   const readControls = () => ({
     morning: morning.value,
     evening: evening.value,
@@ -2761,18 +2802,25 @@ function renderSettings(content: HTMLElement): void {
     historyLimit: Number(history.value),
   });
   const original = readControls();
+  const changedControls = () =>
+    Object.entries(readControls()).filter(
+      ([key, value]) => !Object.is(value, original[key as keyof typeof original]),
+    );
+  const updateDraft = () => {
+    settingsDirty = changedControls().length > 0;
+    feedback('');
+  };
+  form.addEventListener('input', updateDraft);
+  form.addEventListener('change', updateDraft);
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     void run(async () => {
-      const changes = Object.entries(readControls()).filter(
-        ([key, value]) => value !== original[key as keyof typeof original],
-      );
+      const changes = changedControls();
       const patch = Object.fromEntries(changes);
       const expectedSettings = Object.fromEntries(
         changes.map(([key]) => [key, s[key as keyof Settings] ?? null]),
       );
       await send({ type: 'settings', patch, expectedSettings });
-      settingsDirty = false;
       renderDashboard();
       feedback('Settings saved.');
     }, save);
@@ -2847,6 +2895,16 @@ async function start(): Promise<void> {
     )
       void run(() => refresh());
   });
+  if (!popup)
+    window.addEventListener('hashchange', () => {
+      const next = location.hash.slice(1) || 'pending';
+      if (section === next) return;
+      section = next;
+      editorOpen = false;
+      dataDraft = false;
+      selected.clear();
+      renderDashboard();
+    });
   window.addEventListener('focus', () => {
     if (!popup) void run(() => refresh());
   });

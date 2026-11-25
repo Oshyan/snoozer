@@ -104,6 +104,43 @@ for (const scenario of [
         await expect.poll(async () => (await app.state()).jobs[0].status).toBe('recovery');
         expect((await app.state()).history).toHaveLength(0);
         expect((await app.state()).jobs[0].wakeAt).toBe(due);
+        await app.page.goto('chrome-extension://' + app.id + '/dashboard.html#recovery');
+        await expect(app.page.getByLabel('Select visible')).toHaveCount(0);
+        await expect(app.page.getByRole('button', { name: 'Delete', exact: true })).toHaveCount(0);
+        await app.page.getByRole('button', { name: 'Review recovery' }).click();
+        await expect(app.page.locator('.recovery-members strong')).toHaveText([
+          'Page not confirmed. Check your open tabs.',
+          'Opened',
+        ]);
+        const deleteSchedule = scenario === 'late redirect';
+        const choice = deleteSchedule ? 'Delete this snooze' : 'These tabs are already open';
+        const priorTabs = (await app.tabs()).map((tab) => [tab.id, tab.url]);
+        await app.page.getByRole('radio', { name: choice, exact: true }).check();
+        const submit = app.page.getByRole('button', { name: choice, exact: true });
+        await expect(submit).toBeDisabled();
+        await app.page.getByRole('checkbox', { name: /I checked my open tabs/ }).check();
+        await submit.click();
+        await expect(
+          app.page.getByRole('heading', { name: 'Nothing needs recovery.' }),
+        ).toBeVisible();
+        const state = await app.state();
+        if (deleteSchedule) {
+          expect(state.jobs).toHaveLength(0);
+          expect(state.history.map((entry) => entry.action)).toEqual(['deleted']);
+          await app.page.getByRole('button', { name: 'Restore all as paused' }).click();
+          await expect.poll(async () => (await app.state()).jobs[0]?.status).toBe('paused');
+          const recovered = (await app.state()).jobs[0];
+          expect(recovered.recurrence).toEqual(job.recurrence);
+          expect(recovered.occurrence).toBeUndefined();
+          expect(recovered.capture).toBeUndefined();
+        } else {
+          expect(state.history.map((entry) => entry.id)).toEqual([occurrence.id]);
+          expect(state.jobs[0].status).toBe('scheduled');
+          expect(state.jobs[0].wakeAt).toBeGreaterThan(due);
+        }
+        await app.stopWorker();
+        await app.command({ type: 'reconcile' });
+        expect((await app.tabs()).map((tab) => [tab.id, tab.url])).toEqual(priorTabs);
         return;
       }
 

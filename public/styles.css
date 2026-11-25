@@ -303,6 +303,25 @@ small {
   gap: 12px;
   align-items: start;
 }
+.job.review-only .job-body {
+  grid-column: 1 / 3;
+}
+.recovery-choices {
+  display: grid;
+  gap: var(--space-xs);
+}
+.recovery-choices .check {
+  margin-top: var(--space-sm);
+}
+.recovery-choices input[type='radio'] {
+  width: 17px;
+  height: 17px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.recovery-choices .hint {
+  margin-inline-start: 25px;
+}
 .job-title {
   font-weight: 650;
   overflow-wrap: anywhere;

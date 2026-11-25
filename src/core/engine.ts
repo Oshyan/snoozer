@@ -1,5 +1,7 @@
 import {
   MAX_JOBS,
+  capturedGroupKey,
+  canManageSchedule,
   eligibleUrl,
   isFileUrl,
   matchesDestination,
@@ -564,24 +566,7 @@ export class Engine {
       case 'delete': {
         const jobs = this.select(s, c.ids);
         jobs.forEach((j) => this.mutable(j));
-        const at = this.now();
-        for (const job of jobs) s.trash.push({ job, expiresAt: at + 7 * 86400000 });
-        const historyCount = Math.min(jobs.length, s.settings.historyLimit);
-        if (historyCount) {
-          const entries = jobs
-            .slice(-historyCount)
-            .reverse()
-            .map((job) => ({
-              id: id(),
-              at,
-              action: 'deleted' as const,
-              job: structuredClone(job),
-            }));
-          s.history = [...entries, ...s.history];
-        }
-        const deleted = new Set(jobs);
-        s.jobs = s.jobs.filter((j) => !deleted.has(j));
-        this.prune(s);
+        this.moveToTrash(s, jobs);
         await this.save(s);
         break;
       }
@@ -728,7 +713,7 @@ export class Engine {
       case 'recover': {
         const j = s.jobs.find((j) => j.id === c.id);
         if (!j || j.status !== 'recovery') throw new Error('No recovery operation found');
-        if (j.occurrence && (c.action === 'complete' || c.action === 'retry')) {
+        if (j.occurrence && ['complete', 'retry', 'delete'].includes(c.action)) {
           // A navigated tab may still report its old placeholder URL. Only
           // retire members whose journal proves navigation never started.
           for (const member of j.occurrence.progress) {
@@ -742,7 +727,15 @@ export class Engine {
             }
           }
         }
-        if (c.action === 'complete') {
+        if (c.action === 'delete') {
+          if (j.occurrence) this.retireAnchor(s, j.occurrence);
+          delete j.capture;
+          delete j.occurrence;
+          delete j.error;
+          j.status = 'paused';
+          this.moveToTrash(s, [j]);
+          await this.save(s);
+        } else if (c.action === 'complete') {
           if (j.occurrence) await this.finalize(s, j);
           else {
             j.status = 'paused';
@@ -854,8 +847,28 @@ export class Engine {
     const selected = new Set(ids);
     return s.jobs.filter((j) => selected.has(j.id));
   }
+  private moveToTrash(s: State, jobs: Job[]) {
+    const at = this.now();
+    for (const job of jobs) s.trash.push({ job, expiresAt: at + 7 * 86400000 });
+    const historyCount = Math.min(jobs.length, s.settings.historyLimit);
+    if (historyCount) {
+      const entries = jobs
+        .slice(-historyCount)
+        .reverse()
+        .map((job) => ({
+          id: id(),
+          at,
+          action: 'deleted' as const,
+          job: structuredClone(job),
+        }));
+      s.history = [...entries, ...s.history];
+    }
+    const deleted = new Set(jobs);
+    s.jobs = s.jobs.filter((j) => !deleted.has(j));
+    this.prune(s);
+  }
   private mutable(j: Job) {
-    if (['capturing', 'restoring', 'recovery'].includes(j.status))
+    if (!canManageSchedule(j))
       throw new Error('Wait for the current operation to finish, or resolve it in Recovery.');
   }
   private prune(s: State) {
@@ -961,7 +974,12 @@ export class Engine {
       let group: Member['group'];
       if (tab.groupId !== undefined && tab.groupId >= 0) {
         const g = await this.browser.group(tab.groupId);
-        group = { id: String(g.id), title: g.title ?? '', color: g.color, collapsed: g.collapsed };
+        group = {
+          id: capturedGroupKey(session, r.windowId, g.id),
+          title: g.title ?? '',
+          color: g.color,
+          collapsed: g.collapsed,
+        };
       }
       members.push({
         id: id(),
@@ -1434,7 +1452,7 @@ export class Engine {
       }
     }
     if (failure !== undefined) {
-      await this.recovery(s, j, 'Could not open a saved page: ' + failure);
+      await this.recovery(s, j, failure);
       return;
     }
     const pending = o.progress.some((p) => p.phase !== 'done');

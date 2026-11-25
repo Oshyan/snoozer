@@ -226,3 +226,78 @@ for (const scope of ['window', 'selected']) {
     expect((await app.tabs()).some((t) => t.windowId === other.id && t.url === urls[3])).toBe(true);
   });
 }
+
+for (const keepOriginal of [true, false]) {
+  test(`independent wakes respect group identity when the original is ${keepOriginal ? 'present' : 'gone'}`, async ({
+    app,
+  }) => {
+    const urls = ['index', 'chapter-one', 'chapter-two', 'appendix'].map(
+      (name) => 'https://example.com/' + name,
+    );
+    const pages = [];
+    for (const url of urls) {
+      const page = await app.context.newPage();
+      await page.goto(url);
+      pages.push(page);
+    }
+    const tabs = await app.tabs();
+    const ids = urls.map((url) => tabs.find((tab) => tab.url === url)!.id!);
+    const original = await app.page.evaluate(async (ids) => {
+      const group = await chrome.tabs.group({ tabIds: [ids[0], ids[1], ids[2]] });
+      const other = await chrome.tabs.group({ tabIds: ids[3] });
+      for (const id of [group, other])
+        await chrome.tabGroups.update(id, { title: 'Reading', color: 'blue' });
+      return group;
+    }, ids);
+    await pages[2].bringToFront();
+    const selected = (await app.tabs()).filter((tab) => [ids[1], ids[2]].includes(tab.id!));
+    await app.command({
+      type: 'capture',
+      request: {
+        scope: 'selected',
+        selectedTabs: selected.map((tab) => ({ id: tab.id!, url: tab.url })),
+        windowId: selected[0].windowId,
+        requestId: crypto.randomUUID(),
+        wakeAt: Date.now() + 3600000,
+      },
+    });
+    await expect
+      .poll(async () =>
+        (await app.tabs()).some((tab) => selected.some((source) => source.id === tab.id)),
+      )
+      .toBe(false);
+    await app.page.bringToFront();
+    if (keepOriginal)
+      await app.page.evaluate(
+        (id) => chrome.tabGroups.update(id, { title: 'Revised', color: 'green', collapsed: true }),
+        original,
+      );
+    else await app.page.evaluate((id) => chrome.tabs.ungroup(id), ids[0]);
+    const groupOfOther = (await app.tabs()).find((tab) => tab.id === ids[3])!.groupId;
+    const jobs = (await app.state()).jobs;
+    expect(jobs).toHaveLength(2);
+    await app.command({ type: 'wake', ids: jobs.map((job) => job.id) });
+    await expect.poll(async () => (await app.state()).jobs.length).toBe(0);
+    const returned = (await app.tabs()).filter((tab) =>
+      selected.some((source) => source.url === tab.url),
+    );
+    expect(returned).toHaveLength(2);
+    for (const tab of returned) {
+      expect(tab.windowId).toBe(selected[0].windowId);
+      expect(tab.groupId).toBeGreaterThanOrEqual(0);
+      expect(tab.groupId).not.toBe(groupOfOther);
+      const group = await app.page.evaluate((id) => chrome.tabGroups.get(id), tab.groupId);
+      if (keepOriginal) {
+        expect(group).toMatchObject({
+          id: original,
+          title: 'Revised',
+          color: 'green',
+          collapsed: true,
+        });
+      } else {
+        expect(group.id).not.toBe(original);
+        expect(group).toMatchObject({ title: 'Reading', color: 'blue' });
+      }
+    }
+  });
+}

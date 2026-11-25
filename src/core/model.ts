@@ -19,6 +19,10 @@ export type Recurrence = {
   untilInstant?: number;
   missingMonthDay?: 'skip';
 };
+// Chrome group IDs are session-local. Bare IDs in older backups remain valid layout metadata.
+export function capturedGroupKey(session: string, windowId: number, groupId: number): string {
+  return `${session}:${windowId}:${groupId}`;
+}
 export type Member = {
   id: string;
   url: string;
@@ -108,6 +112,10 @@ export function recoverySessionMessage(job: Job, session: string | undefined): s
     wake.progress.some((member) => member.phase !== 'done')
   )
     return 'Chrome or Snoozer restarted. Check the listed pages. You can open any missing pages yourself and confirm they are open, or reopen the entire saved set.';
+}
+
+export function canManageSchedule(job: Job): boolean {
+  return job.status === 'scheduled' || job.status === 'paused';
 }
 
 export type HistoryEntry = { id: string; at: number; action: 'woke' | 'deleted'; job: Job };
@@ -345,7 +353,7 @@ type CommandBody =
   | { type: 'preview-import'; text: string }
   | { type: 'import'; text: string; planId?: string; allowDuplicates?: boolean }
   | { type: 'activate'; ids: string[] }
-  | { type: 'recover'; id: string; action: 'resume' | 'complete' | 'retry' }
+  | { type: 'recover'; id: string; action: 'resume' | 'complete' | 'retry' | 'delete' }
   | { type: 'reconcile'; browserStarted?: boolean }
   | { type: 'backups' }
   | { type: 'restore-backup'; index: number; token?: string }
