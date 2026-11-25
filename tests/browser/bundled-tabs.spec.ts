@@ -168,3 +168,61 @@ for (const bundle of [false, true]) {
     expect(all.find((tab) => tab.id === sources.keepId)?.url).toBe(urls[1]);
   });
 }
+
+for (const scope of ['window', 'selected']) {
+  test(scope + ' after a new tab is moved into the target window', async ({ app }) => {
+    const urls = ['source', 'sibling', 'new-arrival', 'leave-open'].map(
+      (s) => 'https://example.com/' + s,
+    );
+    const win = await app.createWindow(urls.slice(0, 2));
+    const other = await app.createWindow(urls.slice(2));
+    const all = await app.tabs();
+    const target = all.find((t) => t.url === urls[0])!;
+    const moving = all.find((t) => t.url === urls[2])!;
+    const source = all.filter((t) => t.windowId === win.id);
+    await app.page.evaluate(
+      ({ win, indices }) => chrome.tabs.highlight({ windowId: win, tabs: indices }),
+      { win: win.id!, indices: source.map((t) => t.index) },
+    );
+    const key = 'chooser-' + crypto.randomUUID();
+    await app.page.evaluate(
+      ({ key, t }) =>
+        chrome.storage.session.set({ [key]: { tabId: t.id, windowId: t.windowId, url: t.url } }),
+      { key, t: target },
+    );
+    const chooser = await app.context.newPage();
+    await chooser.goto('chrome-extension://' + app.id + '/popup.html?chooser=' + key);
+    await chooser.getByRole('combobox', { name: 'Tabs to snooze' }).selectOption(scope);
+    const worker = await app.worker();
+    await worker.evaluate(() => {
+      const get = chrome.windows.get.bind(chrome.windows);
+      chrome.windows.get = (async (id: number) => {
+        chrome.windows.get = get;
+        await new Promise<void>((resolve) => Object.assign(globalThis, { continueRead: resolve }));
+        return get(id);
+      }) as typeof chrome.windows.get;
+    });
+    await chooser.locator('[data-preset="tomorrow"]').click();
+    await expect
+      .poll(() =>
+        worker.evaluate(
+          () =>
+            typeof (globalThis as typeof globalThis & { continueRead?: () => void }).continueRead,
+        ),
+      )
+      .toBe('function');
+    await app.page.evaluate(({ id, win }) => chrome.tabs.move(id, { windowId: win, index: -1 }), {
+      id: moving.id!,
+      win: win.id!,
+    });
+    await worker.evaluate(() =>
+      (globalThis as typeof globalThis & { continueRead?: () => void }).continueRead!(),
+    );
+    await expect(chooser.getByRole('status')).toContainText('Saved for');
+    const jobs = (await app.state()).jobs;
+    const actual = jobs.flatMap((j) => j.members.map((m) => m.url));
+    expect(actual).toEqual(scope === 'window' ? urls.slice(0, 3) : urls.slice(0, 2));
+    expect((await app.tabs()).some((t) => t.id === moving.id)).toBe(scope === 'selected');
+    expect((await app.tabs()).some((t) => t.windowId === other.id && t.url === urls[3])).toBe(true);
+  });
+}

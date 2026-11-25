@@ -157,7 +157,11 @@ test('a complete backup above the additive import limit restores through the fil
     .filter({ has: app.page.getByLabel('Snoozer archive', { exact: true }) });
   await form.getByLabel('Snoozer archive', { exact: true }).setInputFiles(path);
   await form.getByRole('checkbox').check();
-  await form.getByRole('button', { name: 'Restore archive paused' }).click();
+  // Restoring replaces the dataset and reloads the dashboard. Read from its new document.
+  await Promise.all([
+    app.page.waitForEvent('domcontentloaded'),
+    form.getByRole('button', { name: 'Restore archive paused' }).click(),
+  ]);
   const result = () =>
     app.page.evaluate(async () => {
       const r = await chrome.runtime.sendMessage({ type: 'state' });

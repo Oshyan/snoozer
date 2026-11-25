@@ -1,3 +1,4 @@
+import { reviewedView } from '../../src/core/view-command';
 import { test, expect } from './harness';
 
 test('Stay leaves the writer available and late closure settles only its original capture', async ({
@@ -147,4 +148,56 @@ test('a full restart finalizes a pre-upgrade journal with all closures acknowled
     ['scheduled', urls],
   ]);
   expect((await app.tabs()).filter((t) => urls.includes(t.url!))).toHaveLength(0);
+});
+
+test('a reviewed capture decision expires when the evidence changes', async ({ app }) => {
+  const urls = ['unsaved', 'sibling'].map((x) => 'https://example.com/' + x);
+  const win = await app.createWindow(urls);
+  const tabs = (await app.tabs())
+    .filter((t) => t.windowId === win.id)
+    .sort((a, b) => a.index - b.index);
+  const form = app.context.pages().find((p) => p.url() === urls[0])!;
+  await form.evaluate(() => {
+    document.body.innerHTML = '<button>Edit</button>';
+    document.querySelector('button')!.onclick = () =>
+      window.addEventListener('beforeunload', (event) => {
+        event.preventDefault();
+        event.returnValue = '';
+      });
+  });
+  await form.getByRole('button').click();
+  let prompts = 0;
+  form.on('dialog', async (d) => {
+    prompts++;
+    await d.dismiss();
+  });
+  await app.command({
+    type: 'capture',
+    request: {
+      scope: 'window',
+      windowId: win.id!,
+      wakeAt: Date.now() + 3600000,
+      requestId: 'example',
+    },
+  });
+  const prior = await app.state();
+  expect(prior.jobs[0].status).toBe('recovery');
+  expect(prompts).toBe(1);
+  const decision = { type: 'recover' as const, action: 'complete' as const, id: prior.jobs[0].id };
+  const reviewed = reviewedView(prior, decision);
+  await form.close();
+  await expect
+    .poll(async () => (await app.state()).jobs[0].capture!.sources.map((s) => s.closed))
+    .toEqual([true, false]);
+  const changed = await app.state();
+
+  expect(changed.revision).toBeGreaterThan(prior.revision);
+  expect(await app.raw({ ...decision, reviewed })).toMatchObject({ ok: false, staleView: true });
+  expect(
+    (await app.command({ ...decision, reviewed: reviewedView(changed, decision) })).state!.jobs[0]
+      .status,
+  ).toBe('paused');
+  expect((await app.tabs()).filter((t) => t.windowId === win.id).map((t) => t.id)).toEqual([
+    tabs[1].id,
+  ]);
 });

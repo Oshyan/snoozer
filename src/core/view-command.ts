@@ -47,7 +47,20 @@ export function reviewedView(state: State | undefined, command: Command): Review
   const selected = new Set(ids);
   return {
     generation,
-    jobs: jobs.filter((job) => selected.has(job.id)).map((job) => [job.id, jobVersion(job)]),
+    jobs: jobs
+      .filter((job) => selected.has(job.id))
+      .map((job) => [
+        job.id,
+        command.type === 'recover'
+          ? JSON.stringify([
+              jobVersion(job),
+              job.capture?.sources.map((source) =>
+                source.closed ? 'closed' : (source.closeAttempt ?? 'open'),
+              ),
+              job.occurrence?.progress.map((member) => member.phase),
+            ])
+          : jobVersion(job),
+      ]),
   };
 }
 

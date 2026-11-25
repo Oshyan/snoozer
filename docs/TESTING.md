@@ -8,6 +8,14 @@ Prioritize wrong-target actions, lost schedules, silent missed wakes and failure
 
 Prefer a test that exercises one decision across entry points or event orderings. Keep separate browser cases when they prove different external effects, such as an alarm firing, a worker stopping, or a change to a real tab. Remove examples whose guarantees another test already covers.
 
+## Release candidate 0.1.39
+
+Formatting, type checking, the build, 290 unit tests and 199 disposable Chrome tests passed with zero browser retries. On 0.1.38, five regression checks failed and both window-membership controls passed. All seven passed on 0.1.39, along with a check for a file-permission change after partial delivery. Those eight checks also passed separately in Playwright’s bundled browser.
+
+The tests observe which snooze a bulk action changes, which tab a fresh Recovery confirmation can act on, which pages actually open after granting file access, and which reminders fire after restoring a deletion as paused. The date editor distinguishes an empty hourly minute from an explicit zero. The large-backup test waits for the dashboard to reload before inspecting the restored data. Its corrected assertion passed in five successive disposable profiles.
+
+See the [known issues](KNOWN_ISSUES.md) for deferred behaviors and workarounds.
+
 ## Release candidate 0.1.38
 
 Formatting, type checking, the production build, 290 unit tests and 192 disposable Chrome tests passed. Browser retries were disabled. Two narrower browser cases were folded into tests that also check the identity of submitted tabs and the behavior of imported schedules.

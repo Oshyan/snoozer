@@ -1,9 +1,11 @@
 import {
   MAX_JOBS,
   eligibleUrl,
+  isFileUrl,
   matchesDestination,
   matchesSource,
   restoreMemberToken,
+  recoverySessionMessage,
   defaultSettings,
   defaultPopupShortcuts,
   type CaptureRequest,
@@ -597,6 +599,10 @@ export class Engine {
           s.jobs.push(restored);
           recovered.add(entry);
         }
+        if (recovered.size !== requested.size)
+          throw new StaleViewError(
+            'Some deleted snoozes are no longer available. Refresh and review the remaining items.',
+          );
         s.trash = s.trash.filter((entry) => !recovered.has(entry));
         await this.save(s);
         break;
@@ -754,6 +760,11 @@ export class Engine {
           j.status = interrupted ? (interrupted.returnStatus ?? 'scheduled') : 'paused';
           await this.beginWake(s, j, interrupted?.consume ?? true);
         } else if (c.action === 'resume') {
+          const reason = recoverySessionMessage(j, await this.browser.session());
+          if (reason) {
+            await this.recovery(s, j, reason);
+            break;
+          }
           delete j.error;
           if (j.capture) {
             if (sourceClaims(s.jobs, j.capture.session).conflicts.has(j.id))
@@ -935,10 +946,7 @@ export class Engine {
     );
     if (!eligible.length)
       throw new Error('No eligible pages. Internal, private, and unsupported pages remain open.');
-    if (
-      eligible.some((tab) => new URL(tab.url!).protocol === 'file:') &&
-      !(await this.browser.fileAccessAllowed())
-    )
+    if (eligible.some((tab) => isFileUrl(tab.url!)) && !(await this.browser.fileAccessAllowed()))
       throw new Error(
         'Enable “Allow access to file URLs” in Snoozer’s Chrome extension details before snoozing local files. All selected tabs were left open.',
       );
@@ -1152,6 +1160,27 @@ export class Engine {
   }
   private async openDestination(s: State, j: Job) {
     const occurrence = j.occurrence!;
+    if (j.members.some((member) => isFileUrl(member.url))) {
+      let allowed;
+      try {
+        allowed = await this.browser.fileAccessAllowed();
+      } catch (error) {
+        await this.recovery(
+          s,
+          j,
+          'Chrome could not check file access. Try finishing this wake again. ' + errorText(error),
+        );
+        return;
+      }
+      if (!allowed) {
+        await this.recovery(
+          s,
+          j,
+          'Enable “Allow access to file URLs” in Snoozer’s Chrome extension details, then return to Recovery and choose Finish opening the tabs. This wake has not opened any tabs.',
+        );
+        return;
+      }
+    }
     occurrence.phase = 'opening';
     await this.save(s);
     let anchor;
@@ -1250,13 +1279,9 @@ export class Engine {
     const session = await this.browser.session();
     if (o.session !== session) {
       // Previously confirmed pages need only a journal commit; their Chrome IDs have expired.
-      if (o.progress.every((p) => p.phase === 'done')) await this.finalize(s, j);
-      else
-        await this.recovery(
-          s,
-          j,
-          'Chrome restarted before the wake finished. Check the listed tabs before continuing.',
-        );
+      const reason = recoverySessionMessage(j, session);
+      if (reason) await this.recovery(s, j, reason);
+      else await this.finalize(s, j);
       return;
     }
     const first = o.progress[0];

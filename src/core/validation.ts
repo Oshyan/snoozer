@@ -255,7 +255,7 @@ export function validateJob(v: unknown): asserts v is Job {
       if (o[key] !== undefined && !integer(o[key])) fail('Invalid destination identity.');
     if (
       o.phase === 'queued' &&
-      (v.status !== 'restoring' ||
+      (!['restoring', 'recovery'].includes(String(v.status)) ||
         o.anchorId !== undefined ||
         o.windowId !== undefined ||
         o.layoutApplied !== undefined ||

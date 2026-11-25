@@ -95,6 +95,21 @@ export type Job = {
   provenance?: unknown;
   restoreJournals?: unknown[];
 };
+// A queued wake has no Chrome effects. A fully delivered wake needs only its final journal write.
+export function recoverySessionMessage(job: Job, session: string | undefined): string | undefined {
+  const capture = job.capture;
+  if (capture && capture.session !== session && capture.sources.some((source) => !source.closed))
+    return 'Chrome or Snoozer restarted. Check the original tabs, then leave them as they are and pause this snooze.';
+  const wake = job.occurrence;
+  if (
+    wake &&
+    wake.phase !== 'queued' &&
+    wake.session !== session &&
+    wake.progress.some((member) => member.phase !== 'done')
+  )
+    return 'Chrome or Snoozer restarted. Check the listed pages. You can open any missing pages yourself and confirm they are open, or reopen the entire saved set.';
+}
+
 export type HistoryEntry = { id: string; at: number; action: 'woke' | 'deleted'; job: Job };
 export const popupPresets = [
   ['later', 'Later today'],
@@ -248,6 +263,8 @@ export function matchesSource(
     (!tab.pendingUrl || tab.pendingUrl === url)
   );
 }
+export const isFileUrl = (url: string): boolean => new URL(url).protocol === 'file:';
+
 export const eligibleUrl = (url: string): boolean => {
   try {
     const parsed = new URL(url);

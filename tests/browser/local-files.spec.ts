@@ -3,8 +3,9 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test, expect, type ExtensionHarness } from './harness';
 
-async function disableFileAccess(app: ExtensionHarness): Promise<void> {
-  if (!(await app.page.evaluate(() => chrome.extension.isAllowedFileSchemeAccess()))) return;
+async function setFileAccess(app: ExtensionHarness, allowed: boolean): Promise<void> {
+  if ((await app.page.evaluate(() => chrome.extension.isAllowedFileSchemeAccess())) === allowed)
+    return;
   const settings = await app.context.newPage();
   await settings.goto(`chrome://extensions/?id=${app.id}`);
   const developerMode = settings.getByRole('switch', { name: 'Developer mode', exact: true });
@@ -20,7 +21,7 @@ async function disableFileAccess(app: ExtensionHarness): Promise<void> {
   }).toPass({ timeout: 10_000 });
   await expect
     .poll(() => app.page.evaluate(() => chrome.extension.isAllowedFileSchemeAccess()))
-    .toBe(false);
+    .toBe(allowed);
   await settings.close();
 }
 
@@ -103,7 +104,7 @@ test('denied file access preserves source tabs and imported records for recovery
   const source = await app.context.newPage();
   await source.goto(url);
   const tab = (await app.tabs()).find((t) => t.url === url)!;
-  await disableFileAccess(app);
+  await setFileAccess(app, false);
   const response = await app.raw({
     type: 'capture',
     request: {
@@ -145,4 +146,73 @@ test('denied file access preserves source tabs and imported records for recovery
   expect(pending.members[0].url).toBe(url);
   expect((await app.tabs()).filter((t) => t.url === url)).toHaveLength(0);
   expect((await app.state()).history.some((h) => h.action === 'woke')).toBe(false);
+});
+
+test('a mixed recurring window waits for file access before opening any member, then resumes once after permission reload', async ({
+  app,
+}) => {
+  const local = await localPage(app.profile);
+  const web = 'https://example.com/mixed-window';
+  const job = await app.captureWindow([web, local], true);
+  await setFileAccess(app, false);
+  const before = (await app.tabs()).map((t) => t.id);
+  await app.command({ type: 'wake', ids: [job.id], consume: true });
+  const pending = (await app.state()).jobs[0];
+  expect(pending).toMatchObject({ status: 'recovery', occurrence: { phase: 'queued' } });
+  expect((await app.tabs()).map((t) => t.id)).toEqual(before);
+  await setFileAccess(app, true);
+  await app.page.getByRole('button', { name: 'Review recovery' }).click();
+  const choice = app.page.getByLabel('Recovery action');
+  await expect(choice).toHaveValue('resume');
+  await app.page.getByRole('checkbox', { name: /I checked the browser windows/ }).check();
+  await app.page.getByRole('button', { name: 'Apply recovery choice' }).click();
+  await app.waitForUrls([web, local]);
+  await app.stopWorker();
+  await app.command({ type: 'reconcile' });
+  const saved = await app.state();
+  expect(saved.history.map((h) => h.id)).toEqual([pending.occurrence!.id]);
+  expect(saved.jobs[0].status).toBe('scheduled');
+  const tabs = (await app.tabs()).filter((t) => t.url === web || t.url === local);
+  expect(tabs.map((t) => t.url)).toEqual([web, local]);
+  expect(new Set(tabs.map((t) => t.windowId)).size).toBe(1);
+});
+
+test('a permission reload after partial delivery offers actions that work in the new session', async ({
+  app,
+}) => {
+  const local = await localPage(app.profile);
+  const web = 'https://example.com/old-session';
+  const job = await app.captureWindow([web, local], true);
+  // Grant the window-level check, then reject the local member at its navigation check.
+  const worker = await app.worker();
+  await worker.evaluate(() => {
+    let reads = 0;
+    const allowed = chrome.extension.isAllowedFileSchemeAccess.bind(chrome.extension);
+    chrome.extension.isAllowedFileSchemeAccess = (async () =>
+      ++reads === 2 ? false : allowed()) as typeof allowed;
+  });
+  await app.command({ type: 'wake', ids: [job.id], consume: true });
+  const interrupted = (await app.state()).jobs[0];
+  expect(interrupted.status).toBe('recovery');
+  expect(interrupted.occurrence!.progress.map((p) => p.phase)).toEqual(['done', 'navigating']);
+  await setFileAccess(app, false);
+  await setFileAccess(app, true);
+  await app.page.getByRole('button', { name: 'Review recovery' }).click();
+  const choice = app.page.getByLabel('Recovery action');
+  await expect(choice.locator('option[value="resume"]')).toBeDisabled();
+  await expect(app.page.getByText(/You can open any missing pages yourself/)).toBeVisible();
+  const missing = await app.context.newPage();
+  await missing.goto(local);
+  await choice.selectOption('complete');
+  await app.page.getByRole('checkbox', { name: /I checked the browser windows/ }).check();
+  await app.page.getByRole('button', { name: 'Apply recovery choice' }).click();
+  await expect
+    .poll(async () => (await app.state()).history.map((h) => h.id))
+    .toEqual([interrupted.occurrence!.id]);
+  expect(
+    (await app.tabs())
+      .filter((t) => t.url === web || t.url === local)
+      .map((t) => t.url)
+      .sort(),
+  ).toEqual([web, local].sort());
 });

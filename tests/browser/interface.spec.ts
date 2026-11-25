@@ -305,7 +305,9 @@ test('search, filtering and selection keep the list in place and leave schedules
       await app.page.getByLabel('Filter snoozes', { exact: true }).selectOption('all');
       await expect(app.page.getByLabel('Select visible', { exact: true })).not.toBeChecked();
       await staysInPlace();
+      await app.page.getByLabel('Select visible', { exact: true }).check();
       await app.page.getByLabel('Search snoozes', { exact: true }).fill('reading');
+      await expect(app.page.locator('.selection-count')).toHaveText('0 selected');
       await expect(list.locator('.job')).toHaveCount(1);
       await staysInPlace();
       await app.page.getByLabel('Search snoozes', { exact: true }).fill('no matching fixture');
@@ -315,4 +317,15 @@ test('search, filtering and selection keep the list in place and leave schedules
     }
   }
   expect((await app.state()).jobs).toEqual(before);
+  await app.page.getByLabel('Select visible', { exact: true }).check();
+  await app.page.getByLabel('Search snoozes', { exact: true }).fill('weekly review');
+  await expect(app.page.locator('.selection-count')).toHaveText('0 selected');
+  await app.page.getByLabel('Select visible', { exact: true }).check();
+  await app.page
+    .locator('.bulk-actions')
+    .getByRole('button', { name: 'Pause', exact: true })
+    .click();
+  await expect
+    .poll(async () => (await app.state()).jobs.map((job) => job.status))
+    .toEqual(['scheduled', 'paused']);
 });

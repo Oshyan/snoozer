@@ -38,7 +38,7 @@ test('a 129 MiB source retained by both history and trash round trips in a strea
     await page.getByRole('button', { name: 'Scheduled', exact: true }).click();
     await expect(page.getByText('Example 711', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Delete', exact: true }).click();
-    await expect(page.getByRole('button', { name: 'Undo deletion' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Restore all as paused' })).toBeVisible();
     await page.getByRole('button', { name: 'Import & backups', exact: true }).click();
     const file = await app.saveBackupFile('Export everything', 'Backup file saved');
     expect((await stat(file)).size).toBeGreaterThan(2 * size);

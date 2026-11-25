@@ -1,4 +1,4 @@
-import { matchesSource, type Job } from './model';
+import { matchesSource, isFileUrl, type Job } from './model';
 import type { Browser } from '../platform/browser';
 
 // This deadline controls when to show Recovery. Only Chrome can confirm closure.
@@ -75,10 +75,10 @@ export async function inspectSource(
       review:
         'A source tab changed or its original window could not be verified. It was left open.',
     };
-  if (new URL(source.url).protocol === 'file:' && !(await browser.fileAccessAllowed()))
+  if (isFileUrl(source.url) && !(await browser.fileAccessAllowed()))
     return {
       review:
-        'File URL access was disabled. The original local file tab was left open. Enable access in Chrome before retrying capture.',
+        'File URL access was disabled. The original local file tab was left open. Check the original tabs in Recovery before changing file access.',
     };
   return 'close';
 }

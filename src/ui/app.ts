@@ -1,7 +1,8 @@
 import { archiveHeader } from '../core/archive-stream';
 import { archivePort, recoveryPort, saveArchiveFile } from '../platform/archive-port';
 import { datasetGeneration, jobVersion, reviewedView } from '../core/view-command';
-import { importDisplayZone, recurrenceKey } from '../core/model';
+import { readBrowserSession } from '../platform/browser';
+import { importDisplayZone, recurrenceKey, recoverySessionMessage } from '../core/model';
 import { sendCommand } from '../platform/command-port';
 import {
   ARCHIVE_FILE_LIMIT,
@@ -29,6 +30,7 @@ import {
   nextOccurrence,
   chosenWake,
   validateEditedDeadline,
+  validateRecurrence,
   presetTime,
   repeatWakeAt,
   resolveCustomSchedule,
@@ -442,6 +444,7 @@ function scheduleForm(
   );
   const timeSourceField = label('Recurring time', timeSource);
   const minute = input('number', String(Number((rule?.time ?? '00:00').split(':')[1])));
+  minute.required = true;
   minute.min = '0';
   minute.max = '59';
   const day = input('number', String(rule?.day ?? 1));
@@ -524,6 +527,8 @@ function scheduleForm(
     );
   const readRule = (): Recurrence | undefined => {
     if (!repeat.input.checked || trigger.value !== 'calendar') return undefined;
+    const invalid = fields.querySelector<HTMLInputElement>('input:enabled:invalid');
+    if (invalid) throw new Error(invalid.validationMessage);
     const r: Recurrence = {
       frequency: frequency.value as Recurrence['frequency'],
       time: time.value,
@@ -546,6 +551,7 @@ function scheduleForm(
       r.missingMonthDay = rule.missingMonthDay;
     if (until.value) r.until = until.value;
     if (importedCutoff !== undefined && keepCutoff.input.checked) r.untilInstant = importedCutoff;
+    validateRecurrence(r);
     return r;
   };
   const previewTime = (ms: number): string =>
@@ -568,10 +574,6 @@ function scheduleForm(
     const recurrence = readRule();
     let wakeAt: number;
     if (recurrence && !initial) {
-      const invalid = fields.querySelector<HTMLInputElement>('input:enabled:invalid');
-      if (invalid) throw new Error(invalid.validationMessage);
-      if (recurrence.frequency === 'hourly' && !minute.value)
-        throw new Error('Enter a minute from 0 through 59.');
       const next = nextOccurrence(recurrence, now, state.settings);
       if (next === null)
         throw new Error('This recurrence has no future occurrence. Adjust its days or last date.');
@@ -1505,7 +1507,11 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
       ),
       button(
         'Delete',
-        () => mutate({ type: 'delete', ids }, 'Deleted. Undo is available below.'),
+        () =>
+          mutate(
+            { type: 'delete', ids },
+            'Deleted. You can restore these snoozes as paused below.',
+          ),
         'small danger',
       ),
     );
@@ -1594,7 +1600,11 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
         ),
         button(
           'Delete',
-          () => mutate({ type: 'delete', ids: [job.id] }, 'Deleted. Undo is available below.'),
+          () =>
+            mutate(
+              { type: 'delete', ids: [job.id] },
+              'Deleted. You can restore these snoozes as paused below.',
+            ),
           'small quiet danger',
         ),
       );
@@ -1676,6 +1686,8 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     for (const key of expandedGroups) if (!currentKeys.has(key)) expandedGroups.delete(key);
     for (const key of expandedLimits.keys()) if (!currentKeys.has(key)) expandedLimits.delete(key);
     displayedJobs = groups.slice(0, listView.limit).flat();
+    const visibleIds = new Set(displayedJobs.map((job) => job.id));
+    for (const id of selected.keys()) if (!visibleIds.has(id)) selected.delete(id);
     list.replaceChildren();
     groupSelections.clear();
     updateBulk();
@@ -1738,17 +1750,15 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
       }
     });
   });
-  search.addEventListener('input', () => {
+  const changeScope = () => {
     listView.query = search.value;
-    listView.limit = 100;
-    draw();
-  });
-  filterSelect.addEventListener('change', () => {
     listView.filter = filterSelect.value;
     listView.limit = 100;
     selected.clear();
     draw();
-  });
+  };
+  search.addEventListener('input', changeScope);
+  filterSelect.addEventListener('change', changeScope);
   selectAll.input.addEventListener('change', () => {
     for (const j of displayedJobs)
       if (selectAll.input.checked) selected.set(j.id, selectedVersion(snapshot, j));
@@ -1761,11 +1771,17 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     content.append(
       group(
         'notice row split',
-        node('span', `${trash.length} recently deleted snoozes can be restored.`),
+        node(
+          'span',
+          `${trash.length} recently deleted ${trash.length === 1 ? 'snooze' : 'snoozes'}. Activate restored snoozes in Scheduled tabs to resume wake-ups.`,
+        ),
         button(
-          'Undo deletion',
+          'Restore all as paused',
           () =>
-            mutate({ type: 'undo', ids: trash.map((t) => t.job.id) }, 'Deleted snoozes restored.'),
+            mutate(
+              { type: 'undo', ids: trash.map((t) => t.job.id) },
+              'Restored as paused. Choose Activate in Scheduled tabs to resume wake-ups.',
+            ),
           'small',
         ),
       ),
@@ -1948,14 +1964,16 @@ function recoveryMemberList(job: Job): HTMLElement {
   return list;
 }
 
-function recoveryEditor(job: Job, content: HTMLElement, view: State): void {
+async function recoveryEditor(job: Job, content: HTMLElement, view: State): Promise<void> {
   const { send } = viewCommands(view);
   const form = openEditor(content, 'Review interrupted snooze');
+  const sessionReason = recoverySessionMessage(job, await readBrowserSession());
+  if (!form.isConnected) return;
   form.append(
     node('h3', job.title),
     node(
       'p',
-      job.error || 'This snooze stopped before Snoozer could confirm the outcome.',
+      sessionReason || job.error || 'This snooze stopped before Snoozer could confirm the outcome.',
       'notice',
     ),
     recoveryMemberList(job),
@@ -1972,8 +1990,10 @@ function recoveryEditor(job: Job, content: HTMLElement, view: State): void {
           ['complete', 'These tabs are already open'],
           ['retry', 'Reopen all saved tabs'],
         ],
-    'resume',
+    sessionReason ? 'complete' : 'resume',
   );
+  if (sessionReason)
+    choices.querySelector<HTMLOptionElement>('option[value="resume"]')!.disabled = true;
   const explanation = node('p', '', 'hint');
   const ack = checkbox('I checked the browser windows and understand this choice.');
   const explain = () => {

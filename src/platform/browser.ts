@@ -1,10 +1,16 @@
 import {
   eligibleUrl,
+  isFileUrl,
   matchesDestination,
   matchesSource,
   type Job,
   type Member,
 } from '../core/model';
+export async function readBrowserSession(): Promise<string | undefined> {
+  const { session } = await chrome.storage.session.get('session');
+  return typeof session === 'string' ? session : undefined;
+}
+
 export type Destination = { windowId: number; tabId: number };
 export interface Browser {
   session(): Promise<string>;
@@ -73,8 +79,8 @@ export class ChromeBrowser implements Browser {
     return chrome.extension.isAllowedFileSchemeAccess();
   }
   async session() {
-    const existing = await chrome.storage.session.get('session');
-    if (typeof existing.session === 'string') return existing.session;
+    const existing = await readBrowserSession();
+    if (existing) return existing;
     const session = crypto.randomUUID();
     await chrome.storage.session.set({ session });
     return session;
@@ -244,9 +250,9 @@ export class ChromeBrowser implements Browser {
     );
   }
   async navigate(id: number, member: Member, marker: string, windowId: number) {
-    if (new URL(member.url).protocol === 'file:' && !(await this.fileAccessAllowed()))
+    if (isFileUrl(member.url) && !(await this.fileAccessAllowed()))
       throw new Error(
-        'Enable “Allow access to file URLs” in Snoozer’s Chrome extension details, then resume recovery.',
+        'Enable “Allow access to file URLs” in Snoozer’s Chrome extension details, then review which pages still need to open in Recovery.',
       );
     // A second navigation can be superseded by the initial load of a new
     // background tab, even when tabs.update resolves with the destination pending.

@@ -79,7 +79,7 @@ npx playwright install chromium
 npm run test:browser
 ```
 
-See the [test results and known limits](docs/TESTING.md), [feature coverage](docs/FEATURES.md), [architecture](docs/ARCHITECTURE.md), and [security review](SECURITY.md).
+See the [known issues](docs/KNOWN_ISSUES.md), [test results](docs/TESTING.md), [feature coverage](docs/FEATURES.md), [architecture](docs/ARCHITECTURE.md), and [security review](SECURITY.md).
 
 ## License
 

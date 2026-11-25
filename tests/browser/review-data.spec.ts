@@ -169,7 +169,7 @@ test('selecting a large matched group activates, deletes and undoes every schedu
   await bulk.getByRole('button', { name: 'Delete', exact: true }).click();
   await expect.poll(async () => (await app.state()).jobs.length).toBe(0);
   await app.stopWorker();
-  await app.page.getByRole('button', { name: 'Undo deletion' }).click();
+  await app.page.getByRole('button', { name: 'Restore all as paused' }).click();
   await expect.poll(async () => (await app.state()).jobs.length).toBe(1001);
   const after = await app.state();
   expect(after.jobs.map((j) => [j.id, j.recurrence, j.status])).toEqual(
@@ -272,4 +272,74 @@ test('concurrent settings edits preserve independent fields and detect conflicts
   await other.getByRole('button', { name: 'Save settings' }).click();
   await expect(other.getByRole('status')).toContainText('changed in another window');
   expect(await current()).toEqual(['06:00', 'dark', '06:00']);
+});
+
+test('restoring a deleted reminder states its paused status and activation starts its alarm', async ({
+  app,
+}) => {
+  const deadline = Date.now() + 8500;
+  for (const title of ['Undo me', 'Due control'])
+    await app.command({
+      type: 'schedule-link',
+      url: 'https://example.com/' + (title === 'Undo me' ? 'undo-due' : 'control-due'),
+      title,
+      requestId: title,
+      wakeAt: deadline,
+    });
+  await app.page.reload();
+  await app.page
+    .locator('article')
+    .filter({ has: app.page.getByRole('link', { name: 'Undo me', exact: true }) })
+    .getByRole('button', { name: 'Delete' })
+    .click();
+  await app.page.getByRole('button', { name: 'Restore all as paused' }).click();
+  await expect(app.page.getByRole('status')).toContainText('Choose Activate');
+  await expect
+    .poll(
+      async () =>
+        (await app.tabs()).filter((t) => t.url === 'https://example.com/control-due').length,
+      { timeout: 25000 },
+    )
+    .toBe(1);
+  await app.command({ type: 'reconcile' });
+  expect((await app.tabs()).filter((t) => t.url === 'https://example.com/undo-due')).toHaveLength(
+    0,
+  );
+  const state = await app.state();
+  expect(state.jobs.map((j) => [j.title, j.status])).toEqual([['Undo me', 'paused']]);
+
+  await app.page.bringToFront();
+  await app.page.reload();
+  await app.page
+    .locator('article')
+    .filter({ has: app.page.getByRole('link', { name: 'Undo me', exact: true }) })
+    .getByRole('button', { name: 'Activate' })
+    .click();
+  await expect
+    .poll(
+      async () => (await app.tabs()).filter((t) => t.url === 'https://example.com/undo-due').length,
+      { timeout: 10000 },
+    )
+    .toBe(1);
+});
+
+test('hourly edits reject an empty minute and accept explicit zero', async ({ app }) => {
+  await app.importJobs([
+    syntheticJob(1, {
+      wakeAt: Date.now() + 3600000,
+      recurrence: { frequency: 'hourly', time: '00:37', timezone: 'UTC' },
+    }),
+  ]);
+  await app.page.reload();
+  await app.page.getByRole('button', { name: 'Edit', exact: true }).click();
+  const minute = app.page.getByLabel('Minute past the hour');
+  await expect(minute).toHaveValue('37');
+  await minute.fill('');
+  const save = app.page.getByRole('button', { name: 'Save changes' });
+  await expect(save).toBeDisabled();
+  expect((await app.state()).jobs[0].recurrence?.time).toBe('00:37');
+  await minute.fill('0');
+  await expect(save).toBeEnabled();
+  await save.click();
+  await expect.poll(async () => (await app.state()).jobs[0].recurrence?.time).toBe('00:00');
 });
