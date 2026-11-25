@@ -258,3 +258,40 @@ test('a complete archive with ambiguous history identities cannot replace curren
   await expect(page.getByRole('status')).toContainText('Duplicate history entry IDs');
   expect(await app.state()).toEqual(before);
 });
+
+test('every preserved record is reachable in preview and after import', async ({ app }) => {
+  const when = Date.now() + 86400000;
+  const row = {
+    timeCreated: when - 172800000,
+    wakeUpTime: when,
+    url: 'https://example.com/reading',
+  };
+  const past = Array.from({ length: 100 }, (_, i) => ({
+    ...row,
+    title: 'Archived ' + i,
+    opened: true,
+  }));
+  const page = app.page;
+  await page.getByRole('button', { name: 'Import & backups' }).click();
+  await page
+    .getByLabel('Export contents')
+    .fill(
+      JSON.stringify([
+        ...past,
+        { ...row, url: 'chrome://bookmarks/', title: 'Saved bookmarks' },
+        row,
+      ]),
+    );
+  await page.getByRole('button', { name: 'Preview import' }).click();
+  const next = page.getByRole('button', { name: 'Next records' });
+  for (let i = 0; i < 10; i++) await next.click();
+  await expect(page.getByText('101–101 of 101')).toBeVisible();
+  await expect(page.getByText(/Saved bookmarks.*chrome:\/\/bookmarks/)).toBeVisible();
+  await page.getByRole('button', { name: 'Import paused' }).click();
+  await page.getByText('101 preserved records need review').click();
+  await next.click();
+  await expect(page.getByText(/Saved bookmarks.*chrome:\/\/bookmarks/)).toBeVisible();
+  await expect(next).toBeDisabled();
+  await page.getByRole('button', { name: 'Previous records' }).click();
+  await expect(page.getByText('1–100 of 101')).toBeVisible();
+});

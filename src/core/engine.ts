@@ -357,7 +357,7 @@ export class Engine {
           updatedAt: this.now(),
           status: 'scheduled',
         };
-        s.jobs.push(job);
+        this.recordSnooze(s, [job], { wakeAt: c.wakeAt, preset: c.preset, exact: !c.preset });
         s.requests[c.requestId] = [job.id];
         data = { ids: [job.id] };
         this.prune(s);
@@ -667,7 +667,7 @@ export class Engine {
         delete job.wakeOnStartup;
         delete job.startupRecurring;
         delete job.startupSession;
-        s.jobs.push(job);
+        this.recordSnooze(s, [job], { wakeAt: c.wakeAt, exact: true });
         if (receipt) {
           s.requests[receipt] = [job.id];
           this.prune(s);
@@ -887,6 +887,30 @@ export class Engine {
       if (s.captureExclusions) delete s.captureExclusions[key];
     }
   }
+  // The new jobs and the reusable schedule are committed in the same save.
+  private recordSnooze(
+    s: State,
+    jobs: Job[],
+    r: Pick<
+      CaptureRequest,
+      'wakeAt' | 'preset' | 'customSchedule' | 'recurrence' | 'wakeOnStartup' | 'startupRecurring'
+    > & { exact: boolean },
+    repeated?: LastSchedule,
+  ) {
+    s.jobs.push(...jobs);
+    s.lastSnooze = repeated ?? {
+      delayMs: Math.max(0, r.wakeAt - this.now()),
+      ...(r.exact ? { at: r.wakeAt } : {}),
+      ...(r.preset ? { preset: r.preset } : {}),
+      ...(r.customSchedule
+        ? { customSchedule: r.customSchedule }
+        : r.recurrence
+          ? { recurrence: r.recurrence }
+          : {}),
+      wakeOnStartup: r.wakeOnStartup,
+      startupRecurring: r.startupRecurring,
+    };
+  }
   private async capture(
     s: State,
     r: CaptureRequest,
@@ -1042,22 +1066,16 @@ export class Engine {
       validateJob(job);
       created.push(job);
     }
-    s.jobs.push(...created);
+    this.recordSnooze(
+      s,
+      created,
+      { ...r, exact: Boolean(r.wallChoice && !r.recurrence) },
+      repeated,
+    );
     const receipt = { ids: created.map((j) => j.id), excluded: tabs.length - eligible.length };
     s.requests[r.requestId] = receipt.ids;
     if (receipt.excluded) (s.captureExclusions ??= {})[r.requestId] = receipt.excluded;
     else if (s.captureExclusions) delete s.captureExclusions[r.requestId];
-    s.lastSnooze = repeated ?? {
-      delayMs: r.wakeAt - this.now(),
-      ...(r.preset ? { preset: r.preset } : {}),
-      ...(r.customSchedule
-        ? { customSchedule: r.customSchedule }
-        : r.recurrence
-          ? { recurrence: r.recurrence }
-          : {}),
-      wakeOnStartup: r.wakeOnStartup,
-      startupRecurring: r.startupRecurring,
-    };
     this.prune(s);
     await this.save(s);
     for (const job of created) await this.finishCapture(s, job, closes);

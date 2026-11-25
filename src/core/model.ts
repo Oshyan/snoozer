@@ -15,6 +15,7 @@ export type Recurrence = {
   month?: number;
   intervalDays?: number;
   anchorDate?: string;
+  startDate?: string;
   until?: string;
   untilInstant?: number;
   missingMonthDay?: 'skip';
@@ -187,6 +188,7 @@ export type LastSchedule = {
   preset?: string;
   customSchedule?: CustomSchedule;
   delayMs: number;
+  at?: number;
   recurrence?: Recurrence;
   wakeOnStartup?: boolean;
   startupRecurring?: boolean;
@@ -312,7 +314,14 @@ export type ReviewedView = {
 };
 type CommandBody =
   | { type: 'state' }
-  | { type: 'schedule-link'; url: string; title?: string; wakeAt: number; requestId: string }
+  | {
+      type: 'schedule-link';
+      url: string;
+      title?: string;
+      wakeAt: number;
+      preset?: 'tomorrow';
+      requestId: string;
+    }
   | { type: 'capture'; request: CaptureRequest }
   | {
       type: 'repeat-last';
@@ -413,5 +422,6 @@ export function recurrenceKey(rule: Recurrence | undefined): unknown {
     rule.until,
     rule.untilInstant,
     rule.missingMonthDay,
+    ...(rule.startDate ? [rule.startDate] : []),
   ];
 }

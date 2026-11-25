@@ -12,7 +12,17 @@ function displayJob(job: Job): Job {
   return display;
 }
 function displayQuarantine(records: State['quarantine']): State['quarantine'] {
-  return records.map(({ source, reason }) => ({ source, reason, raw: null }));
+  return records.map(({ source, reason, raw }) => {
+    const row = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    const label = [source, row.title, row.url].filter(
+      (part): part is string => typeof part === 'string' && part.length > 0,
+    );
+    return {
+      source: label.map((part, i) => (i === 0 ? part : part.slice(0, 256))).join(' · '),
+      reason,
+      raw: null,
+    };
+  });
 }
 function displayResponse(command: Command, response: Response): Response {
   if (!response.ok) return response;

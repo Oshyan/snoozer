@@ -14,6 +14,35 @@ const iso = (n: number | null) =>
   n === null ? null : Temporal.Instant.fromEpochMilliseconds(n).toString();
 const daily: Recurrence = { frequency: 'daily', time: '09:30', timezone: 'UTC' };
 describe('civil-time recurrence', () => {
+  it('applies the chosen first civil date to every pattern before selecting a qualifying clock time', () => {
+    const after = epoch('2030-01-01T00:00Z');
+    const startDate = '2030-06-12'; // Wednesday
+    for (const [rule, expected] of [
+      [{ frequency: 'daily' }, '2030-06-12T16:30:00Z'],
+      [{ frequency: 'weekly', weekdays: [5] }, '2030-06-14T16:30:00Z'],
+      [{ frequency: 'monthly', days: [1] }, '2030-07-01T16:30:00Z'],
+      [{ frequency: 'yearly', month: 6, day: 1 }, '2031-06-01T16:30:00Z'],
+      [{ frequency: 'hourly' }, '2030-06-12T07:30:00Z'],
+      [
+        { frequency: 'interval', anchorDate: '2030-06-10', intervalDays: 3 },
+        '2030-06-13T16:30:00Z',
+      ],
+    ] as const) {
+      const series = {
+        ...daily,
+        ...rule,
+        startDate,
+        timezone: 'America/Los_Angeles',
+      } as Recurrence;
+      expect(iso(nextOccurrence(series, after))).toBe(expected);
+    }
+    expect(
+      nextOccurrence(
+        { ...daily, startDate, frequency: 'weekly', weekdays: [5], until: startDate },
+        after,
+      ),
+    ).toBeNull();
+  });
   it('returns strictly future instants at the exact scheduled instant', () =>
     expect(iso(nextOccurrence(daily, epoch('2026-01-05T09:30Z')))).toBe('2026-01-06T09:30:00Z'));
   it('skips missed occurrences without generating a backlog', () =>

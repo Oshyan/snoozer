@@ -72,6 +72,7 @@ test('a restored archive above the message limit can be reopened and exported lo
   await form.getByLabel('Snoozer archive', { exact: true }).setInputFiles(path);
   await form.getByRole('checkbox').check();
   await form.getByRole('button', { name: 'Restore archive paused' }).click();
+  await expect(page.getByRole('status')).toContainText('Backup restored. Open Scheduled tabs');
   await expect(page.getByText('1 preserved record needs review')).toBeVisible();
   await page.getByRole('button', { name: 'Scheduled', exact: true }).click();
   await expect(page.getByText('Example 7', { exact: true })).toBeVisible();

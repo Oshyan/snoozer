@@ -62,6 +62,9 @@ test('a custom wake warns immediately, keeps the chosen time, and expires while 
   await popup.getByLabel('Repeat this snooze').check();
   const until = popup.getByLabel('Last date (optional)');
   await until.fill('2030-06-09');
+  await expect(warning).toHaveText('The last date must be on or after the start date.');
+  await expect(submit).toBeDisabled();
+  await popup.getByLabel('Start on or after').fill('');
   await expect(warning).toContainText('no future occurrence');
   await expect(submit).toBeDisabled();
   await until.fill('');
@@ -100,6 +103,7 @@ test('custom scheduling picks a city, changes days in one click and saves the se
   const repeat = custom.getByLabel('Repeat this snooze', { exact: true });
   await repeat.check();
   await expect(date).toBeHidden();
+  await expect(custom.getByLabel('Start on or after')).toHaveValue(dateInTokyo);
   await expect(custom.getByLabel('Time', { exact: true })).toHaveValue('13:17');
   await repeat.uncheck();
   await expect(date).toHaveValue(dateInTokyo);
@@ -324,4 +328,31 @@ test('the real alarm follows a changed linked morning across a worker restart', 
   expect(await app.page.evaluate(async () => (await chrome.alarms.get('due'))?.scheduledTime)).toBe(
     state.jobs[0].wakeAt,
   );
+});
+
+test('selecting a start day and enabling daily repeat saves the first wake on that day', async ({
+  app,
+}) => {
+  const popup = await app.context.newPage();
+  const source = await app.context.newPage();
+  await source.goto('https://example.com/calendar-series');
+  await source.bringToFront();
+  await popup.goto('chrome-extension://' + app.id + '/popup.html');
+  await popup
+    .getByRole('region', { name: 'Choose a wake date' })
+    .getByRole('button', { name: 'In a week', exact: true })
+    .click();
+  const day = await popup.getByLabel('Wake date', { exact: true }).inputValue();
+  await popup.getByLabel('Wake time', { exact: true }).fill('09:00');
+  await popup.getByLabel('Repeat this snooze').check();
+  await popup.getByRole('combobox', { name: 'Time zone', exact: true }).selectOption('UTC');
+  await expect(popup.getByLabel('Start on or after')).toHaveValue(day);
+  await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
+  await expect
+    .poll(async () => (await app.state()).jobs[0]?.wakeAt)
+    .toBe(Date.parse(day + 'T09:00Z'));
+  expect((await app.state()).lastSnooze?.recurrence).toMatchObject({
+    startDate: day,
+    frequency: 'daily',
+  });
 });

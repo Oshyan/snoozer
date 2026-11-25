@@ -301,6 +301,15 @@ export function validateJob(v: unknown): asserts v is Job {
 export function validateLastSchedule(v: unknown): asserts v is LastSchedule {
   if (!record(v) || !integer(v.delayMs, 0, 8.64e15)) fail('Invalid last snooze duration.');
   if (
+    v.at !== undefined &&
+    (!integer(v.at, 0, 8.64e15) ||
+      v.preset !== undefined ||
+      v.customSchedule !== undefined ||
+      v.recurrence !== undefined ||
+      v.wakeOnStartup)
+  )
+    fail('Invalid exact wake time for Repeat last.');
+  if (
     v.preset !== undefined &&
     ![
       'later',

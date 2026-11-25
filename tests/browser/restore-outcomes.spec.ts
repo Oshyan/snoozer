@@ -30,6 +30,7 @@ test('file restore keeps its commit and shows the alarm warning after the dashbo
     page.waitForEvent('domcontentloaded'),
     form.getByRole('button', { name: 'Restore archive paused' }).click(),
   ]);
+  await expect(page.getByRole('status')).toContainText('Backup restored. Open Scheduled tabs');
   await expect(page.getByRole('status')).toContainText(
     'Saved. Chrome could not update the wake alarm.',
   );

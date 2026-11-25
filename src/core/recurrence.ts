@@ -74,7 +74,12 @@ export function validateRecurrence(value: unknown): asserts value is Recurrence 
     (value.frequency !== 'monthly' || value.missingMonthDay !== 'skip')
   )
     throw new Error('Invalid missing month day policy.');
-  if (value.until !== undefined) validateDate(value.until);
+  if (value.startDate !== undefined) validateDate(value.startDate);
+  if (value.until !== undefined) {
+    validateDate(value.until);
+    if (value.startDate && value.until < value.startDate)
+      throw new Error('The last date must be on or after the start date.');
+  }
   if (value.untilInstant !== undefined && !integer(value.untilInstant, 0, 8.64e15))
     throw new Error('Invalid absolute recurrence cutoff.');
 }
@@ -119,14 +124,14 @@ export function validateChosenInstant(wakeAt: number, now: number): void {
 
 export function withinCutoff(rule: Recurrence, instant: number, nominalDate?: string): boolean {
   if (rule.untilInstant !== undefined && instant > rule.untilInstant) return false;
-  if (!rule.until) return true;
+  if (!rule.until && !rule.startDate) return true;
   const day =
     nominalDate ??
     Temporal.Instant.fromEpochMilliseconds(instant)
       .toZonedDateTimeISO(resolveTimezone(rule.timezone))
       .toPlainDate()
       .toString();
-  return Temporal.PlainDate.compare(day, rule.until) <= 0;
+  return (!rule.startDate || day >= rule.startDate) && (!rule.until || day <= rule.until);
 }
 
 export function deadlineBasis(
@@ -147,7 +152,11 @@ export function deadlineBasis(
   // A missing late-evening clock time may have resolved on the following date.
   if (rule.frequency !== 'hourly') {
     const previous = day.subtract({ days: 1 });
-    if (wallTime(previous.toString(), time, zone) === wakeAt) day = previous;
+    if (
+      (!rule.startDate || previous.toString() >= rule.startDate) &&
+      wallTime(previous.toString(), time, zone) === wakeAt
+    )
+      day = previous;
   }
   return {
     date: day.toString(),
@@ -268,6 +277,11 @@ export function validateEditedDeadline(
       }
     }
   }
+  if (
+    rule.startDate &&
+    !withinCutoff({ ...rule, until: undefined, untilInstant: undefined }, wakeAt, basis?.date)
+  )
+    throw new Error('The next wake must be on or after the start date.');
   if (!eligibleDeadline({ recurrence: rule, wakeAt, deadlineBasis: basis }))
     throw new Error('The next wake must be on or before the schedule’s end.');
   return basis;
@@ -277,7 +291,7 @@ export function eligibleDeadline(
   job: Pick<Job, 'recurrence' | 'wakeAt' | 'deadlineBasis'>,
 ): boolean {
   const rule = job.recurrence;
-  if (!rule || (!rule.until && rule.untilInstant === undefined)) return true;
+  if (!rule || (!rule.startDate && !rule.until && rule.untilInstant === undefined)) return true;
   const basis = job.deadlineBasis;
   if (basis && !withinCutoff(rule, job.wakeAt, basis.date)) return false;
   if (withinCutoff(rule, job.wakeAt)) return true;
@@ -342,8 +356,11 @@ export function reboundDeadline(job: Job, settings: Settings, deviceZone: string
     const hourlyAfter = basis.hourlyAfter ?? job.wakeAt - (job.revision === 0 ? 3_600_000 : 1);
     // Keep an overdue occurrence for catch-up, and an aligned future instant even in a fold.
     // A deliberately advanced series must not regain an already-consumed hour.
-    if (job.wakeAt > now && local.minute !== minute) {
-      const after = Math.max(now, hourlyAfter);
+    const start = rule.startDate
+      ? Temporal.PlainDate.from(rule.startDate).toZonedDateTime(zone).epochMilliseconds
+      : -Infinity;
+    if (job.wakeAt < start || (job.wakeAt > now && local.minute !== minute)) {
+      const after = Math.max(now, hourlyAfter, start - 1);
       local = nextHourly(
         Temporal.Instant.fromEpochMilliseconds(after).toZonedDateTimeISO(zone),
         minute,
@@ -392,13 +409,20 @@ export function nextOccurrence(
   if (settings) rule = effectiveRecurrence(rule, settings);
   if (!Number.isFinite(after) || Math.abs(after) > 8.64e15)
     throw new Error('Invalid reference time.');
+  if (rule.startDate) {
+    const first = Temporal.PlainDate.from(rule.startDate).toZonedDateTime(
+      resolveTimezone(rule.timezone),
+    );
+    after = Math.max(after, first.epochMilliseconds - 1);
+  }
   if (rule.untilInstant !== undefined && after >= rule.untilInstant) return null;
   const local = Temporal.Instant.fromEpochMilliseconds(Math.trunc(after)).toZonedDateTimeISO(
     resolveTimezone(rule.timezone),
   );
   // A previous civil date can still produce a future instant across a midnight gap.
-  const today =
-    rule.frequency === 'hourly' ? local.toPlainDate() : local.toPlainDate().subtract({ days: 1 });
+  let today = local.toPlainDate().subtract({ days: 1 });
+  if (rule.startDate && today.toString() < rule.startDate)
+    today = Temporal.PlainDate.from(rule.startDate);
   const end = rule.until ? Temporal.PlainDate.from(rule.until) : undefined;
   const at = (date: Temporal.PlainDate): number | null => {
     if (end && Temporal.PlainDate.compare(date, end) > 0) return null;
@@ -584,6 +608,11 @@ export function resolveCustomSchedule(
 
 /** Resolve the schedule once so the displayed preview and captured instant agree. */
 export function repeatWakeAt(previous: LastSchedule, settings: Settings, now = Date.now()): number {
+  if (previous.at !== undefined) {
+    if (previous.at <= now)
+      throw new Error('The last snooze time has passed. Choose a new schedule.');
+    return previous.at;
+  }
   if (previous.customSchedule)
     return resolveCustomSchedule(previous.customSchedule, settings, now).wakeAt;
   if (previous.wakeOnStartup) return now + 60000;

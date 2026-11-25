@@ -5,7 +5,7 @@ import { ExtensionHarness, expect, test as base } from './harness';
 
 type Listeners = {
   invokeNotification: (id: string) => void;
-  invokeMenu: (info: { menuItemId: string }, tab: chrome.tabs.Tab) => void;
+  invokeMenu: (info: { menuItemId: string; linkUrl?: string }, tab: chrome.tabs.Tab) => void;
   invokeShortcut: (command: string, tab: chrome.tabs.Tab) => void;
 };
 
@@ -263,3 +263,52 @@ test('first failure leads directly to Recovery from the alert and popup', async 
   await link.click();
   await expect(await viaPopup).toHaveURL(/dashboard\.html#recovery$/);
 });
+
+for (const origin of ['History', 'link menu']) {
+  test('Repeat last follows the newer snooze from ' + origin, async ({ app }) => {
+    const source = await app.context.newPage();
+    await source.goto('https://example.com/first-reading');
+    const tab = (await app.tabs()).find((t) => t.url === source.url())!;
+    const first = await chooser(app, tab);
+    await first.getByText('More times', { exact: true }).click();
+    await first.locator('[data-preset="next-month"]').click();
+    await expect.poll(async () => (await app.state()).lastSnooze?.preset).toBe('next-month');
+    const previous = (await app.state()).jobs[0];
+    const targetPage = await app.context.newPage();
+    await targetPage.goto('https://example.com/second-reading');
+    const target = (await app.tabs()).find((t) => t.url === targetPage.url())!;
+    if (origin === 'History') {
+      await app.command({ type: 'wake', ids: [previous.id] });
+      await app.page.goto('chrome-extension://' + app.id + '/dashboard.html#history');
+      await app.page.getByRole('button', { name: 'Snooze again' }).click();
+      await app.page.getByRole('button', { name: 'Create snooze' }).click();
+      await expect(app.page.getByRole('status')).toContainText('New snooze created');
+    } else {
+      await (
+        await app.worker()
+      ).evaluate(
+        (tab) =>
+          (globalThis as typeof globalThis & Listeners).invokeMenu(
+            { menuItemId: 'tomorrow-link', linkUrl: 'https://example.com/linked-reading' },
+            tab,
+          ),
+        target,
+      );
+    }
+    await expect
+      .poll(async () => (await app.state()).jobs.some((j) => j.id !== previous.id))
+      .toBe(true);
+    const before = await app.state();
+    const newest = before.jobs.find((j) => j.id !== previous.id)!;
+    expect(newest.wakeAt).toBeLessThan(previous.wakeAt);
+    if (origin === 'link menu') expect(before.lastSnooze?.preset).toBe('tomorrow');
+    else expect(before.lastSnooze?.at).toBe(newest.wakeAt);
+    const popup = await chooser(app, target);
+    await popup.getByRole('button', { name: 'Repeat last', exact: true }).click();
+    await expect
+      .poll(
+        async () => (await app.state()).jobs.find((j) => j.members[0].url === target.url)?.wakeAt,
+      )
+      .toBe(newest.wakeAt);
+  });
+}

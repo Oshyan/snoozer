@@ -161,7 +161,13 @@ async function quickSnooze(
     const wakeAt = presetTime('tomorrow', state.state.settings);
     const requestId = crypto.randomUUID();
     if (link) {
-      result = await engine.dispatch({ type: 'schedule-link', url: link, wakeAt, requestId });
+      result = await engine.dispatch({
+        type: 'schedule-link',
+        url: link,
+        wakeAt,
+        preset: 'tomorrow',
+        requestId,
+      });
     } else if (target?.id !== undefined && typeof target.url === 'string') {
       const source = {
         scope,

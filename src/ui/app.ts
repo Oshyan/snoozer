@@ -67,10 +67,16 @@ status.setAttribute('role', 'status');
 status.setAttribute('aria-live', 'polite');
 const restoreNoticeKey = 'snoozer.restoreNotice';
 let maintenanceWarning = sessionStorage.getItem(restoreNoticeKey) || '';
-let statusMessage = '';
+const restoreCompleteKey = 'snoozer.restoreComplete';
+let statusMessage = sessionStorage.getItem(restoreCompleteKey) || '';
+sessionStorage.removeItem(restoreCompleteKey);
 sessionStorage.removeItem(restoreNoticeKey);
 status.textContent = maintenanceWarning;
 function reloadAfterRestore() {
+  sessionStorage.setItem(
+    restoreCompleteKey,
+    'Backup restored. Open Scheduled tabs to review and activate paused snoozes.',
+  );
   if (maintenanceWarning) sessionStorage.setItem(restoreNoticeKey, maintenanceWarning);
   location.reload();
 }
@@ -484,6 +490,8 @@ function scheduleForm(
     'date',
     rule?.anchorDate ?? Temporal.Now.plainDateISO(resolveTimezone(zone.value)).toString(),
   );
+  const start = input('date', rule?.startDate ?? '');
+  const firstDate = label('Start on or after', start);
   const until = input('date', rule?.until ?? '');
   const importedCutoff = rule?.untilInstant;
   const keepCutoff = checkbox('Keep imported exact cutoff', true);
@@ -519,6 +527,7 @@ function scheduleForm(
       monthly,
       every,
       anchored,
+      firstDate,
       lastDate,
     ),
     daySet,
@@ -563,6 +572,7 @@ function scheduleForm(
     }
     if (rule?.missingMonthDay && r.frequency === 'monthly')
       r.missingMonthDay = rule.missingMonthDay;
+    if (start.value && (r.frequency !== 'interval' || rule?.startDate)) r.startDate = start.value;
     if (until.value) r.until = until.value;
     if (importedCutoff !== undefined && keepCutoff.input.checked) r.untilInstant = importedCutoff;
     validateRecurrence(r);
@@ -639,6 +649,7 @@ function scheduleForm(
     time.disabled = fields.hidden || frequency.value === 'hourly' || followsDefault;
     if (followsDefault) time.value = state.settings[timeSource.value as 'morning' | 'evening'];
     every.hidden = anchored.hidden = frequency.value !== 'interval';
+    firstDate.hidden = frequency.value === 'interval' && !rule?.startDate;
     for (const control of fields.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
       'input, select',
     )) {
@@ -692,11 +703,21 @@ function scheduleForm(
     onValidity?.(Boolean(value));
     return value;
   };
+  // Only a picked or typed date constrains a new repeat. The suggested one-time date is not a choice.
+  if (onDate) {
+    date.addEventListener('input', () => {
+      start.value = date.value;
+      if (date.value) anchor.value = date.value;
+    });
+    start.addEventListener('input', () => {
+      if (start.value) {
+        date.value = start.value;
+        anchor.value = start.value;
+      }
+    });
+  }
   const pickDate = (day: Temporal.PlainDate) => {
-    if (onDate) {
-      trigger.value = 'calendar';
-      repeat.input.checked = false;
-    }
+    if (onDate) trigger.value = 'calendar';
     date.value = day.toString();
     date.dispatchEvent(new Event('input', { bubbles: true }));
   };
@@ -1947,7 +1968,7 @@ function editJob(job: Job, content: HTMLElement, view: State): void {
   title.focus();
 }
 
-function recoveryMemberList(job: Job): HTMLElement {
+function recoveryMemberList(job: Job, view: State, session?: string): HTMLElement {
   const list = node('ol', '', 'members recovery-members');
   const firstUnclosed = job.capture?.sources.findIndex((source) => !source.closed);
   const openingLabels: Record<NonNullable<Job['occurrence']>['progress'][number]['phase'], string> =
@@ -1978,7 +1999,58 @@ function recoveryMemberList(job: Job): HTMLElement {
       link.href = member.url;
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
-      link.title = 'Open this saved page in a new tab';
+      const occurrence = job.occurrence;
+      const destination =
+        job.kind === 'window' && session && occurrence?.session === session
+          ? occurrence.windowId
+          : undefined;
+      link.title =
+        destination === undefined
+          ? 'Open this saved page in a new tab'
+          : 'Open this page in the restored window';
+      if (destination !== undefined && occurrence) {
+        const open = (event: MouseEvent) => {
+          if (event.type === 'auxclick' && event.button !== 1) return;
+          event.preventDefault();
+          const active = event.button !== 1 && !event.ctrlKey && !event.metaKey;
+          void run(async () => {
+            const current = await send({ type: 'state' });
+            const latest = current.state?.jobs.find((item) => item.id === job.id);
+            if (
+              datasetGeneration(current.state) !== datasetGeneration(view) ||
+              latest?.status !== 'recovery' ||
+              latest.occurrence?.id !== occurrence.id ||
+              latest.occurrence.windowId !== destination ||
+              latest.occurrence.progress[i]?.phase === 'done' ||
+              (await readBrowserSession()) !== session
+            )
+              throw new Error(
+                'This recovery changed. Reopen Review recovery to check the current tabs.',
+              );
+            try {
+              await chrome.tabs.create({ windowId: destination, url: member.url, active });
+            } catch (error) {
+              if (
+                !(error instanceof Error) ||
+                !/no window with id|invalid window id/i.test(error.message)
+              )
+                throw error;
+              // Chrome positively rejected the vanished window. A manual page can still open here.
+              await chrome.tabs.create({ url: member.url, active });
+              feedback('The restored window was closed. The saved page opened in a new tab.');
+              return;
+            }
+            if (active) {
+              // The page is already open even if Chrome declines to focus its window.
+              await chrome.windows.update(destination, { focused: true }).catch(() => {
+                feedback('The saved page opened in the restored window.');
+              });
+            }
+          });
+        };
+        link.addEventListener('click', open);
+        link.addEventListener('auxclick', open);
+      }
       address = link;
     }
     row.append(node('b', member.title || member.url), node('strong', outcome), address);
@@ -2007,7 +2079,7 @@ async function recoveryEditor(listed: Job, content: HTMLElement, view: State): P
       sessionReason || job.error || 'This snooze stopped before Snoozer could confirm the outcome.',
       'notice',
     ),
-    recoveryMemberList(job),
+    recoveryMemberList(job, latest, session),
   );
   form.classList.add('recovery-editor');
   const capture = Boolean(job.capture);
@@ -2317,6 +2389,29 @@ function archiveFileForm(view: State | undefined): HTMLFormElement {
   return archiveForm;
 }
 
+function preservedRecords(records: State['quarantine'], pageSize: number) {
+  const section = group('stack compact');
+  const list = node('ul', '', 'preview-list');
+  const previous = button('Previous records', () => show(page - 1), 'small');
+  const next = button('Next records', () => show(page + 1), 'small');
+  const range = node('span', '', 'hint');
+  range.setAttribute('aria-live', 'polite');
+  let page = 0;
+  function show(index: number) {
+    page = index;
+    const offset = page * pageSize;
+    const visible = records.slice(offset, offset + pageSize);
+    list.replaceChildren(...visible.map((item) => node('li', item.source + ': ' + item.reason)));
+    range.textContent = offset + 1 + '–' + (offset + visible.length) + ' of ' + records.length;
+    previous.disabled = page === 0;
+    next.disabled = offset + visible.length >= records.length;
+  }
+  section.append(list);
+  if (records.length > pageSize) section.append(group('row', previous, range, next));
+  show(0);
+  return section;
+}
+
 function renderData(content: HTMLElement): void {
   const { send } = viewCommands(state);
   content.append(
@@ -2609,8 +2704,7 @@ function renderData(content: HTMLElement): void {
       };
       redrawPreview();
       previewArea.append(list, previewCount);
-      for (const item of data.quarantine.slice(0, 10))
-        previewArea.append(node('p', `${item.source}: ${item.reason}`, 'notice'));
+      if (data.quarantine.length) previewArea.append(preservedRecords(data.quarantine, 10));
       previewArea.append(
         node(
           'p',
@@ -2715,11 +2809,8 @@ function renderData(content: HTMLElement): void {
         `${state.quarantine.length} preserved ${state.quarantine.length === 1 ? 'record needs' : 'records need'} review`,
       ),
     );
-    const list = node('ul', '', 'preview-list');
-    for (const item of state.quarantine.slice(0, 100))
-      list.append(node('li', `${item.source}: ${item.reason}`));
     details.append(
-      list,
+      preservedRecords(state.quarantine, 100),
       node(
         'p',
         'The complete raw records are included in Export everything. They are never silently discarded.',
@@ -2963,7 +3054,15 @@ async function start(): Promise<void> {
       section = next;
       lastImportedText = '';
       selected.clear();
-      renderDashboard();
+      const content = document.getElementById('content');
+      content?.replaceChildren(node('p', 'Loading…', 'hint'));
+      void run(async () => {
+        await send({ type: 'state' });
+        if (section === next) {
+          pendingRefresh = false;
+          renderDashboard();
+        }
+      });
     });
   window.addEventListener('focus', () => {
     if (!popup) void run(() => refresh());

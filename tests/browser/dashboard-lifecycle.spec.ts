@@ -76,6 +76,7 @@ for (const paused of [false, true]) {
       const signin = app.context.pages().find((p) => p.url() === login)!;
       redirect = false;
       if (paused) {
+        const destination = (await app.state()).jobs[0].occurrence!.windowId;
         await signin.close();
         await expect(
           editor.getByRole('button', { name: 'Finish opening the tabs' }),
@@ -84,6 +85,10 @@ for (const paused of [false, true]) {
         await expect
           .poll(async () => (await app.tabs()).filter((t) => t.url === url).length)
           .toBe(1);
+        const windows = (await app.tabs())
+          .filter((t) => t.url === url || t.url === other)
+          .map((t) => t.windowId);
+        expect(windows).toEqual([destination, destination]);
       } else {
         await page.getByRole('button', { name: 'Refresh' }).click();
         await expect(editor).toHaveCount(0);
@@ -107,3 +112,19 @@ for (const paused of [false, true]) {
     },
   );
 }
+
+test('leaving an edit reads the newly committed section on the first visit', async ({ app }) => {
+  const [notebook, reading] = await app.importJobs([syntheticJob(1), syntheticJob(2)]);
+  const page = app.page;
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await page
+    .locator('[data-job-id="' + notebook.id + '"]')
+    .getByRole('button', { name: 'Edit', exact: true })
+    .click();
+  await page.getByLabel('Title', { exact: true }).fill('Draft title');
+  await app.command({ type: 'wake', ids: [reading.id] });
+  await expect.poll(async () => (await app.state()).history.length).toBe(1);
+  await expect(page.getByLabel('Title', { exact: true })).toHaveValue('Draft title');
+  await page.getByRole('button', { name: 'History', exact: true }).click();
+  await expect(page.getByRole('heading', { name: reading.title, exact: true })).toBeVisible();
+});
