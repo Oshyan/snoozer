@@ -1,10 +1,47 @@
-import type { Command, Response } from '../core/model';
+import type { Command, ImportPreview, Job, Response, State } from '../core/model';
 
 export const commandPort = 'snoozer-command';
 
 // Chrome limits each extension message to 64 MiB. Leave room for JSON escaping
 // and UTF-8 expansion, and send the next part only when the reader is ready.
 const partLength = 1024 * 1024;
+
+// Archive evidence stays in the worker. Only Export everything requests the full payload.
+function displayJob(job: Job): Job {
+  const { provenance, restoreJournals, ...display } = job;
+  return display;
+}
+function displayQuarantine(records: State['quarantine']): State['quarantine'] {
+  return records.map(({ source, reason }) => ({ source, reason, raw: null }));
+}
+function displayResponse(command: Command, response: Response): Response {
+  if (!response.ok) return response;
+  if (response.state) {
+    const s = response.state;
+    return {
+      ...response,
+      state: {
+        ...s,
+        jobs: s.jobs.map(displayJob),
+        history: s.history.map((entry) => ({ ...entry, job: displayJob(entry.job) })),
+        trash: s.trash.map((entry) => ({ ...entry, job: displayJob(entry.job) })),
+        quarantine: displayQuarantine(s.quarantine),
+      },
+    };
+  }
+  if (command.type === 'preview-import') {
+    const preview = response.data as ImportPreview;
+    return {
+      ...response,
+      data: {
+        ...preview,
+        jobs: preview.jobs.map(displayJob),
+        quarantine: displayQuarantine(preview.quarantine),
+      },
+    };
+  }
+  return response;
+}
 
 export function serveCommand(
   port: chrome.runtime.Port,
@@ -39,18 +76,7 @@ export function serveCommand(
     try {
       const result = await dispatch(message);
       if (closed) return;
-      if (result.ok && result.state) {
-        // Raw quarantine payloads belong in the export. Lists use their labels.
-        result.state = {
-          ...result.state,
-          quarantine: result.state.quarantine.map(({ source, reason }) => ({
-            source,
-            reason,
-            raw: null,
-          })),
-        };
-      }
-      json = JSON.stringify(result);
+      json = JSON.stringify(displayResponse(message, result));
     } catch (error) {
       json = JSON.stringify({
         ok: false,

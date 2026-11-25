@@ -1,5 +1,5 @@
 import { Temporal } from '@js-temporal/polyfill';
-import type { CustomSchedule, Job, Recurrence, Settings } from './model';
+import type { CustomSchedule, Job, LastSchedule, Recurrence, Settings } from './model';
 
 export const resolveTimezone = (zone: string): string =>
   zone === 'local' ? Intl.DateTimeFormat().resolvedOptions().timeZone : zone;
@@ -398,4 +398,18 @@ export function resolveCustomSchedule(
   const at = (days: number) => wallTime(today.add({ days }).toString(), schedule.time, zone);
   const candidate = at(offset);
   return { wakeAt: candidate > now ? candidate : at(schedule.kind === 'weekday' ? 7 : 1) };
+}
+
+/** Resolve the schedule once so the displayed preview and captured instant agree. */
+export function repeatWakeAt(previous: LastSchedule, settings: Settings, now = Date.now()): number {
+  if (previous.customSchedule)
+    return resolveCustomSchedule(previous.customSchedule, settings, now).wakeAt;
+  if (previous.wakeOnStartup) return now + 60000;
+  if (previous.recurrence) {
+    const wakeAt = nextOccurrence(previous.recurrence, now, settings);
+    if (wakeAt === null)
+      throw new Error('The previous recurrence has ended. Choose a new schedule.');
+    return wakeAt;
+  }
+  return previous.preset ? presetTime(previous.preset, settings, now) : now + previous.delayMs;
 }

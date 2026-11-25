@@ -1,4 +1,6 @@
 import { describe, it, expect } from 'vitest';
+import { reviewedView } from '../../src/core/view-command';
+import type { Command } from '../../src/core/model';
 import { Engine } from '../../src/core/engine';
 import { eligibleUrl, emptyState, type State, type Job, type Member } from '../../src/core/model';
 import type { Store } from '../../src/platform/store';
@@ -418,4 +420,318 @@ it('keeps a linked monthly deadline when the editor submits its updated default 
   });
   expect(result.ok).toBe(true);
   expect(store.state.jobs[0].deadlineBasis).toEqual(basis);
+});
+
+describe('committed commands and maintenance', () => {
+  for (const operation of ['restore-archive', 'restore-backup'] as const) {
+    it(
+      operation + ' reports the restored state when alarm maintenance temporarily fails',
+      async () => {
+        const { store, browser, engine } = setup(job({ status: 'paused' }));
+        const archive = { format: 'snoozer', version: 1, state: store.state };
+        let attempts = 0;
+        browser.alarm = async () => {
+          if (++attempts === 1) throw new Error('Alarm unavailable');
+        };
+        const response = await engine.dispatch(
+          operation === 'restore-archive'
+            ? { type: operation, text: JSON.stringify(archive) }
+            : { type: operation, index: 0 },
+        );
+        expect(response).toMatchObject({
+          ok: true,
+          warning: expect.stringContaining('Alarm unavailable'),
+          state: { jobs: [{ id: 'job' }] },
+        });
+        const retry = await engine.dispatch({ type: 'reconcile' });
+        expect(retry.ok).toBe(true);
+        expect(retry).not.toHaveProperty('warning');
+        expect(attempts).toBe(2);
+      },
+    );
+  }
+  it('preserves capture results when the alarm fails after the source closes', async () => {
+    const { browser, engine } = setup(job({ status: 'paused' }));
+    const tabId = browser.add('https://example.com/capture');
+    browser.alarm = async () => {
+      throw new Error('Alarm unavailable');
+    };
+    const response = await engine.dispatch({
+      type: 'capture',
+      request: {
+        scope: 'tab',
+        tabId,
+        windowId: 1,
+        wakeAt: now + 86400000,
+        requestId: 'example-capture',
+      },
+    });
+    expect(response).toMatchObject({
+      ok: true,
+      warning: expect.any(String),
+      data: { ids: [expect.any(String)], excluded: 0 },
+    });
+    expect(browser.items.has(tabId)).toBe(false);
+  });
+  it('an unavailable cleanup inventory does not block due work or erase the cleanup receipt', async () => {
+    const { store, browser, engine } = setup(job());
+    store.state.cleanup = [browser.marker('old:anchor')];
+    const originalTabs = browser.tabs.bind(browser);
+    // Restoration uses the browser fixture's find and tab APIs to identify its new members.
+    browser.find = async (url) => (await originalTabs()).filter((t) => t.url === url);
+    browser.tabs = async () => {
+      throw new Error('Inventory unavailable');
+    };
+    const response = await engine.dispatch({ type: 'reconcile' });
+    expect(response).toMatchObject({ ok: true, warning: expect.stringContaining('cleanup') });
+    expect(store.state.history.map((h) => h.action)).toEqual(['woke']);
+    expect(store.state.cleanup).toContain(browser.marker('old:anchor'));
+    browser.tabs = originalTabs;
+    expect((await engine.dispatch({ type: 'reconcile' })).ok).toBe(true);
+    expect(store.state.cleanup).toEqual([]);
+    expect(browser.opened).toBe(1);
+  });
+});
+
+describe('reviewed dashboard commands', () => {
+  it('rejects every old mutation after archive replacement even when IDs and revisions match', async () => {
+    const { engine, store, browser } = setup(job({ status: 'paused' }));
+    const view = await store.load();
+    const archive = JSON.stringify({ format: 'snoozer', version: 1, state: view });
+    const restored = await engine.dispatch({ type: 'restore-archive', text: archive });
+    expect(restored.ok).toBe(true);
+    const after = await store.load();
+    expect(after.generation).toBeTruthy();
+    const commands: Command[] = [
+      { type: 'wake', ids: ['job'] },
+      { type: 'pause', ids: ['job'], paused: false },
+      { type: 'activate', ids: ['job'] },
+      { type: 'delete', ids: ['job'] },
+      { type: 'undo', ids: ['job'] },
+      { type: 'edit', id: 'job', patch: { title: 'Another title' } },
+      { type: 'recover', id: 'job', action: 'complete' },
+      { type: 'resnooze', id: 'entry', wakeAt: now + 86400000 },
+      { type: 'import', text: '[]' },
+      { type: 'settings', patch: { theme: 'dark' } },
+      { type: 'restore-archive', text: archive },
+      { type: 'restore-backup', index: 0 },
+    ];
+    for (const command of commands) {
+      const response = await engine.dispatch({ ...command, reviewed: reviewedView(view, command) });
+      expect(response, command.type).toMatchObject({ ok: false, staleView: true });
+    }
+    expect(await store.load()).toEqual(after);
+    expect(browser.opened).toBe(0);
+    const repair: Command = { type: 'restore-archive', text: archive };
+    expect(
+      await engine.dispatch({ ...repair, reviewed: reviewedView(undefined, repair) }),
+    ).toMatchObject({ ok: false, staleView: true });
+  });
+
+  it('rejects a changed member before any bulk effect, while unrelated edits remain valid', async () => {
+    const { engine, store, browser } = setup(job({ status: 'paused' }));
+    store.state.jobs.push(job({ id: 'other', status: 'paused' }));
+    const before = await store.load();
+    await engine.dispatch({ type: 'edit', id: 'other', patch: { title: 'Another title' } });
+    for (const command of [
+      { type: 'wake', ids: ['job', 'other'] },
+      { type: 'pause', ids: ['job', 'other'], paused: false },
+      { type: 'activate', ids: ['job', 'other'] },
+      { type: 'delete', ids: ['job', 'other'] },
+    ] satisfies Command[]) {
+      expect(
+        await engine.dispatch({ ...command, reviewed: reviewedView(before, command) }),
+      ).toMatchObject({ ok: false, staleView: true });
+    }
+    expect(browser.opened).toBe(0);
+    const remove: Command = { type: 'delete', ids: ['job'] };
+    const undo: Command = { type: 'undo', ids: ['job'] };
+    expect((await engine.dispatch({ ...remove, reviewed: reviewedView(before, remove) })).ok).toBe(
+      true,
+    );
+    const trash = await store.load();
+    expect((await engine.dispatch({ ...undo, reviewed: reviewedView(trash, undo) })).ok).toBe(true);
+    expect(
+      await engine.dispatch({ ...remove, reviewed: reviewedView(before, remove) }),
+    ).toMatchObject({ ok: false, staleView: true });
+    await engine.dispatch(remove);
+    expect(await engine.dispatch({ ...undo, reviewed: reviewedView(trash, undo) })).toMatchObject({
+      ok: false,
+      staleView: true,
+    });
+  });
+
+  it('requires renewed consent for a new failure even when resuming the same capture', async () => {
+    const capture = {
+      session: 'prior-session',
+      sources: [{ id: 99, url: 'https://example.com/a', closed: false }],
+    };
+    const { engine, store, browser } = setup(job({ status: 'recovery', capture }));
+    const view = await store.load();
+    const resume: Command = { type: 'recover', id: 'job', action: 'resume' };
+    expect((await engine.dispatch({ ...resume, reviewed: reviewedView(view, resume) })).ok).toBe(
+      true,
+    );
+    expect(store.state.jobs[0].status).toBe('recovery');
+    for (const action of ['resume', 'retry', 'complete'] as const) {
+      const choice: Command = { type: 'recover', id: 'job', action };
+      expect(
+        await engine.dispatch({ ...choice, reviewed: reviewedView(view, choice) }),
+      ).toMatchObject({ ok: false, staleView: true });
+    }
+    expect(store.state.jobs[0].capture).toEqual(capture);
+    expect(browser.opened).toBe(0);
+  });
+});
+
+it('full replacement requires the entire reviewed revision even on the same dataset', async () => {
+  const { store, engine } = setup(job({ status: 'paused' }));
+  const view = await store.load();
+  const text = JSON.stringify({ format: 'snoozer', version: 1, state: view });
+  await engine.dispatch({
+    type: 'schedule-link',
+    url: 'https://example.com/new',
+    wakeAt: now + 60000,
+    requestId: 'new-link',
+  });
+  const after = await store.load();
+  for (const command of [
+    { type: 'restore-backup', index: 0 },
+    { type: 'restore-archive', text },
+  ] satisfies Command[]) {
+    expect(
+      await engine.dispatch({ ...command, reviewed: reviewedView(view, command) }),
+    ).toMatchObject({ ok: false, staleView: true });
+  }
+  expect(after.jobs).toHaveLength(2);
+  expect(await store.load()).toEqual(after);
+});
+
+it('a displayed Repeat last startup trigger outlives its original synthetic instant', async () => {
+  const { browser, engine, store } = setup(job({ status: 'paused' }));
+  const url = 'https://example.com/startup';
+  const tabId = browser.add(url);
+  const result = await engine.dispatch({
+    type: 'repeat-last',
+    scope: 'tab',
+    tabId,
+    windowId: 1,
+    expectedUrl: url,
+    requestId: 'startup-repeat',
+    displayed: {
+      schedule: { wakeOnStartup: true, startupRecurring: true, delayMs: 60000 },
+      wakeAt: now - 60000,
+    },
+  });
+  expect(result.ok).toBe(true);
+  const repeated = store.state.jobs.find((j) => j.members[0].url === url)!;
+  expect(repeated).toMatchObject({
+    wakeOnStartup: true,
+    startupRecurring: true,
+    status: 'scheduled',
+    startupSession: browser.sessionId,
+  });
+  expect(repeated.wakeAt).toBeGreaterThan(now);
+  expect(browser.items.has(tabId)).toBe(false);
+});
+
+it('acknowledges a previously committed wake on the same dataset when its reply was lost', async () => {
+  const { store, browser, engine } = setup(job({ status: 'paused' }));
+  const view = await store.load();
+  const wake: Command = { type: 'wake', ids: ['job'], requestId: 'one-user-click' };
+  const sent = { ...wake, reviewed: reviewedView(view, wake) };
+  expect((await engine.dispatch(sent)).ok).toBe(true);
+  expect(store.state.jobs).toHaveLength(0);
+  expect(browser.opened).toBe(1);
+  const restarted = new Engine(store, browser, () => now);
+  expect((await restarted.dispatch(sent)).ok).toBe(true);
+  expect(browser.opened).toBe(1);
+  expect(store.state.history).toHaveLength(1);
+  expect(await restarted.dispatch({ ...sent, requestId: 'different-user-click' })).toMatchObject({
+    ok: false,
+    staleView: true,
+  });
+});
+
+it('a persistently unready marker enters review with its original attempt and can resume once', async () => {
+  const { store, browser } = setup(job());
+  let clock = now;
+  const engine = new Engine(store, browser, () => clock);
+  const navigate = browser.navigate.bind(browser);
+  const blocked = Object.assign(browser, { navigate: async (): Promise<void | false> => false });
+  await engine.dispatch({ type: 'reconcile' });
+  const occurrence = store.state.jobs[0].occurrence!.id;
+  expect(store.state.jobs[0].occurrence!.progress[0]).toMatchObject({
+    phase: 'created',
+    preparingSince: now,
+  });
+  clock += 121_000;
+  await engine.dispatch({ type: 'reconcile' });
+  expect(store.state.jobs[0]).toMatchObject({ status: 'recovery', occurrence: { id: occurrence } });
+  expect(store.state.history).toEqual([]);
+  Object.assign(blocked, { navigate });
+  await engine.dispatch({ type: 'recover', id: 'job', action: 'resume' });
+  await engine.dispatch({ type: 'reconcile' });
+  expect(browser.opened).toBe(1);
+  expect(store.state.history.map((h) => h.id)).toEqual([occurrence]);
+});
+
+it('overlapping reviewed early and consume wakes share the original job, while a later stale click is refused', async () => {
+  const series = job({
+    wakeAt: now + 86400000,
+    recurrence: { frequency: 'daily', time: '12:00', timezone: 'UTC' },
+  });
+  const { store, browser, engine } = setup(series);
+  const view = await store.load();
+  const early: Command = { type: 'wake', ids: ['job'], requestId: 'early' };
+  const consume: Command = {
+    type: 'wake',
+    ids: ['job'],
+    consume: true,
+    expectedWakeAt: series.wakeAt,
+    requestId: 'consume',
+  };
+  const results = await Promise.all(
+    [early, consume].map((c) => engine.dispatch({ ...c, reviewed: reviewedView(view, c) })),
+  );
+  expect(results.every((r) => r.ok)).toBe(true);
+  expect(store.state.jobs[0].wakeAt).toBe(series.wakeAt + 86400000);
+  expect(browser.opened).toBe(1);
+  expect(store.state.history).toHaveLength(1);
+  expect(
+    await engine.dispatch({ ...consume, requestId: 'late', reviewed: reviewedView(view, consume) }),
+  ).toMatchObject({ ok: false, staleView: true });
+  expect(browser.opened).toBe(1);
+  expect(store.state.jobs[0].wakeAt).toBe(series.wakeAt + 86400000);
+});
+
+it('keeps a receipt for a one-time member already opened by an overlapping automatic wake', async () => {
+  const { engine, browser, store } = setup(job());
+  const view = await store.load();
+  const manual: Command = { type: 'wake', ids: ['job'], requestId: 'overlapping-click' };
+  const reviewed = { ...manual, reviewed: reviewedView(view, manual) };
+  const results = await Promise.all([
+    engine.dispatch({ type: 'reconcile' }),
+    engine.dispatch(reviewed),
+  ]);
+  expect(results.every((r) => r.ok)).toBe(true);
+  expect(store.state.jobs).toHaveLength(0);
+  expect((await new Engine(store, browser, () => now).dispatch(reviewed)).ok).toBe(true);
+  expect(browser.opened).toBe(1);
+});
+
+it('cross-session cleanup retires known old identities and leaves a sole surviving marker copy open', async () => {
+  const { store, browser, engine } = setup(job({ status: 'paused' }));
+  const marker = browser.marker('operation:anchor');
+  const original = browser.add(marker);
+  const copy = browser.add(marker);
+  store.state.cleanup = [
+    { marker, session: browser.sessionId, windowId: 1, tabId: original },
+    { marker, session: browser.sessionId, windowId: 1 },
+  ];
+  await browser.close(original);
+  browser.sessionId = 'different-session';
+  expect((await engine.dispatch({ type: 'reconcile' })).ok).toBe(true);
+  expect(browser.items.get(copy)?.url).toBe(marker);
+  expect(store.state.cleanup).toEqual([]);
 });

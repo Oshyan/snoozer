@@ -29,3 +29,54 @@ it('returns the full response in acknowledged parts without splitting a Unicode 
   expect(done).toBe(true);
   expect(JSON.parse(parts.join('')).data === data).toBe(true);
 });
+
+it('keeps original evidence in exports while projecting jobs, trash and history for the dashboard', async () => {
+  const { emptyState } = await import('../../src/core/model');
+  const state = emptyState();
+  const job = {
+    id: 'example',
+    revision: 0,
+    title: 'Example',
+    kind: 'tab' as const,
+    members: [],
+    status: 'paused' as const,
+    wakeAt: 1,
+    createdAt: 1,
+    updatedAt: 1,
+    provenance: { original: 'synthetic saved metadata' },
+    restoreJournals: [{ status: 'scheduled' }],
+  };
+  state.jobs = [job];
+  state.trash = [{ job, expiresAt: 2 }];
+  state.history = [{ job, id: 'entry', action: 'deleted', at: 1 }];
+  state.quarantine = [{ reason: 'Example', source: 'Example', raw: job.provenance }];
+  const exchange = async (command: Command) => {
+    let receive!: (message: Command) => Promise<void>;
+    let text = '';
+    serveCommand(
+      {
+        onDisconnect: { addListener: () => {} },
+        onMessage: {
+          addListener: (handler: typeof receive) => {
+            receive = handler;
+          },
+        },
+        postMessage: (part: { text: string }) => {
+          text += part.text;
+        },
+      } as unknown as chrome.runtime.Port,
+      async () => (command.type === 'export' ? { ok: true, data: { state } } : { ok: true, state }),
+    );
+    await receive(command);
+    return JSON.parse(text);
+  };
+  const view = (await exchange({ type: 'state' })).state;
+  for (const row of [view.jobs[0], view.trash[0].job, view.history[0].job]) {
+    expect(row.id).toBe(job.id);
+    expect(row).not.toHaveProperty('provenance');
+    expect(row).not.toHaveProperty('restoreJournals');
+  }
+  expect(view.quarantine[0].raw).toBeNull();
+  expect((await exchange({ type: 'export' })).data.state).toEqual(state);
+  expect(state.jobs[0].provenance).toEqual({ original: 'synthetic saved metadata' });
+});

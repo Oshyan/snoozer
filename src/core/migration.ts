@@ -1,6 +1,7 @@
 import { Temporal } from '@js-temporal/polyfill';
 import type { ImportPreview, ImportConflict, Job, Member, Recurrence, State } from './model';
-import { ARCHIVE_FILE_LIMIT, IMPORT_FILE_LIMIT, eligibleUrl } from './model';
+import { ARCHIVE_LIMIT_MESSAGE, IMPORT_FILE_LIMIT, eligibleUrl, recurrenceKey } from './model';
+import { checkNativeStateDepth, fitsArchive } from './archive';
 import { MAX_JOB_MEMBERS, record, validateJob, validateState } from './validation';
 import { resolveTimezone, validateRecurrence, validateTimezone } from './recurrence';
 
@@ -174,8 +175,11 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
   } catch {
     throw new Error('This file is not valid JSON.');
   }
-  if (record(root) && root.format === 'snoozer') checkArchiveDepth(root);
-  else safeShape(root);
+  if (record(root) && root.format === 'snoozer') {
+    if (root.version !== 1 || !record(root.state))
+      throw new Error('Unsupported Snoozer export version or shape.');
+    checkNativeStateDepth(root.state);
+  } else safeShape(root);
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
   const batchId = Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('');
   const result: ImportPreview = {
@@ -190,7 +194,7 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
   };
   let sources: Source[] = [];
   if (record(root) && root.format === 'snoozer') {
-    if (root.version !== 1 || !record(root.state) || !Array.isArray(root.state.jobs))
+    if (!record(root.state) || !Array.isArray(root.state.jobs))
       throw new Error('Unsupported Snoozer export version or shape.');
     result.format = 'Snoozer';
     sources = root.state.jobs.map((raw) => ({ raw, format: 'native' }));
@@ -387,6 +391,8 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
   }
   // Final grouped records are validated after all members have been assembled.
   for (const job of result.jobs) validateJob(job);
+  if (result.format === 'Snoozer')
+    checkNativeStateDepth({ jobs: result.jobs, quarantine: result.quarantine });
   return result;
 }
 /** Display helper for migration previews, with explicit timezone offset. */
@@ -401,36 +407,29 @@ export function describeInstant(epoch: number, zone: string): string {
  * Every actionable job is paused and all browser identities are archival only.
  */
 export function parseNativeRestore(input: string): State {
-  if (
-    typeof input !== 'string' ||
-    input.length > ARCHIVE_FILE_LIMIT ||
-    new Blob([input]).size > ARCHIVE_FILE_LIMIT
-  )
-    throw new Error('Backup files must be at most 256 MiB.');
+  if (typeof input !== 'string' || !fitsArchive(input)) throw new Error(ARCHIVE_LIMIT_MESSAGE);
   let root: unknown;
   try {
     root = JSON.parse(input);
   } catch {
     throw new Error('This backup is not valid JSON.');
   }
-  checkArchiveDepth(root);
-  if (!record(root) || root.format !== 'snoozer' || root.version !== 1 || !record(root.state))
+  if (!record(root) || root.format !== 'snoozer' || root.version !== 1)
     throw new Error('Choose a complete version 1 Snoozer backup.');
-  validateState(root.state);
-  return pauseRestoredState(root.state);
+  return prepareNativeState(root.state);
 }
 
-// File size bounds total work. Native backups can contain many shallow records.
-function checkArchiveDepth(value: unknown, depth = 0): void {
-  if (depth > 128) throw new Error('Backup metadata is too deeply nested.');
-  if (!value || typeof value !== 'object') return;
-  for (const key in value)
-    if (Object.hasOwn(value, key))
-      checkArchiveDepth((value as Record<string, unknown>)[key], depth + 1);
+export function prepareNativeState(state: unknown): State {
+  if (!record(state)) throw new Error('Choose a complete Snoozer backup.');
+  checkNativeStateDepth(state);
+  validateState(state);
+  return pauseRestoredState(state);
 }
 
 // The caller owns this detached state from JSON or an IndexedDB read.
 export function pauseRestoredState(next: State): State {
+  // An archive or snapshot may contain the same IDs and revisions as the current installation.
+  next.generation = crypto.randomUUID();
   const restoredMessage = 'Restored from a complete backup. Review before activating.';
   const pause = (job: Job): void => {
     const journal = {
@@ -440,7 +439,6 @@ export function pauseRestoredState(next: State): State {
       startupSession: job.startupSession,
       error: job.error,
     };
-    const prior = job.provenance;
     if (
       job.status !== 'paused' ||
       job.error !== restoredMessage ||
@@ -448,23 +446,13 @@ export function pauseRestoredState(next: State): State {
       job.capture ||
       job.startupSession
     ) {
-      if (
-        record(prior) &&
-        record(prior.restoredJournal) &&
-        Object.keys(prior).every((key) =>
-          ['prior', 'restoredJournal', 'earlierJournals'].includes(key),
-        ) &&
-        (prior.earlierJournals === undefined || Array.isArray(prior.earlierJournals))
-      ) {
-        if (JSON.stringify(prior.restoredJournal) !== JSON.stringify(journal))
-          job.provenance = {
-            ...prior,
-            earlierJournals: [...(prior.earlierJournals ?? []), prior.restoredJournal],
-            restoredJournal: journal,
-          };
-      } else {
-        job.provenance = { prior, restoredJournal: journal };
-      }
+      // Source provenance (including journals wrapped by older versions) stays
+      // opaque. New journal events are siblings, regardless of restore count.
+      const prior = job.restoreJournals;
+      job.restoreJournals = [
+        ...(Array.isArray(prior) ? prior : prior === undefined ? [] : [prior]),
+        journal,
+      ];
     }
     job.status = 'paused';
     delete job.capture;
@@ -499,15 +487,6 @@ function canonical(value: unknown): string {
   return '{' + entries.map(([key, v]) => JSON.stringify(key) + ':' + canonical(v)).join(',') + '}';
 }
 function importFingerprint(job: Job): string {
-  const recurrence = job.recurrence
-    ? {
-        ...job.recurrence,
-        ...(job.recurrence.weekdays
-          ? { weekdays: [...job.recurrence.weekdays].sort((a, b) => a - b) }
-          : {}),
-        ...(job.recurrence.days ? { days: [...job.recurrence.days].sort((a, b) => a - b) } : {}),
-      }
-    : undefined;
   return canonical({
     kind: job.kind,
     members: job.members.map((member) => ({
@@ -516,7 +495,7 @@ function importFingerprint(job: Job): string {
       pinned: member.pinned,
     })),
     wakeAt: job.wakeAt,
-    recurrence,
+    recurrence: recurrenceKey(job.recurrence),
     wakeOnStartup: job.wakeOnStartup === true,
     startupRecurring: job.startupRecurring === true,
   });
@@ -526,20 +505,71 @@ function importFingerprint(job: Job): string {
  * when both collections deliberately contain many identical schedules.
  */
 export function findImportConflicts(incoming: Job[], existing: Job[]): ImportConflict[] {
-  const known = new Map<string, Job>();
-  for (const job of existing) {
-    const fingerprint = importFingerprint(job);
-    if (!known.has(fingerprint)) known.set(fingerprint, job);
-  }
-  const conflicts: ImportConflict[] = [];
+  return importOverlap(incoming, existing).conflicts;
+}
+
+function importOverlap(incoming: Job[], existing: Job[]) {
+  // Each matching job identity appears once in the plan, even when both sides
+  // contain thousands of equivalent schedules.
+  const groups = new Map<string, { incoming: Job[]; existing: Job[] }>();
   for (const job of incoming) {
-    const match = known.get(importFingerprint(job));
-    if (match)
+    const key = importFingerprint(job);
+    const group = groups.get(key);
+    if (group) group.incoming.push(job);
+    else groups.set(key, { incoming: [job], existing: [] });
+  }
+  for (const job of existing) groups.get(importFingerprint(job))?.existing.push(job);
+  const conflicts: ImportConflict[] = [];
+  const matches: string[][][] = [];
+  for (const group of groups.values()) {
+    if (!group.existing.length) continue;
+    const existingIds = group.existing.map((job) => job.id).sort();
+    matches.push([group.incoming.map((job) => job.id), existingIds]);
+    for (const job of group.incoming)
       conflicts.push({
         incomingId: job.id,
-        existingId: match.id,
+        existingId: existingIds[0],
         title: job.title || job.members[0]?.title || 'Imported snooze',
       });
   }
-  return conflicts;
+  return { matches, conflicts };
+}
+
+/** Recomputable after a worker restart. Bind approval to the file, interpreted
+ * schedule context, and exact overlapping records, independent of other writes. */
+export async function planImport(text: string, state: State) {
+  const settings = state.settings;
+  const preview = await parseImport(text, settings.timezone);
+  const alreadyImported = state.imports.includes(preview.batchId);
+  const { conflicts, matches } = importOverlap(preview.jobs, alreadyImported ? [] : state.jobs);
+  if (alreadyImported)
+    preview.warnings.push(
+      'This exact file has already been imported. Importing it again adds no records.',
+    );
+  // The UI shows one-time deadlines in the configured display zone. Resolve a
+  // floating device zone only once, even for a large migration.
+  const local = resolveTimezone('local');
+  const clocks = new Set<string>();
+  for (const { recurrence } of preview.jobs) {
+    const zone = recurrence?.timezone ?? settings.timezone;
+    clocks.add(
+      JSON.stringify([
+        zone,
+        zone === 'local' ? local : zone,
+        recurrence?.timeSource && settings[recurrence.timeSource],
+      ]),
+    );
+  }
+  const plan = JSON.stringify([
+    state.generation,
+    preview.batchId,
+    alreadyImported,
+    [...clocks].sort(),
+    matches,
+  ]);
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(plan));
+  const planId = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join(
+    '',
+  );
+  return { ...preview, conflicts, planId };
 }

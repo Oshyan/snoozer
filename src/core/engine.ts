@@ -3,6 +3,7 @@ import {
   MAX_JOBS,
   eligibleUrl,
   matchesDestination,
+  matchesSource,
   restoreMemberToken,
   defaultSettings,
   defaultPopupShortcuts,
@@ -10,6 +11,7 @@ import {
   type CleanupEntry,
   type Command,
   type Job,
+  type LastSchedule,
   type Member,
   type Progress,
   type Response,
@@ -23,13 +25,19 @@ import {
   resolveTimezone,
   withinCutoff,
   validateChosenInstant,
-  presetTime,
+  repeatWakeAt,
   validateRecurrence,
   validateCustomSchedule,
-  resolveCustomSchedule,
 } from './recurrence';
-import { findImportConflicts, parseImport, parseNativeRestore } from './migration';
-import { validateJob, validateState } from './validation';
+import { planImport, parseNativeRestore, prepareNativeState } from './migration';
+import { validateJob, validateLastSchedule, validateState } from './validation';
+import {
+  assertReviewedView,
+  datasetGeneration,
+  jobVersion,
+  snapshotToken,
+  StaleViewError,
+} from './view-command';
 import type { Store } from '../platform/store';
 import type { Browser } from '../platform/browser';
 const id = () => crypto.randomUUID();
@@ -42,7 +50,17 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 export class Engine {
   private tail: Promise<unknown> = Promise.resolve();
   private completionSerial = 0;
-  private completed = new Map<string, { serial: number; consumed: boolean; revision: number }>();
+  private completed = new Map<
+    string,
+    {
+      serial: number;
+      consumed: boolean;
+      revision: number;
+      before: string;
+      scheduledAt: number;
+      retained: boolean;
+    }
+  >();
   private notices: number[] = [];
   constructor(
     private store: Store,
@@ -53,7 +71,11 @@ export class Engine {
     const receivedAtCompletion = this.completionSerial;
     const task = this.tail.then(() => this.execute(command, receivedAtCompletion));
     this.tail = task.catch(() => undefined);
-    return task.then((value) => value).catch((e) => ({ ok: false, error: errorText(e) }));
+    return task.catch((e) => ({
+      ok: false,
+      error: errorText(e),
+      ...(e instanceof StaleViewError ? { staleView: true as const } : {}),
+    }));
   }
   private async save(s: State) {
     s.revision++;
@@ -67,7 +89,9 @@ export class Engine {
     this.browser.watchPending?.(
       s.jobs.flatMap((j) =>
         j.status === 'restoring'
-          ? (j.occurrence?.progress ?? []).filter((p) => p.phase === 'loading').map((p) => p.tabId!)
+          ? (j.occurrence?.progress ?? [])
+              .filter((p) => p.phase === 'loading' || p.preparingSince !== undefined)
+              .map((p) => p.tabId!)
           : [],
       ),
     );
@@ -124,6 +148,59 @@ export class Engine {
     }
     return changed;
   }
+  private overlappingCompletion(id: string, received: number) {
+    const completion = this.completed.get(id);
+    return completion && completion.serial > received ? completion : undefined;
+  }
+  // A reviewed wake may already have begun or finished in the queue. Only its
+  // exact pre-wake row can join it. Later clicks against an old row still fail.
+  private async reviewWake(
+    s: State,
+    c: Extract<Command, { type: 'wake' }>,
+    received: number,
+  ): Promise<boolean> {
+    try {
+      assertReviewedView(s, c);
+      return false;
+    } catch (error) {
+      if (!(error instanceof StaleViewError) || c.reviewed?.generation !== datasetGeneration(s))
+        throw error;
+      if (!c.ids.length || c.ids.length > MAX_JOBS) throw error;
+      const current = new Map(s.jobs.map((job) => [job.id, job]));
+      const overlapping = new Map<string, string>();
+      let allAcknowledged = true;
+      let session: string | undefined;
+      for (const jobId of c.ids) {
+        if (allAcknowledged) {
+          const key =
+            c.requestId && c.requestId.length <= 100
+              ? `wake:${c.requestId}:${await digest(jobId)}`
+              : '';
+          allAcknowledged = Boolean(key && Object.hasOwn(s.requests, key));
+        }
+        const job = current.get(jobId);
+        if (job?.status === 'restoring' && job.occurrence) {
+          session ??= await this.browser.session();
+          if (job.occurrence.session === session)
+            overlapping.set(
+              jobId,
+              jobVersion({
+                revision: job.revision,
+                status: job.occurrence.returnStatus ?? 'scheduled',
+              }),
+            );
+        } else {
+          const completion = this.overlappingCompletion(jobId, received);
+          if (completion && (completion.retained ? job?.revision === completion.revision : !job))
+            overlapping.set(jobId, completion.before);
+        }
+      }
+      // A lost response may be acknowledged after a restart or after every row has disappeared.
+      if (allAcknowledged) return true;
+      assertReviewedView(s, c, overlapping);
+      return false;
+    }
+  }
   private async execute(c: Command, receivedAtCompletion: number): Promise<Response> {
     this.notices = [];
     if (!c || typeof c !== 'object' || typeof c.type !== 'string')
@@ -136,21 +213,31 @@ export class Engine {
           at: b.at,
           revision: b.state.revision,
           jobs: b.state.jobs.length,
-          token: `${b.at}:${b.state.revision}`,
+          token: snapshotToken(b),
         })),
       };
     }
+    if ((c.type === 'restore-backup' || c.type === 'restore-archive') && c.reviewed) {
+      let current: State | undefined;
+      try {
+        current = await this.store.load();
+      } catch (error) {
+        if (c.reviewed.generation !== null) throw error;
+      }
+      assertReviewedView(current, c);
+    }
     if (c.type === 'restore-archive') {
-      const state = parseNativeRestore(c.text);
+      const state =
+        'archiveState' in c ? prepareNativeState(c.archiveState) : parseNativeRestore(c.text);
       state.revision++;
       await this.store.save(state, true);
-      await this.alarms(state);
-      return { ok: true, state };
+      this.completed.clear();
+      return this.afterCommit(state);
     }
     if (c.type === 'restore-backup') {
       const state = await this.store.restore(c.index, c.token);
-      await this.alarms(state);
-      return { ok: true, state };
+      this.completed.clear();
+      return this.afterCommit(state);
     }
     let s: State;
     try {
@@ -163,6 +250,9 @@ export class Engine {
         };
       throw e;
     }
+    if (c.type === 'wake') {
+      if (await this.reviewWake(s, c, receivedAtCompletion)) return { ok: true, state: s };
+    } else assertReviewedView(s, c);
     if (s.deadlineVersion === undefined && ['reconcile', 'settings', 'wake'].includes(c.type)) {
       this.adoptLegacyDeadlines(s);
       await this.save(s);
@@ -173,22 +263,15 @@ export class Engine {
         return { ok: true, state: s };
       case 'export':
         return { ok: true, data: { format: 'snoozer', version: 1, state: s } };
-      case 'preview-import': {
-        const preview = await parseImport(c.text, s.settings.timezone);
-        preview.conflicts = s.imports.includes(preview.batchId)
-          ? []
-          : findImportConflicts(preview.jobs, s.jobs);
-        if (s.imports.includes(preview.batchId))
-          preview.warnings.push(
-            'This exact file has already been imported. Importing it again adds no records.',
-          );
-        return { ok: true, data: preview };
-      }
+      case 'preview-import':
+        return { ok: true, data: await planImport(c.text, s) };
       case 'import': {
-        const preview = await parseImport(c.text, s.settings.timezone);
+        const preview = await planImport(c.text, s);
         if (s.imports.includes(preview.batchId))
           return { ok: true, state: s, data: { duplicate: true } };
-        if (!c.allowDuplicates && findImportConflicts(preview.jobs, s.jobs).length)
+        if (c.planId !== undefined && c.planId !== preview.planId)
+          throw new Error('The schedules or matching records changed. Preview the import again.');
+        if (preview.conflicts.length && (!c.allowDuplicates || c.planId !== preview.planId))
           throw new Error(
             'This file overlaps existing snoozes. Preview it and explicitly confirm additional copies before importing.',
           );
@@ -234,42 +317,46 @@ export class Engine {
         break;
       }
       case 'repeat-last': {
-        const previous = s.lastSnooze;
+        const previous = c.displayed?.schedule ?? s.lastSnooze;
         if (!previous) throw new Error('No previous snooze schedule is available.');
-        const wakeAt = previous.customSchedule
-          ? resolveCustomSchedule(previous.customSchedule, s.settings, this.now()).wakeAt
-          : previous.wakeOnStartup
-            ? this.now() + 60000
-            : previous.recurrence
-              ? nextOccurrence(previous.recurrence, this.now(), s.settings)
-              : previous.preset
-                ? presetTime(previous.preset, s.settings, this.now())
-                : this.now() + previous.delayMs;
-        if (wakeAt === null)
-          throw new Error('The previous recurrence has ended. Choose a new schedule.');
-        data = await this.capture(s, {
-          scope: c.scope,
-          bundle: c.scope === 'selected' && c.bundle === true,
-          windowId: c.windowId,
-          tabId: c.tabId,
-          requestId: c.requestId,
-          wakeAt,
-          derivedWake: Boolean(
-            previous.recurrence || previous.customSchedule?.kind === 'recurring',
-          ),
-          ...(previous.customSchedule ? { customSchedule: previous.customSchedule } : {}),
-          ...(previous.recurrence ? { recurrence: previous.recurrence } : {}),
-          ...(previous.preset ? { preset: previous.preset } : {}),
-          wakeOnStartup: previous.wakeOnStartup,
-          startupRecurring: previous.startupRecurring,
-        });
+        if (c.displayed) validateLastSchedule(previous);
+        // A startup trigger has no displayed instant. Give it a fresh bookkeeping
+        // deadline even if the chooser has been open since before its old placeholder.
+        const wakeAt =
+          !previous.wakeOnStartup && c.displayed
+            ? c.displayed.wakeAt
+            : repeatWakeAt(previous, s.settings, this.now());
+        data = await this.capture(
+          s,
+          {
+            scope: c.scope,
+            bundle: c.scope === 'selected' && c.bundle === true,
+            windowId: c.windowId,
+            tabId: c.tabId,
+            expectedUrl: c.expectedUrl,
+            requestId: c.requestId,
+            wakeAt,
+            derivedWake: Boolean(
+              previous.recurrence || previous.customSchedule?.kind === 'recurring',
+            ),
+            ...(previous.customSchedule ? { customSchedule: previous.customSchedule } : {}),
+            ...(previous.recurrence ? { recurrence: previous.recurrence } : {}),
+            ...(previous.preset ? { preset: previous.preset } : {}),
+            wakeOnStartup: previous.wakeOnStartup,
+            startupRecurring: previous.startupRecurring,
+          },
+          previous,
+        );
         break;
       }
       case 'capture':
         data = await this.capture(s, c.request);
         break;
       case 'wake': {
-        if (this.refreshDeadlines(s)) await this.save(s);
+        if (this.refreshDeadlines(s)) {
+          await this.save(s);
+          if (await this.reviewWake(s, c, receivedAtCompletion)) return { ok: true, state: s };
+        }
         if (
           c.requestId !== undefined &&
           (typeof c.requestId !== 'string' || !c.requestId || c.requestId.length > 100)
@@ -277,34 +364,41 @@ export class Engine {
           throw new Error('Invalid wake request identity');
         if (c.consume !== undefined && typeof c.consume !== 'boolean')
           throw new Error('Invalid wake consumption option.');
-        const selected = this.select(s, c.ids);
+        const selected = new Map(this.select(s, c.ids).map((j) => [j.id, j]));
         if (
           c.expectedWakeAt !== undefined &&
-          (!c.consume || c.ids.length !== 1 || !selected.length)
+          (!c.consume ||
+            c.ids.length !== 1 ||
+            (!selected.size &&
+              this.overlappingCompletion(c.ids[0], receivedAtCompletion)?.retained !== false))
         )
           throw new Error('The displayed occurrence is no longer available. Reopen the editor.');
         const acceptedAt = this.now();
         const queued: Job[] = [];
         const advances: string[] = [];
         let claimed = false;
-        for (const job of selected) {
-          const requestKey = c.requestId
-            ? `wake:${c.requestId}:${await digest(job.id)}`
-            : undefined;
+        for (const jobId of new Set(c.ids)) {
+          const job = selected.get(jobId);
+          const overlapping = this.overlappingCompletion(jobId, receivedAtCompletion);
+          if (!job && overlapping?.retained !== false) continue;
+          const requestKey = c.requestId ? `wake:${c.requestId}:${await digest(jobId)}` : undefined;
           if (requestKey && Object.hasOwn(s.requests, requestKey)) continue;
-          if (c.expectedWakeAt !== undefined && c.expectedWakeAt !== job.wakeAt)
+          if (
+            c.expectedWakeAt !== undefined &&
+            c.expectedWakeAt !== (overlapping?.scheduledAt ?? job?.wakeAt)
+          )
             throw new Error(
               'The displayed occurrence has changed. Reopen the editor to see the next wake.',
             );
           if (requestKey) {
-            // An overlapping completion satisfies this request too, including on replay.
-            s.requests[requestKey] = [job.id];
+            // An overlapping completion satisfies this request too, even when its job was removed.
+            s.requests[requestKey] = [jobId];
             claimed = true;
           }
-          const completed = this.completed.get(job.id);
-          if (completed && completed.serial > receivedAtCompletion) {
-            if (c.consume && !completed.consumed && job.recurrence) {
-              if (job.revision !== completed.revision)
+          if (!job) continue;
+          if (overlapping) {
+            if (c.consume && !overlapping.consumed && job.recurrence) {
+              if (job.revision !== overlapping.revision)
                 throw new Error(
                   'This schedule changed during the wake. Review its next occurrence before advancing it.',
                 );
@@ -340,12 +434,20 @@ export class Engine {
         }
         // One transaction accepts the entire selection before any destination can open.
         if (queued.length || claimed || advances.length) await this.save(s);
-        for (const id of advances) this.completed.get(id)!.consumed = true;
+        if (advances.length) {
+          const current = new Map(s.jobs.map((j) => [j.id, j]));
+          for (const id of advances) {
+            const completed = this.completed.get(id)!;
+            const job = current.get(id);
+            completed.consumed = true;
+            completed.retained = Boolean(job);
+            if (job) completed.revision = job.revision;
+          }
+        }
         for (const job of queued) await this.openDestination(s, job);
         break;
       }
       case 'reconcile': {
-        await this.cleanup(s);
         let changed = this.refreshDeadlines(s);
         if (c.browserStarted) {
           const session = await this.browser.session();
@@ -429,6 +531,7 @@ export class Engine {
           present.add(entry.job.id);
           const restored = structuredClone(entry.job);
           restored.status = 'paused';
+          restored.revision++;
           s.jobs.push(restored);
           recovered.add(entry);
         }
@@ -476,7 +579,8 @@ export class Engine {
         }
         Object.assign(j, c.patch, { revision: j.revision + 1, updatedAt: this.now() });
         if (!j.recurrence) delete j.recurrence;
-        if (j.wakeOnStartup) j.startupSession = s.browserStartup ?? (await this.browser.session());
+        if (j.wakeOnStartup && (c.patch.wakeOnStartup || c.patch.startupRecurring !== undefined))
+          j.startupSession = s.browserStartup ?? (await this.browser.session());
         validateJob(j);
         await this.save(s);
         break;
@@ -550,7 +654,12 @@ export class Engine {
           // retire members whose journal proves navigation never started.
           for (const member of j.occurrence.progress) {
             if (member.phase === 'creating' || member.phase === 'created') {
-              (s.cleanup ??= []).push({ occurrenceId: j.occurrence.id, memberId: member.memberId });
+              (s.cleanup ??= []).push({
+                marker: member.marker,
+                session: j.occurrence.session,
+                windowId: j.occurrence.windowId,
+                tabId: member.tabId,
+              });
             }
           }
         }
@@ -588,15 +697,22 @@ export class Engine {
       default:
         throw new Error('Unknown command');
     }
-    // Alarm repair is independent of committed jobs. A failed alarm is retried on activation/watchdog.
+    return this.afterCommit(s, data);
+  }
+  private async afterCommit(s: State, data?: unknown): Promise<Response> {
+    // The journal is authoritative. The watchdog and next activation retry alarm maintenance.
+    const warnings: string[] = [];
     try {
       await this.alarms(s);
     } catch (e) {
-      return {
-        ok: true,
-        state: s,
-        data: { warning: 'Saved, but Chrome could not schedule the alarm: ' + errorText(e) },
-      };
+      warnings.push(
+        'Saved. Chrome could not update the wake alarm. Snoozer will retry. ' + errorText(e),
+      );
+    }
+    try {
+      await this.cleanup(s);
+    } catch (error) {
+      warnings.push('Saved. Snoozer will retry placeholder cleanup. ' + errorText(error));
     }
     if (this.notices.length) {
       const total = this.notices.reduce((a, b) => a + b, 0);
@@ -612,7 +728,12 @@ export class Engine {
           );
         } catch {}
     }
-    return { ok: true, state: s, ...(data ? { data } : {}) };
+    return {
+      ok: true,
+      state: s,
+      ...(data !== undefined ? { data } : {}),
+      ...(warnings.length ? { warning: warnings.join(' ') } : {}),
+    };
   }
   private select(s: State, ids: string[]) {
     if (!Array.isArray(ids) || ids.length > MAX_JOBS || ids.some((x) => typeof x !== 'string'))
@@ -636,7 +757,7 @@ export class Engine {
     const recent = new Set(keys.slice(-1000).map(batch));
     for (const key of keys.slice(0, -1000)) if (!recent.has(batch(key))) delete s.requests[key];
   }
-  private async capture(s: State, r: CaptureRequest) {
+  private async capture(s: State, r: CaptureRequest, repeated?: LastSchedule) {
     if (
       !r ||
       !['tab', 'selected', 'window'].includes(r.scope) ||
@@ -677,6 +798,11 @@ export class Engine {
     let tabs = (await this.browser.tabs(r.windowId)).sort((a, b) => a.index - b.index);
     if (r.tabId !== undefined && !tabs.some((tab) => tab.id === r.tabId))
       throw new Error('The selected tab closed or moved. Choose the target again.');
+    if (
+      r.expectedUrl !== undefined &&
+      !tabs.some((tab) => tab.id === r.tabId && matchesSource(tab, r.windowId, r.expectedUrl!))
+    )
+      throw new Error('The selected page changed. Open Snoozer again on the page you want.');
     if (r.scope === 'tab') tabs = tabs.filter((t) => t.id === r.tabId);
     else if (r.scope === 'selected') tabs = tabs.filter((t) => t.highlighted);
     const eligible = tabs.filter(
@@ -731,6 +857,7 @@ export class Engine {
         status: 'capturing',
         capture: {
           session,
+          windowId: r.windowId,
           sources: source.map((t) => ({ id: t.id!, url: t.url!, closed: false })),
         },
         ...(r.recurrence
@@ -765,7 +892,7 @@ export class Engine {
     }
     s.jobs.push(...created);
     s.requests[r.requestId] = created.map((j) => j.id);
-    s.lastSnooze = {
+    s.lastSnooze = repeated ?? {
       delayMs: r.wakeAt - this.now(),
       ...(r.preset ? { preset: r.preset } : {}),
       ...(r.customSchedule
@@ -782,6 +909,8 @@ export class Engine {
     return { ids: created.map((j) => j.id), excluded: tabs.length - eligible.length };
   }
   private async recovery(s: State, j: Job, message: string) {
+    // Each new decision, even a failed resume of the same journal, needs fresh consent.
+    j.revision++;
     j.status = 'recovery';
     j.error = message;
     await this.save(s);
@@ -802,11 +931,13 @@ export class Engine {
       const tab = await this.browser.tab(source.id);
       if (
         tab &&
-        (tab.url !== source.url ||
-          (tab.pendingUrl && tab.pendingUrl !== source.url) ||
-          tab.incognito)
+        (capture.windowId === undefined || !matchesSource(tab, capture.windowId, source.url))
       ) {
-        await this.recovery(s, j, 'A source tab changed while snoozing. It was left open.');
+        await this.recovery(
+          s,
+          j,
+          'A source tab changed or its original window could not be verified. It was left open.',
+        );
         return;
       }
       if (tab) {
@@ -819,7 +950,7 @@ export class Engine {
           return;
         }
         try {
-          await this.browser.close(source.id);
+          await this.browser.close(source.id, capture.windowId!, source.url);
         } catch (e) {
           await this.recovery(s, j, 'Could not close an original tab: ' + errorText(e));
           return;
@@ -905,7 +1036,12 @@ export class Engine {
     if (!(
       sameSession &&
       o.windowId !== undefined &&
-      o.progress.every((p) => p.phase === 'loading' || p.phase === 'done')
+      o.progress.every(
+        (p) =>
+          p.phase === 'loading' ||
+          p.phase === 'done' ||
+          (first.phase === 'done' && p.phase === 'created' && p.preparingSince !== undefined),
+      )
     )) {
       let anchor: chrome.tabs.Tab | undefined;
       if (anchorNavigated) {
@@ -995,6 +1131,7 @@ export class Engine {
           (error) => ({ p, error: errorText(error) }),
         );
     const awaiting = [];
+    let failure: string | undefined;
     for (const [index, p] of o.progress.entries()) {
       if (p.phase === 'done') continue;
       const member = j.members[index];
@@ -1028,12 +1165,24 @@ export class Engine {
         p.phase = 'navigating';
         await this.save(s);
       }
+      let dispatched: void | false = undefined;
       try {
-        if (!alreadyRequested) await this.browser.navigate(p.tabId!, member, expectedMarker);
+        if (!alreadyRequested)
+          dispatched = await this.browser.navigate(p.tabId!, member, expectedMarker, o.windowId!);
       } catch (e) {
         await this.recovery(s, j, 'Could not open a saved page: ' + errorText(e));
         return;
       }
+      if (dispatched === false) {
+        p.phase = 'created';
+        if (p.preparingSince === undefined || explicitResume) p.preparingSince = this.now();
+        if (this.now() - p.preparingSince >= 120_000)
+          failure ??=
+            'Chrome has not finished preparing the destination tab. Resume to check it again.';
+        await this.save(s);
+        continue;
+      }
+      delete p.preparingSince;
       // Chrome accepted the request for this exact tab. Reconciliation of this
       // phase only observes it, including after a service worker restart.
       awaiting.push(observe(p, expectedMarker, member.url, !alreadyRequested));
@@ -1041,7 +1190,6 @@ export class Engine {
       await this.save(s);
     }
     let changed = false;
-    let failure: string | undefined;
     for (const result of await Promise.all(awaiting)) {
       if ('error' in result) failure ??= result.error;
       else if (result.committed) {
@@ -1060,7 +1208,7 @@ export class Engine {
     }
     // Apply the window layout when it opens. Late network activity must never
     // reapply a layout once its completion has been saved.
-    if (!o.layoutApplied) {
+    if (!o.layoutApplied && o.progress.every((p) => p.phase === 'loading' || p.phase === 'done')) {
       try {
         await this.browser.finish(
           j,
@@ -1096,9 +1244,11 @@ export class Engine {
       serial: ++this.completionSerial,
       consumed: o.consume,
       revision: j.revision,
+      before: jobVersion({ revision: saved.revision, status: o.returnStatus ?? 'scheduled' }),
+      scheduledAt: o.scheduledAt,
+      retained: j.status === 'scheduled' || j.status === 'paused',
     });
     this.notices.push(saved.members.length);
-    await this.cleanup(s);
   }
   private advanceAfterWake(
     s: State,
@@ -1138,42 +1288,65 @@ export class Engine {
       !o.anchor.startsWith('about:blank#') ||
       ['pending', 'created'].includes(o.progress[0].phase)
     )
-      (s.cleanup ??= []).push(o.anchor);
+      (s.cleanup ??= []).push({
+        marker: o.anchor,
+        session: o.session,
+        windowId: o.windowId,
+        tabId: o.anchorId,
+      });
   }
   private async cleanup(s: State) {
     if (!s.cleanup?.length) return;
     const tabs = await this.browser.tabs();
     const resolved = new Set<CleanupEntry>();
+    const session = await this.browser.session();
     const markerBase = this.browser.marker('');
     const legacyBase = markerBase.replace(/^about:blank#/, '');
     for (const entry of s.cleanup.slice(0, 100)) {
-      const marker =
-        typeof entry === 'string'
-          ? entry
-          : this.browser.marker(restoreMemberToken(markerBase, entry.occurrenceId, entry.memberId));
-      const candidates = new Set([marker]);
-      // Older member cleanup entries store IDs only. Resolve either exact
-      // representation, scoped to this extension and occurrence.
-      if (typeof entry !== 'string')
-        candidates.add(legacyBase + encodeURIComponent(entry.occurrenceId + ':' + entry.memberId));
-      const owned = marker.startsWith(markerBase) || marker.startsWith(legacyBase);
-      const matches = owned
-        ? tabs.filter((tab) => candidates.has(tab.pendingUrl || tab.url || ''))
-        : [];
-      let success = true;
-      for (const tab of matches) {
-        if (tab.id !== undefined)
-          try {
-            await this.browser.close(tab.id);
-          } catch {
-            success = false;
-          }
+      const identity = typeof entry === 'object' && 'marker' in entry ? entry : undefined;
+      // Chrome's tab/window IDs expire across browser sessions. A unique remaining
+      // marker can be the user's copy from the old session, so retire this receipt.
+      if (identity && identity.session !== session) {
+        resolved.add(entry);
+        continue;
       }
-      if (success) resolved.add(entry);
+      const candidates = new Set<string>();
+      if (typeof entry === 'string') candidates.add(entry);
+      else if ('marker' in entry) candidates.add(entry.marker);
+      else {
+        // Earlier member records stored IDs only and used either marker format.
+        candidates.add(
+          this.browser.marker(restoreMemberToken(markerBase, entry.occurrenceId, entry.memberId)),
+        );
+        candidates.add(legacyBase + encodeURIComponent(entry.occurrenceId + ':' + entry.memberId));
+      }
+      const matches = tabs.filter((tab) => {
+        const url = tab.pendingUrl || tab.url || '';
+        if (!(url.startsWith(markerBase) || url.startsWith(legacyBase)) || !candidates.has(url))
+          return false;
+        return (
+          !identity ||
+          ((identity.windowId === undefined || identity.windowId === tab.windowId) &&
+            (identity.tabId === undefined || identity.tabId === tab.id))
+        );
+      });
+      // A copied placeholder is user-owned. Without a unique match, abandon
+      // cleanup rather than closing copies or guessing on a later watchdog run.
+      if (matches.length === 1 && matches[0].id !== undefined) {
+        const [tab] = matches;
+        try {
+          await this.browser.close(tab.id!, tab.windowId, tab.pendingUrl || tab.url!);
+        } catch {
+          continue;
+        }
+      }
+      resolved.add(entry);
     }
     if (resolved.size) {
-      s.cleanup = s.cleanup.filter((marker) => !resolved.has(marker));
-      await this.save(s);
+      const next = { ...s, cleanup: s.cleanup.filter((marker) => !resolved.has(marker)) };
+      await this.save(next);
+      s.cleanup = next.cleanup;
+      s.revision = next.revision;
     }
   }
 }

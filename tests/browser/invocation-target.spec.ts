@@ -34,6 +34,23 @@ const test = base.extend<{ app: ExtensionHarness }>({
   },
 });
 
+async function chooser(app: ExtensionHarness, tab: chrome.tabs.Tab) {
+  const opened = app.context.waitForEvent(
+    'page',
+    (p) => p.url().startsWith('chrome-extension://') || p.url() === 'about:blank',
+  );
+  await (
+    await app.worker()
+  ).evaluate(
+    (tab) =>
+      (globalThis as typeof globalThis & Listeners).invokeMenu({ menuItemId: 'choose' }, tab),
+    tab,
+  );
+  const page = await opened;
+  await expect(page.locator('.tab-context')).toHaveText(tab.title!);
+  return page;
+}
+
 test('separate context choosers retain their own inactive tabs and cancel a missing target', async ({
   app,
 }) => {
@@ -45,26 +62,11 @@ test('separate context choosers retain their own inactive tabs and cancel a miss
       document.title = name;
     }, url);
   }
-  const worker = await app.worker();
   const tabs = await app.tabs();
   const targets = urls.map((url) => tabs.find((t) => t.url === url)!);
   expect(targets[0].active).toBe(false);
-  const chooser = async (tab: chrome.tabs.Tab) => {
-    const opened = app.context.waitForEvent(
-      'page',
-      (p) => p.url().startsWith('chrome-extension://') || p.url() === 'about:blank',
-    );
-    await worker.evaluate(
-      (tab) =>
-        (globalThis as typeof globalThis & Listeners).invokeMenu({ menuItemId: 'choose' }, tab),
-      tab,
-    );
-    const page = await opened;
-    await expect(page.locator('.tab-context')).toHaveText(tab.url!);
-    return page;
-  };
-  const first = await chooser(targets[0]);
-  const second = await chooser(targets[1]);
+  const first = await chooser(app, targets[0]);
+  const second = await chooser(app, targets[1]);
   await first.locator('[data-preset="tomorrow"]').click();
   await expect
     .poll(async () => (await app.state()).jobs.map((j) => j.members[0].url))
@@ -109,3 +111,104 @@ for (const scope of ['tab', 'window'] as const) {
     },
   );
 }
+
+test('a context chooser leaves a page that navigated after presentation open', async ({ app }) => {
+  const source = await app.context.newPage();
+  await source.goto('https://example.com/original');
+  const tab = (await app.tabs()).find((tab) => tab.url === source.url())!;
+  const popup = await chooser(app, tab);
+  await source.goto('https://example.com/replacement');
+  await popup.locator('[data-preset="tomorrow"]').click();
+  await expect(popup.getByRole('status')).toContainText('selected page changed');
+  expect((await app.state()).jobs).toEqual([]);
+  expect((await app.tabs()).find((t) => t.id === tab.id)?.url).toBe(source.url());
+});
+
+test('Repeat last applies the displayed schedule after another chooser snoozes a tab', async ({
+  app,
+}) => {
+  const open = async (name: string) => {
+    const page = await app.context.newPage();
+    await page.goto('https://example.com/' + name);
+    return (await app.tabs()).find((tab) => tab.url === page.url())!;
+  };
+  const first = await open('first');
+  await (await chooser(app, first)).locator('[data-preset="tomorrow"]').click();
+  await expect.poll(async () => (await app.state()).lastSnooze?.preset).toBe('tomorrow');
+  const target = await open('target');
+  const stale = await chooser(app, target);
+  const repeat = stale.getByRole('button', { name: 'Repeat last', exact: true });
+  await expect(repeat).toHaveAttribute('title', /Tomorrow/);
+  const other = await open('other');
+  await (await chooser(app, other)).locator('[data-preset="next-month"]').click();
+  await expect.poll(async () => (await app.state()).lastSnooze?.preset).toBe('next-month');
+  await repeat.click();
+  await expect(stale.getByRole('status')).toContainText('Last schedule applied');
+  const { jobs } = await app.state();
+  expect(jobs).toHaveLength(3);
+  const wake = (url: string) => jobs.find((job) => job.members[0].url === url)!.wakeAt;
+  expect(wake(target.url!)).toBe(wake(first.url!));
+  expect(wake(target.url!)).not.toBe(wake(other.url!));
+});
+
+test('one chooser accepts one capture even when two different shortcuts are clicked together', async ({
+  app,
+}) => {
+  const win = await app.createWindow(['https://example.com/once']);
+  const tab = (await app.tabs()).find((t) => t.windowId === win.id)!;
+  const popup = await chooser(app, tab);
+  const worker = await app.worker();
+  await worker.evaluate(() => {
+    const get = chrome.windows.get.bind(chrome.windows);
+    chrome.windows.get = (async (...args: [number]) => {
+      chrome.windows.get = get;
+      await new Promise<void>((resolve) => {
+        Object.assign(globalThis, { releaseCapture: resolve });
+      });
+      return get(...args);
+    }) as typeof chrome.windows.get;
+  });
+  const tomorrow = popup.locator('[data-preset="tomorrow"]');
+  await tomorrow.click();
+  await expect.poll(() => worker.evaluate(() => 'releaseCapture' in globalThis)).toBe(true);
+  await popup.locator('[data-preset="next-month"]').click();
+  await worker.evaluate(() =>
+    (globalThis as typeof globalThis & { releaseCapture: () => void }).releaseCapture(),
+  );
+  await expect(popup.getByRole('status')).toContainText('Saved for');
+  await expect(tomorrow).toBeDisabled();
+  await expect(popup.locator('[data-preset="next-month"]')).toBeDisabled();
+  const state = await app.state();
+  expect(state.jobs).toHaveLength(1);
+  expect(state.lastSnooze?.preset).toBe('tomorrow');
+});
+
+test('a rejected context-menu link reports the outcome and preserves the source tab', async ({
+  app,
+}) => {
+  const page = await app.context.newPage();
+  await page.goto('https://example.com/link-source');
+  const tab = (await app.tabs()).find((t) => t.url === page.url())!;
+  const worker = await app.worker();
+  await worker.evaluate((tab) => {
+    chrome.notifications.create = (async (options: chrome.notifications.NotificationOptions) => {
+      Object.assign(globalThis, { reportedProblem: options.message });
+      return 'notice';
+    }) as typeof chrome.notifications.create;
+    const trigger = (
+      globalThis as unknown as {
+        invokeMenu: (info: { menuItemId: string; linkUrl: string }, tab: chrome.tabs.Tab) => void;
+      }
+    ).invokeMenu;
+    trigger({ menuItemId: 'tomorrow-link', linkUrl: 'about:blank' }, tab);
+  }, tab);
+  await expect
+    .poll(() =>
+      worker.evaluate(
+        () => (globalThis as typeof globalThis & { reportedProblem?: string }).reportedProblem,
+      ),
+    )
+    .toBe('Invalid link snooze');
+  expect((await app.state()).jobs).toHaveLength(0);
+  expect((await app.tabs()).some((t) => t.id === tab.id)).toBe(true);
+});

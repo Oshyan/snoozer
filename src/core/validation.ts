@@ -187,6 +187,7 @@ export function validateJob(v: unknown): asserts v is Job {
     if (
       !record(v.capture) ||
       !id(v.capture.session) ||
+      (v.capture.windowId !== undefined && !integer(v.capture.windowId)) ||
       !Array.isArray(v.capture.sources) ||
       v.capture.sources.length !== v.members.length
     )
@@ -244,6 +245,7 @@ export function validateJob(v: unknown): asserts v is Job {
       if (
         !record(p) ||
         !id(p.memberId) ||
+        (p.preparingSince !== undefined && !timestamp(p.preparingSince)) ||
         !ids.has(p.memberId) ||
         p.memberId !== (v.members[index] as { id: string }).id ||
         seen.has(p.memberId) ||
@@ -322,6 +324,7 @@ export function validateState(v: unknown): asserts v is State {
     fail('Invalid or unsupported stored data.');
   if (v.deadlineVersion !== undefined && v.deadlineVersion !== 1)
     fail('Unsupported deadline version.');
+  if (v.generation !== undefined && !id(v.generation)) fail('Invalid dataset generation.');
   if (v.browserStartup !== undefined && !id(v.browserStartup)) fail('Invalid startup generation.');
   validateSettings(v.settings);
   if (
@@ -329,7 +332,16 @@ export function validateState(v: unknown): asserts v is State {
     (!Array.isArray(v.cleanup) ||
       v.cleanup.length > 50000 ||
       v.cleanup.some((entry) => {
-        if (record(entry)) return !id(entry.occurrenceId) || !id(entry.memberId);
+        if (record(entry)) {
+          if ('marker' in entry)
+            return (
+              !marker(entry.marker) ||
+              !id(entry.session) ||
+              (entry.windowId !== undefined && !integer(entry.windowId)) ||
+              (entry.tabId !== undefined && !integer(entry.tabId))
+            );
+          return !id(entry.occurrenceId) || !id(entry.memberId);
+        }
         return (
           !marker(entry) || !decodeURIComponent(markerURL(entry).hash.slice(1)).endsWith(':anchor')
         );

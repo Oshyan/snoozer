@@ -230,10 +230,10 @@ describe('explicit full native backup restore', () => {
     state.jobs = [job];
     const result = parseNativeRestore(JSON.stringify({ format: 'snoozer', version: 1, state }));
     expect(result.jobs[0].capture).toBeUndefined();
-    expect(result.jobs[0].provenance).toMatchObject({
-      prior: { extra: 'source' },
-      restoredJournal: { status: 'capturing', capture: job.capture },
-    });
+    expect(result.jobs[0].provenance).toEqual({ extra: 'source' });
+    expect(result.jobs[0].restoreJournals).toMatchObject([
+      { status: 'capturing', capture: job.capture },
+    ]);
   });
   it('rejects malformed complete backup instead of partially replacing data', async () => {
     const { parseNativeRestore } = await import('../../src/core/migration');
@@ -491,7 +491,8 @@ it('repeated full restore keeps source metadata and journal depth stable', async
   const first = parseNativeRestore(file(state));
   let current = first;
   for (let i = 0; i < 50; i++) current = parseNativeRestore(file(current));
-  expect(current).toEqual(first);
+  expect(current.generation).not.toBe(first.generation);
+  expect({ ...current, generation: first.generation }).toEqual(first);
   // A genuine new recovery journal survives subsequent full restores too.
   current.jobs[0].status = 'capturing';
   current.jobs[0].capture = {
@@ -499,10 +500,10 @@ it('repeated full restore keeps source metadata and journal depth stable', async
     sources: [{ id: 7, url: job.members[0].url, closed: false }],
   };
   const next = parseNativeRestore(file(current));
-  expect(next.jobs[0].provenance).toMatchObject({
-    prior: job.provenance,
-    earlierJournals: [{ status: 'paused' }],
-    restoredJournal: { status: 'capturing', capture: current.jobs[0].capture },
-  });
-  expect(parseNativeRestore(file(next))).toEqual(next);
+  expect(next.jobs[0].provenance).toEqual(job.provenance);
+  expect(next.jobs[0].restoreJournals).toMatchObject([
+    { status: 'paused' },
+    { status: 'capturing', capture: current.jobs[0].capture },
+  ]);
+  expect({ ...parseNativeRestore(file(next)), generation: next.generation }).toEqual(next);
 });

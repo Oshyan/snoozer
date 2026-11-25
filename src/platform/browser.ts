@@ -1,4 +1,10 @@
-import { eligibleUrl, matchesDestination, type Job, type Member } from '../core/model';
+import {
+  eligibleUrl,
+  matchesDestination,
+  matchesSource,
+  type Job,
+  type Member,
+} from '../core/model';
 export interface Browser {
   session(): Promise<string>;
   fileAccessAllowed(): Promise<boolean>;
@@ -6,14 +12,14 @@ export interface Browser {
   tab(id: number): Promise<chrome.tabs.Tab | undefined>;
   window(id: number): Promise<chrome.windows.Window>;
   group(id: number): Promise<chrome.tabGroups.TabGroup>;
-  close(id: number): Promise<void>;
+  close(id: number, windowId: number, url: string): Promise<void>;
   createAnchor(
     kind: Job['kind'],
     url: string,
     bounds?: Job['bounds'],
   ): Promise<{ windowId: number; tabId: number }>;
   createTab(windowId: number, url: string): Promise<number>;
-  navigate(id: number, member: Member, marker: string): Promise<void>;
+  navigate(id: number, member: Member, marker: string, windowId: number): Promise<void | false>;
   confirmNavigation(
     id: number,
     windowId: number,
@@ -88,8 +94,12 @@ export class ChromeBrowser implements Browser {
   group(id: number) {
     return chrome.tabGroups.get(id);
   }
-  close(id: number) {
-    return chrome.tabs.remove(id);
+  async close(id: number, windowId: number, url: string) {
+    const tab = await this.tab(id);
+    if (!tab) return;
+    if (!matchesSource(tab, windowId, url))
+      throw new Error('The tab changed or moved. It was left open.');
+    await chrome.tabs.remove(id);
   }
   async createAnchor(kind: Job['kind'], url: string, bounds?: Job['bounds']) {
     if (kind === 'tab') {
@@ -126,8 +136,7 @@ export class ChromeBrowser implements Browser {
   private async waitForTab(
     id: number,
     ready: (tab: chrome.tabs.Tab) => boolean,
-    failure: string,
-    snapshotAfterMs?: number,
+    snapshotAfterMs: number,
   ) {
     const result = Promise.withResolvers<boolean>();
     const check = (tab: chrome.tabs.Tab) => {
@@ -145,11 +154,7 @@ export class ChromeBrowser implements Browser {
     };
     chrome.tabs.onUpdated.addListener(updated);
     chrome.tabs.onRemoved.addListener(removed);
-    const timer = setTimeout(
-      () =>
-        snapshotAfterMs === undefined ? result.reject(new Error(failure)) : result.resolve(false),
-      snapshotAfterMs ?? 15000,
-    );
+    const timer = setTimeout(() => result.resolve(false), snapshotAfterMs);
     try {
       // Subscribe before the snapshot to cover a commit between the two.
       chrome.tabs.get(id).then(check, result.reject);
@@ -179,7 +184,7 @@ export class ChromeBrowser implements Browser {
       }
       return false;
     };
-    if (justRequested && (await this.waitForTab(id, (tab) => committed(tab, true), '', 200)))
+    if (justRequested && (await this.waitForTab(id, (tab) => committed(tab, true), 200)))
       return true;
     const tab = await this.tab(id);
     if (!tab) throw new Error('The destination tab was closed.');
@@ -189,7 +194,7 @@ export class ChromeBrowser implements Browser {
       'Chrome has no confirmed or pending destination. Check the tab before resuming.',
     );
   }
-  async navigate(id: number, member: Member, marker: string) {
+  async navigate(id: number, member: Member, marker: string, windowId: number) {
     if (new URL(member.url).protocol === 'file:' && !(await this.fileAccessAllowed()))
       throw new Error(
         'Enable “Allow access to file URLs” in Snoozer’s Chrome extension details, then resume recovery.',
@@ -199,31 +204,78 @@ export class ChromeBrowser implements Browser {
     await this.waitForTab(
       id,
       (tab) => {
+        if (tab.windowId !== windowId || tab.incognito)
+          throw new Error('The destination tab moved to another window.');
         if (tab.pendingUrl && tab.pendingUrl !== marker)
           throw new Error('The destination tab changed before it was ready.');
         return tab.url === marker && tab.status === 'complete';
       },
-      'Chrome has not finished preparing the destination tab.',
+      150,
     );
-    await chrome.tabs.update(id, { url: member.url, pinned: member.pinned });
+    // Readiness may have been reported by a queued Chrome event.
+    const tab = await this.tab(id);
+    if (
+      !tab ||
+      tab.windowId !== windowId ||
+      tab.incognito ||
+      (tab.pendingUrl || tab.url) !== marker
+    )
+      throw new Error('The destination tab changed or moved. It was left untouched.');
+    // Still loading our own marker: no navigation was issued. The worker can
+    // let other members progress and resume on a Chrome event or the watchdog.
+    if (!matchesSource(tab, windowId, marker) || tab.status !== 'complete') return false as const;
+    await chrome.tabs.update(id, { url: member.url });
   }
   async find(url: string) {
     return (await this.tabs()).filter((t) => t.url === url || t.pendingUrl === url);
   }
   async finish(job: Job, ids: number[]) {
     const windowId = job.occurrence!.windowId!;
-    const present = new Set((await this.tabs(windowId)).map((tab) => tab.id));
+    // Chrome appends newly pinned tabs after existing pins. Network or marker
+    // readiness can vary by member, so pin in saved order in this single layout
+    // pass, independently of the order navigation requests were accepted.
+    let previousPin: chrome.tabs.Tab | undefined;
+    for (const [i, member] of job.members.entries()) {
+      if (!member.pinned) continue;
+      const id = ids[i];
+      let tab = await this.tab(id);
+      if (!tab || tab.windowId !== windowId || tab.incognito) continue;
+      if (!tab.pinned) tab = await chrome.tabs.update(id, { pinned: true });
+      if (!tab || tab.windowId !== windowId) continue;
+      if (previousPin?.id !== undefined && tab.index < previousPin.index) {
+        // An older journal may already have applied pins. Repair only an
+        // inversion of our own surviving tabs, rechecking both window IDs.
+        const previous = await this.tab(previousPin.id);
+        tab = await this.tab(id);
+        if (!tab || tab.windowId !== windowId) continue;
+        if (
+          previous?.windowId === windowId &&
+          previous.pinned &&
+          tab.pinned &&
+          tab.index < previous.index
+        ) {
+          const moved = await chrome.tabs.move(id, { index: previous.index });
+          tab = Array.isArray(moved) ? moved[0] : moved;
+        }
+      }
+      previousPin = tab;
+    }
     const groups = new Map<string, { meta: NonNullable<Member['group']>; ids: number[] }>();
     job.members.forEach((m, i) => {
-      if (m.group && !m.pinned && present.has(ids[i])) {
+      if (m.group && !m.pinned) {
         const entry = groups.get(m.group.id) ?? { meta: m.group, ids: [] };
         entry.ids.push(ids[i]);
         groups.set(m.group.id, entry);
       }
     });
     for (const { meta, ids: members } of groups.values()) {
+      // Grouping can move tabs between windows. Check this group's members
+      // immediately before grouping, after any previous group's async work.
+      const present = new Set((await this.tabs(windowId)).map((tab) => tab.id));
+      const remaining = members.filter((id) => present.has(id));
+      if (!remaining.length) continue;
       const groupId = await chrome.tabs.group({
-        tabIds: members as [number, ...number[]],
+        tabIds: remaining as [number, ...number[]],
         createProperties: { windowId },
       });
       await chrome.tabGroups.update(groupId, {
@@ -233,7 +285,7 @@ export class ChromeBrowser implements Browser {
       });
     }
     const active = job.members.findIndex((m) => m.active);
-    if (active >= 0 && present.has(ids[active]))
+    if (active >= 0 && (await this.tab(ids[active]))?.windowId === windowId)
       await chrome.tabs.update(ids[active], { active: true });
   }
   async sound() {

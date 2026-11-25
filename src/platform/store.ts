@@ -1,3 +1,4 @@
+import { snapshotToken } from '../core/view-command';
 import { emptyState, type State } from '../core/model';
 import { validateState } from '../core/validation';
 import { pauseRestoredState } from '../core/migration';
@@ -16,14 +17,38 @@ const request = <T>(r: IDBRequest<T>): Promise<T> =>
 export class Database implements Store {
   private db?: Promise<IDBDatabase>;
   private open() {
-    return (this.db ??= new Promise<IDBDatabase>((resolve, reject) => {
+    if (this.db) return this.db;
+    const opened = new Promise<IDBDatabase>((resolve, reject) => {
       const r = indexedDB.open('snoozer', 1);
+      let blocked = false;
       r.onupgradeneeded = () => r.result.createObjectStore('records');
-      r.onsuccess = () => resolve(r.result);
+      r.onsuccess = () => {
+        const db = r.result;
+        if (blocked) {
+          db.close();
+          return;
+        }
+        const invalidate = () => {
+          if (this.db === opened) this.db = undefined;
+        };
+        db.onversionchange = () => {
+          db.close();
+          invalidate();
+        };
+        db.onclose = invalidate;
+        resolve(db);
+      };
       r.onerror = () => reject(r.error);
-      r.onblocked = () =>
+      r.onblocked = () => {
+        blocked = true;
         reject(new Error('Close other Snoozer pages and retry the database update.'));
-    }));
+      };
+    });
+    this.db = opened;
+    void opened.catch(() => {
+      if (this.db === opened) this.db = undefined;
+    });
+    return opened;
   }
   private async read(key: string) {
     return request(
@@ -51,6 +76,7 @@ export class Database implements Store {
         tx.objectStore('records').put({ at: Date.now(), raw }, 'corrupt-primary');
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new Error('Storage write aborted'));
       });
       throw new Error(
         'Saved data needs recovery. The original has been preserved. Export a backup or restore one explicitly from Recovery.',
@@ -131,7 +157,7 @@ export class Database implements Store {
     const snapshots = await this.backups();
     const backup = snapshots[index];
     if (!backup) throw new Error('Backup not found');
-    if (token !== undefined && token !== `${backup.at}:${backup.state.revision}`)
+    if (token !== undefined && token !== snapshotToken(backup))
       throw new Error('The recovery snapshot list changed. Refresh it and choose again.');
     validateState(backup.state);
     const next = pauseRestoredState(backup.state);

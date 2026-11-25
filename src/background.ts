@@ -1,12 +1,20 @@
+import { readStreamedArchive } from './core/archive-stream';
+import { archivePort, serveArchive } from './platform/archive-port';
 import { commandPort, serveCommand } from './platform/command-port';
 import { Engine } from './core/engine';
-import { ARCHIVE_FILE_LIMIT, type Response, type Command } from './core/model';
+import {
+  ARCHIVE_FILE_LIMIT,
+  ARCHIVE_LIMIT_MESSAGE,
+  type Response,
+  type Command,
+} from './core/model';
 import { presetTime, calendarDayBounds } from './core/recurrence';
 import { Database } from './platform/store';
 import { ChromeBrowser } from './platform/browser';
 import { updateToolbarTooltip } from './ui/command-tooltip';
 const engine = new Engine(new Database(), new ChromeBrowser(() => scheduleNavigationCheck()));
 let broadcastRevision = -1;
+let broadcastGeneration: string | undefined;
 const signal = async () => {
   const r = await engine.dispatch({ type: 'state' });
   let badge = '';
@@ -23,14 +31,28 @@ const signal = async () => {
       badge = count ? String(count) : '';
     }
   }
-  await chrome.action.setBadgeText({
-    text: !r.ok || r.state?.jobs.some((j) => j.status === 'recovery') ? '!' : badge,
-  });
-  await chrome.action.setBadgeBackgroundColor({ color: '#a23e32' });
-  if (r.ok && r.state && r.state.revision !== broadcastRevision) {
+  if (
+    r.ok &&
+    r.state &&
+    (r.state.revision !== broadcastRevision || r.state.generation !== broadcastGeneration)
+  ) {
+    broadcastGeneration = r.state.generation;
     broadcastRevision = r.state.revision;
-    void chrome.runtime.sendMessage({ type: 'state-changed' }).catch(() => {});
+    void chrome.runtime
+      .sendMessage({
+        type: 'state-changed',
+        generation: broadcastGeneration,
+        revision: broadcastRevision,
+      })
+      .catch(() => {});
   }
+  // A cosmetic Chrome API failure must not suppress journal change notifications.
+  try {
+    await chrome.action.setBadgeText({
+      text: !r.ok || r.state?.jobs.some((j) => j.status === 'recovery') ? '!' : badge,
+    });
+    await chrome.action.setBadgeBackgroundColor({ color: '#a23e32' });
+  } catch {}
 };
 const reconcile = () => void engine.dispatch({ type: 'reconcile' }).then(signal);
 // Coalesce tab events while the single writer is already checking destinations.
@@ -63,14 +85,21 @@ async function dispatchMessage(command: Command): Promise<Response> {
     return { ok: false, error: 'Choose the backup file again.' };
   try {
     const response = await fetch('blob:' + chrome.runtime.getURL(command.token));
-    const blob = await response.blob();
-    if (!response.ok || blob.size > ARCHIVE_FILE_LIMIT)
-      throw new Error('Choose a Snoozer archive of at most 256 MiB.');
+    if (!response.ok || !response.body) throw new Error('Choose the backup file again.');
+    let source: { text: string } | { archiveState: unknown };
+    if (command.streamed) {
+      source = { archiveState: await readStreamedArchive(response.body) };
+    } else {
+      const blob = await response.blob();
+      if (blob.size > ARCHIVE_FILE_LIMIT) throw new Error(ARCHIVE_LIMIT_MESSAGE);
+      source = { text: await blob.text() };
+    }
     const result = await engine.dispatch({
       type: 'restore-archive',
-      text: await blob.text(),
+      ...source,
+      reviewed: command.reviewed,
     });
-    return result.ok ? { ok: true } : result;
+    return result.ok ? { ok: true, warning: result.warning } : result;
   } catch (error) {
     return {
       ok: false,
@@ -86,14 +115,21 @@ async function handleCommand(command: Command) {
 }
 chrome.runtime.onConnect.addListener((port) => {
   if (
-    port.name !== commandPort ||
+    (port.name !== commandPort && port.name !== archivePort) ||
     port.sender?.id !== chrome.runtime.id ||
     !port.sender.url?.startsWith(chrome.runtime.getURL(''))
   ) {
     port.disconnect();
     return;
   }
-  serveCommand(port, handleCommand);
+  if (port.name === archivePort) {
+    serveArchive(port, async () => {
+      const result = await engine.dispatch({ type: 'state' });
+      if (!result.ok) throw new Error(result.error);
+      if (!result.state) throw new Error('Snoozer could not read its saved state.');
+      return result.state;
+    });
+  } else serveCommand(port, handleCommand);
 });
 chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
   if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL(''))) {
@@ -113,41 +149,42 @@ async function quickSnooze(
   // Snapshot the invocation before a queued journal read can outlast a focus change.
   const target = tab ?? (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
   const state = await engine.dispatch({ type: 'state' });
-  if (!state.ok || !state.state) return;
-  const wakeAt = presetTime('tomorrow', state.state.settings),
-    requestId = crypto.randomUUID();
-  if (link) await engine.dispatch({ type: 'schedule-link', url: link, wakeAt, requestId });
-  else {
-    if (target?.id !== undefined) {
-      const result = repeat
-        ? await engine.dispatch({
-            type: 'repeat-last',
-            scope,
-            tabId: target.id,
-            windowId: target.windowId,
-            requestId,
-          })
-        : await engine.dispatch({
-            type: 'capture',
-            request: {
-              scope,
-              tabId: target.id,
-              windowId: target.windowId,
-              wakeAt,
-              requestId,
-              preset: 'tomorrow',
-            },
-          });
-      if (!result.ok)
-        try {
-          await chrome.notifications.create({
-            type: 'basic',
-            iconUrl: 'icons/128.png',
-            title: 'Snoozer needs your attention',
-            message: result.error,
-          });
-        } catch {}
+  let result = state;
+  if (state.ok && state.state) {
+    const wakeAt = presetTime('tomorrow', state.state.settings);
+    const requestId = crypto.randomUUID();
+    if (link) {
+      result = await engine.dispatch({ type: 'schedule-link', url: link, wakeAt, requestId });
+    } else if (target?.id !== undefined && typeof target.url === 'string') {
+      const source = {
+        scope,
+        tabId: target.id,
+        windowId: target.windowId,
+        expectedUrl: target.url,
+        requestId,
+      };
+      result = await engine.dispatch(
+        repeat
+          ? { type: 'repeat-last', ...source }
+          : { type: 'capture', request: { ...source, wakeAt, preset: 'tomorrow' } },
+      );
+    } else {
+      result = {
+        ok: false,
+        error: 'The selected page is unavailable. Open Snoozer on the page you want.',
+      };
     }
+  }
+  const message = result.ok ? result.warning : result.error;
+  if (message) {
+    await chrome.notifications
+      .create({
+        type: 'basic',
+        iconUrl: 'icons/128.png',
+        title: 'Snoozer needs your attention',
+        message,
+      })
+      .catch(() => {});
   }
   await signal();
 }
@@ -197,7 +234,9 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 async function openChooser(tab: chrome.tabs.Tab) {
   const key = 'chooser-' + crypto.randomUUID();
-  await chrome.storage.session.set({ [key]: { tabId: tab.id, windowId: tab.windowId } });
+  await chrome.storage.session.set({
+    [key]: { tabId: tab.id, windowId: tab.windowId, url: tab.url },
+  });
   try {
     await chrome.windows.create({
       type: 'popup',
@@ -215,7 +254,8 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (tab?.id === undefined) return;
   if (info.menuItemId === 'tomorrow-tab') void quickSnooze('tab', tab);
   else if (info.menuItemId === 'tomorrow-window') void quickSnooze('window', tab);
-  else if (info.menuItemId === 'tomorrow-link') void quickSnooze('tab', tab, info.linkUrl);
+  else if (info.menuItemId === 'tomorrow-link' && info.linkUrl)
+    void quickSnooze('tab', tab, info.linkUrl);
   else if (info.menuItemId === 'repeat-last') void quickSnooze('tab', tab, undefined, true);
   else if (info.menuItemId === 'choose') void openChooser(tab);
 });

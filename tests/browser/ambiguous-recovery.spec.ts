@@ -78,7 +78,9 @@ test('an ambiguous destination stays visible in Recovery and resumes once the du
   };
   await expect(review).toBeVisible();
   await resume();
-  expect((await app.state()).jobs).toEqual([interrupted]);
+  // The same uncertain journal must require a new, separately reviewed decision.
+  const repeated = (await app.state()).jobs;
+  expect(repeated).toEqual([{ ...interrupted, revision: interrupted.revision + 1 }]);
   expect(await tabs()).toEqual(ambiguousTabs);
 
   await app.page.evaluate((id) => chrome.tabs.remove(id), duplicate);

@@ -1,5 +1,15 @@
 # Testing Snoozer
 
+## Release candidate 0.1.35
+
+Formatting, type checking, the production build and all 261 unit tests passed. All 133 browser tests passed in one run with retries disabled, using disposable profiles in Chrome for Testing 158.0.8127.36.
+
+Two-dashboard tests replace a backup while an editor is open, resolve one recurring wake while an earlier confirmation is open, and change import conflicts or repeat clocks after preview. The tests check which tabs Chrome opened or closed and which occurrence reached history.
+
+Window recovery tests delay the first of two pinned members, restart the worker, and compare every restored tab's order and pin state. A separate case closes a delivered tab while another still has its blank placeholder. The sibling must finish in its original window and the recurring job must record one wake. Capture, navigation and cleanup tests also move tabs between windows or duplicate a placeholder before Snoozer acts.
+
+The dashboard backup regression starts with 129 MiB of synthetic source data, then deletes the snooze so both history and trash retain a copy. It downloads the resulting backup, restores that file through the picker and checks both complete copies in IndexedDB after a worker restart.
+
 ## Release candidate 0.1.34
 
 Formatting, type checking, the production build, all 233 unit tests, and all 109 browser tests passed. Browser verification used disposable Chrome for Testing profiles.

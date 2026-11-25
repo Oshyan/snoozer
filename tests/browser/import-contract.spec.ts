@@ -1,0 +1,111 @@
+import { emptyState, type ImportPreview } from '../../src/core/model';
+import { test, expect, syntheticJob } from './harness';
+
+const future = Date.now() + 7 * 86400000;
+const recurring = {
+  title: 'Monthly reading',
+  url: 'https://example.com/monthly-reading',
+  when: future,
+  sleepStart: future - 86400000,
+  type: 'periodically',
+  period: { type: 'monthly', day: 8, hour: 9 },
+};
+
+test('a settings change requires a new import preview before saving a legacy recurring schedule', async ({
+  app,
+}) => {
+  const page = app.page;
+  await app.command({ type: 'settings', patch: { timezone: 'UTC' } });
+  await page.reload();
+  await page.getByRole('button', { name: 'Import & backups' }).click();
+  await page.getByLabel('Export contents').fill(JSON.stringify([recurring]));
+  await page.getByRole('button', { name: 'Preview import' }).click();
+  await expect(page.getByText(/Monthly reading ·/)).toBeVisible();
+  await app.command({ type: 'settings', patch: { timezone: 'Asia/Tokyo' } });
+  await page.getByRole('button', { name: 'Import paused' }).click();
+  await expect(page.getByText(/schedules or matching records changed/i)).toBeVisible();
+  expect((await app.state()).jobs).toHaveLength(0);
+  await page.getByRole('button', { name: 'Preview import' }).click();
+  await page.getByRole('button', { name: 'Import paused' }).click();
+  await expect
+    .poll(async () => (await app.state()).jobs.map((job) => [job.status, job.recurrence?.timezone]))
+    .toEqual([['paused', 'Asia/Tokyo']]);
+});
+
+test('editing just a monthly job title leaves changed-export overlap detection intact', async ({
+  app,
+}) => {
+  const text = JSON.stringify([recurring]);
+  await app.command({ type: 'import', text });
+  await app.page.reload();
+  await app.page.getByRole('button', { name: 'Edit', exact: true }).click();
+  await app.page.getByLabel('Title', { exact: true }).fill('Renamed series');
+  await app.page.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(async () => (await app.state()).jobs[0].title).toBe('Renamed series');
+  const changed = JSON.stringify([recurring], null, 2);
+  const plan = (await app.command({ type: 'preview-import', text: changed })).data as ImportPreview;
+  expect(plan.conflicts).toHaveLength(1);
+  await expect(app.command({ type: 'import', text: changed, planId: plan.planId })).rejects.toThrow(
+    'overlaps',
+  );
+  expect((await app.state()).jobs).toHaveLength(1);
+});
+
+test('conflict consent cannot widen while the import preview is open', async ({ app }) => {
+  const a = syntheticJob(301, { wakeAt: future }),
+    b = syntheticJob(302, { wakeAt: future });
+  await app.importJobs([a]);
+  const state = emptyState();
+  state.jobs = [a, b];
+  const text = JSON.stringify({ format: 'snoozer', version: 1, state });
+  const preview = async () =>
+    (await app.command({ type: 'preview-import', text })).data as ImportPreview;
+  const approved = await preview();
+  expect(approved.conflicts).toHaveLength(1);
+  await app.importJobs([b]);
+  await expect(
+    app.command({ type: 'import', text, allowDuplicates: true, planId: approved.planId }),
+  ).rejects.toThrow('Preview the import again');
+  expect((await app.state()).jobs).toHaveLength(2);
+  const current = await preview();
+  expect(current.conflicts).toHaveLength(2);
+  await app.stopWorker();
+  await app.command({ type: 'import', text, allowDuplicates: true, planId: current.planId });
+  expect((await app.state()).jobs.map((job) => job.status)).toEqual(Array(4).fill('paused'));
+});
+
+test('older deep source evidence survives native full restore, deletion and a second restore', async ({
+  app,
+}) => {
+  const state = emptyState();
+  let source: unknown = 'original metadata';
+  for (let i = 0; i < 127; i++) source = { prior: source };
+  const job = syntheticJob(303, { wakeAt: future, provenance: source });
+  state.jobs = [job];
+  const result = await app.page.evaluate(
+    async ({ text, id, sourceText }) => {
+      const run = async (command: object) => {
+        const reply = await chrome.runtime.sendMessage(command);
+        if (!reply.ok) throw new Error(reply.error);
+        return reply.data;
+      };
+      await run({ type: 'restore-archive', text });
+      await run({ type: 'delete', ids: [id] });
+      const first = await run({ type: 'export' });
+      await run({ type: 'restore-archive', text: JSON.stringify(first) });
+      const second = await run({ type: 'export' });
+      return {
+        first: JSON.stringify(first.state.trash[0].job.provenance) === sourceText,
+        history: JSON.stringify(second.state.history[0].job.provenance) === sourceText,
+        trash: JSON.stringify(second.state.trash[0].job.provenance) === sourceText,
+        status: second.state.trash[0].job.status,
+      };
+    },
+    {
+      text: JSON.stringify({ format: 'snoozer', version: 1, state }),
+      id: job.id,
+      sourceText: JSON.stringify(source),
+    },
+  );
+  expect(result).toEqual({ first: true, history: true, trash: true, status: 'paused' });
+});

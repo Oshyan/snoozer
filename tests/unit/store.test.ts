@@ -1,3 +1,4 @@
+import { snapshotToken } from '../../src/core/view-command';
 import { beforeEach, describe, it, expect, vi } from 'vitest';
 import { IDBFactory, IDBObjectStore } from 'fake-indexeddb';
 import { Database } from '../../src/platform/store';
@@ -161,7 +162,7 @@ it('rejects a stale backup selection after its indexed snapshot changes', async 
   second.jobs[0].title = 'Second';
   await db.save(second);
   const before = (await db.backups())[0];
-  const token = `${before.at}:${before.state.revision}`;
+  const token = snapshotToken(before);
   const third = structuredClone(second);
   third.revision = 2;
   third.jobs[0].title = 'Third';
@@ -194,4 +195,30 @@ it('round-trips a large collection through complete JSON and local snapshots', a
   await db.save(emptyState(), true);
   const result = await db.restore(0);
   expect(result.jobs).toEqual(restored.jobs);
+});
+
+it('reopens the stored journal after a transient connection error in the same worker', async () => {
+  const state = emptyState();
+  state.jobs = [job()];
+  await new Database().save(state);
+  const worker = new Database();
+  vi.spyOn(indexedDB, 'open').mockImplementationOnce(() => {
+    throw new Error('Temporary connection failure');
+  });
+  await expect(worker.load()).rejects.toThrow('Temporary connection failure');
+  expect((await worker.load()).jobs).toEqual(state.jobs);
+});
+
+it('snapshot selection includes the dataset generation when both clock and revision match', async () => {
+  const db = new Database();
+  const first = { ...emptyState(), generation: 'generation-one' };
+  const second = { ...emptyState(), generation: 'generation-two' };
+  await db.save(first);
+  const entry = { at: 456, state: first };
+  await rawWrite('previous', { ...entry, state: second });
+  await expect(db.restore(0, snapshotToken(entry))).rejects.toThrow(/snapshot list changed/);
+  const restored = await db.restore(0, snapshotToken({ ...entry, state: second }));
+  expect(restored.generation).toBeTruthy();
+  expect(restored.generation).not.toBe(second.generation);
+  expect((await db.load()).generation).toBe(restored.generation);
 });

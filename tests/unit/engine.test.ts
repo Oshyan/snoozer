@@ -1,6 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import { Engine } from '../../src/core/engine';
-import { eligibleUrl, emptyState, type State, type Job, type Member } from '../../src/core/model';
+import {
+  eligibleUrl,
+  emptyState,
+  type ImportPreview,
+  type State,
+  type Job,
+  type Member,
+} from '../../src/core/model';
 import type { Store } from '../../src/platform/store';
 import type { Browser } from '../../src/platform/browser';
 class Memory implements Store {
@@ -186,6 +193,16 @@ describe('durable engine invariants', () => {
     expect(preview.ok && (preview.data as { conflicts: unknown[] }).conflicts).toHaveLength(1);
     expect(
       (await engine.dispatch({ type: 'import', text: changed, allowDuplicates: true })).ok,
+    ).toBe(false);
+    expect(
+      (
+        await engine.dispatch({
+          type: 'import',
+          text: changed,
+          allowDuplicates: true,
+          planId: preview.ok ? (preview.data as ImportPreview).planId : '',
+        })
+      ).ok,
     ).toBe(true);
     await engine.dispatch({ type: 'import', text: changed });
     expect(store.state.jobs).toHaveLength(2);
@@ -951,5 +968,58 @@ describe('bulk manual wake acceptance and replay', () => {
     await new Engine(store, browser, () => now).dispatch(batch);
     expect(browser.opens).toBe(3);
     expect(store.state.jobs[0].wakeAt).toBe(advanced);
+  });
+});
+
+describe('browser intent ownership', () => {
+  it('preserves a moving source and a legacy capture with no recorded window', async () => {
+    for (const windowId of [1, undefined]) {
+      const { store, browser, engine } = setup([job()]);
+      const saved = store.state.jobs[0];
+      const url = saved.members[0].url;
+      const tabId = browser.add(url, windowId === undefined ? 1 : 2);
+      saved.status = 'capturing';
+      saved.capture = {
+        session: browser.sessionId,
+        windowId,
+        sources: [{ id: tabId, url, closed: false }],
+      };
+      expect((await engine.dispatch({ type: 'reconcile' })).ok).toBe(true);
+      expect(store.state.jobs[0].status).toBe('recovery');
+      expect(browser.closed).toEqual([]);
+    }
+  });
+  it('only retires the identified marker and preserves ambiguous older marker copies', async () => {
+    const { store, browser, engine } = setup();
+    const marker = browser.marker('retired:anchor');
+    const original = browser.add(marker);
+    const copy = browser.add(marker, 2);
+    store.state.cleanup = [{ marker, session: browser.sessionId, tabId: original, windowId: 1 }];
+    await engine.dispatch({ type: 'reconcile' });
+    expect(browser.closed).toEqual([original]);
+    const secondCopy = browser.add(marker, 2);
+    store.state.cleanup = [marker];
+    await engine.dispatch({ type: 'reconcile' });
+    expect(browser.items.has(copy) && browser.items.has(secondCopy)).toBe(true);
+    expect(store.state.cleanup).toEqual([]);
+  });
+  it('preserves the full repeat delay even if the displayed preview is older', async () => {
+    const { store, browser, engine } = setup();
+    const previous = { delayMs: 60000 };
+    const tabId = browser.add('https://example.com/repeat');
+    expect(
+      (
+        await engine.dispatch({
+          type: 'repeat-last',
+          scope: 'tab',
+          tabId,
+          windowId: 1,
+          requestId: 'snapshot',
+          displayed: { schedule: previous, wakeAt: now + 12000 },
+        })
+      ).ok,
+    ).toBe(true);
+    expect(store.state.jobs[0].wakeAt).toBe(now + 12000);
+    expect(store.state.lastSnooze).toEqual(previous);
   });
 });

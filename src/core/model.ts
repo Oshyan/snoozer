@@ -1,6 +1,9 @@
 export const MAX_JOBS = 50_000;
 export const IMPORT_FILE_LIMIT = 16 * 1024 * 1024;
-export const ARCHIVE_FILE_LIMIT = 256 * 1024 * 1024;
+// Older unframed files and individual JSON values must fit in a Chrome string.
+export const ARCHIVE_FILE_LIMIT = 500 * 1024 * 1024;
+export const ARCHIVE_LIMIT_MESSAGE =
+  'An older single-document Snoozer backup must fit in 500 MiB of UTF-8 JSON.';
 export type Recurrence = {
   frequency: 'hourly' | 'daily' | 'weekly' | 'monthly' | 'yearly' | 'interval';
   time: string;
@@ -38,6 +41,7 @@ export function restoreMemberToken(marker: string, occurrence: string, member: s
 }
 export type Progress = {
   memberId: string;
+  preparingSince?: number;
   phase: 'pending' | 'creating' | 'created' | 'navigating' | 'loading' | 'done';
   tabId?: number;
   marker: string;
@@ -72,9 +76,14 @@ export type Job = {
   startupSession?: string;
   bounds?: { left: number; top: number; width: number; height: number };
   occurrence?: Occurrence;
-  capture?: { session: string; sources: { id: number; url: string; closed: boolean }[] };
+  capture?: {
+    session: string;
+    windowId?: number;
+    sources: { id: number; url: string; closed: boolean }[];
+  };
   error?: string;
   provenance?: unknown;
+  restoreJournals?: unknown[];
 };
 export type HistoryEntry = { id: string; at: number; action: 'woke' | 'deleted'; job: Job };
 export const popupPresets = [
@@ -151,9 +160,13 @@ export type LastSchedule = {
 };
 // Strings are the original destination-anchor cleanup records. Member entries
 // identify individual placeholders retired before any navigation was requested.
-export type CleanupEntry = string | { occurrenceId: string; memberId: string };
+export type CleanupEntry =
+  | string
+  | { occurrenceId: string; memberId: string }
+  | { marker: string; session: string; windowId?: number; tabId?: number };
 export type State = {
   schema: 1;
+  generation?: string;
   revision: number;
   jobs: Job[];
   history: HistoryEntry[];
@@ -208,6 +221,19 @@ export const emptyState = (): State => ({
 export function matchesDestination(actual: string | undefined, saved: string): boolean {
   return actual !== undefined && (actual === saved || actual === new URL(saved).href);
 }
+// Chrome exposes pending navigation separately from the last committed address.
+export function matchesSource(
+  tab: Pick<chrome.tabs.Tab, 'url' | 'pendingUrl' | 'windowId' | 'incognito'>,
+  windowId: number,
+  url: string,
+): boolean {
+  return (
+    !tab.incognito &&
+    tab.windowId === windowId &&
+    tab.url === url &&
+    (!tab.pendingUrl || tab.pendingUrl === url)
+  );
+}
 export const eligibleUrl = (url: string): boolean => {
   try {
     const parsed = new URL(url);
@@ -227,6 +253,7 @@ export type CaptureRequest = {
   scope: 'tab' | 'selected' | 'window';
   windowId: number;
   tabId?: number;
+  expectedUrl?: string;
   bundle?: boolean;
   wakeAt: number;
   recurrence?: Recurrence;
@@ -236,16 +263,24 @@ export type CaptureRequest = {
   preset?: string;
   customSchedule?: CustomSchedule;
 };
-export type Command =
+export type Command = { reviewed?: ReviewedView } & CommandBody;
+export type ReviewedView = {
+  generation: string | null;
+  revision?: number;
+  jobs?: [string, string][];
+};
+type CommandBody =
   | { type: 'state' }
   | { type: 'schedule-link'; url: string; title?: string; wakeAt: number; requestId: string }
   | { type: 'capture'; request: CaptureRequest }
   | {
       type: 'repeat-last';
+      displayed?: { schedule: LastSchedule; wakeAt: number };
       scope: CaptureRequest['scope'];
       bundle?: boolean;
       windowId: number;
       tabId?: number;
+      expectedUrl?: string;
       requestId: string;
     }
   | { type: 'wake'; ids: string[]; consume?: boolean; expectedWakeAt?: number; requestId?: string }
@@ -274,21 +309,25 @@ export type Command =
     }
   | { type: 'export' }
   | { type: 'preview-import'; text: string }
-  | { type: 'import'; text: string; allowDuplicates?: boolean }
+  | { type: 'import'; text: string; planId?: string; allowDuplicates?: boolean }
   | { type: 'activate'; ids: string[] }
   | { type: 'recover'; id: string; action: 'resume' | 'complete' | 'retry' }
   | { type: 'reconcile'; browserStarted?: boolean }
   | { type: 'backups' }
   | { type: 'restore-backup'; index: number; token?: string }
   | { type: 'restore-archive'; text: string }
-  | { type: 'restore-archive-file'; token: string };
-export type Response = { ok: true; state?: State; data?: unknown } | { ok: false; error: string };
+  | { type: 'restore-archive'; archiveState: unknown }
+  | { type: 'restore-archive-file'; token: string; streamed?: boolean };
+export type Response =
+  | { ok: true; state?: State; data?: unknown; warning?: string }
+  | { ok: false; error: string; staleView?: true };
 export type ImportConflict = {
   incomingId: string;
   existingId: string;
   title: string;
 };
 export type ImportPreview = {
+  planId?: string;
   batchId: string;
   format: string;
   jobs: Job[];

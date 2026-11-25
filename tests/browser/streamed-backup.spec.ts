@@ -1,0 +1,36 @@
+import { expect, test } from './harness';
+import { archiveParts } from '../../src/core/archive-stream';
+import { emptyState } from '../../src/core/model';
+
+test('a streamed complete backup restores atomically through the dashboard file picker', async ({
+  app,
+}) => {
+  const original = await app.captureWindow(['https://example.com/preserve']);
+  const archive = emptyState();
+  archive.settings.morning = '10:15';
+  archive.quarantine = [
+    { source: 'Example', reason: 'Preserved evidence', raw: 'Example 💤'.repeat(9000) },
+  ];
+  const text = [...archiveParts(archive, { partSize: 83 })].join('');
+  await app.page.getByRole('button', { name: 'Import & backups' }).click();
+  await app.page.getByText('Restore a complete Snoozer backup', { exact: true }).click();
+  const form = app.page
+    .locator('form')
+    .filter({ has: app.page.getByLabel('Snoozer archive', { exact: true }) });
+  const choose = async (contents: string) => {
+    await form.getByLabel('Snoozer archive', { exact: true }).setInputFiles({
+      name: 'example.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(contents),
+    });
+    await form.getByRole('checkbox').check();
+    await form.getByRole('button', { name: 'Restore archive paused' }).click();
+  };
+  await choose(text.slice(0, -3));
+  await expect(app.page.getByRole('status')).toContainText(/Incomplete|JSON/);
+  expect((await app.state()).jobs[0].id).toBe(original.id);
+  await choose(text);
+  await expect.poll(async () => (await app.state()).settings.morning).toBe('10:15');
+  expect((await app.state()).quarantine).toEqual(archive.quarantine);
+  expect((await app.state()).jobs).toHaveLength(0);
+});
