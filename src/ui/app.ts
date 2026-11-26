@@ -1,4 +1,5 @@
 import { beforeDraftAction, formChanged, trackDraft, hasDraft, installDraftGuard } from './drafts';
+import { readExportText } from '../core/archive';
 import { archiveHeader } from '../core/archive-stream';
 import { archivePort, recoveryPort, saveArchiveFile } from '../platform/archive-port';
 import { datasetGeneration, jobVersion, reviewedView } from '../core/view-command';
@@ -634,13 +635,18 @@ function scheduleForm(
         startupRecurring: trigger.value === 'startup-recurring',
       };
     const recurrence = readRule();
+    const sameCalendarDeadline =
+      initial &&
+      !initial.wakeOnStartup &&
+      wallTime() === originalWhen &&
+      zone.value === originalZone;
     let wakeAt: number;
     if (recurrence && !initial) {
       const next = nextOccurrence(recurrence, now, state.settings);
       if (next === null)
         throw new Error('This recurrence has no future occurrence. Adjust its days or last date.');
       wakeAt = next;
-    } else if (initial && wallTime() === originalWhen && zone.value === originalZone) {
+    } else if (sameCalendarDeadline) {
       wakeAt = initial.wakeAt;
     } else {
       if (!date.value || !clock.value) throw new Error('Choose a wake date and time.');
@@ -649,7 +655,7 @@ function scheduleForm(
       wakeAt = chosenWake(wallTime(), zone.value, now);
     }
     const explicit = !recurrence || initial;
-    const changed = !initial || wallTime() !== originalWhen || zone.value !== originalZone;
+    const changed = !sameCalendarDeadline;
     if (initial) validateEditedDeadline(initial, recurrence, wakeAt, state.settings, changed);
     return {
       wakeAt,
@@ -1687,6 +1693,8 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
       heading.append(kind);
     }
     if (job.status !== 'scheduled') heading.append(node('span', job.status, `tag ${job.status}`));
+    if (job.status === 'paused' && job.pausedInSnoozz)
+      heading.append(node('span', 'Paused in Snoozz', 'tag'));
     const wake = node('span', wakeLabel(job), 'wake-time');
     if ((job.recurrence?.timezone ?? state.settings.timezone) === 'local')
       wake.title = 'Follows this device’s local time zone';
@@ -2483,11 +2491,16 @@ function renderHistoryResults(content: HTMLElement, results: HTMLElement, view: 
   results.append(list);
 }
 
+function exportFilePicker(): HTMLInputElement {
+  const file = input('file');
+  file.accept = '.json,.txt';
+  return file;
+}
+
 function archiveFileForm(view: State | undefined): HTMLFormElement {
   const { send } = viewCommands(view);
   const archiveForm = node('form', '', 'editor');
-  const file = input('file');
-  file.accept = '.json,application/json';
+  const file = exportFilePicker();
   file.required = true;
   const ack = checkbox(
     'I exported the recovery data and want to replace it from this Snoozer archive.',
@@ -2710,8 +2723,7 @@ function renderImportForm(content: HTMLElement, view: State) {
   const { send } = viewCommands(view);
   const form = node('form', '', 'editor');
   form.append(node('h2', 'Import snoozes'));
-  const file = input('file');
-  file.accept = '.json,application/json';
+  const file = exportFilePicker();
   const text = node('textarea');
   text.placeholder = 'Or paste an exported JSON file here';
   text.spellcheck = false;
@@ -2770,7 +2782,7 @@ function renderImportForm(content: HTMLElement, view: State) {
         );
       readingFile = true;
       try {
-        const contents = await chosen.text();
+        const contents = await readExportText(chosen);
         if (version === draftVersion) text.value = contents;
       } finally {
         if (version === draftVersion) readingFile = false;
@@ -2821,7 +2833,7 @@ function renderImportForm(content: HTMLElement, view: State) {
       previewArea.replaceChildren(
         node(
           'h3',
-          `${data.jobs.length} snoozes · ${data.quarantine.length} ${data.quarantine.length === 1 ? 'record' : 'records'} preserved for review`,
+          `${data.jobs.length} ${data.jobs.length === 1 ? 'snooze' : 'snoozes'} · ${data.quarantine.length} ${data.quarantine.length === 1 ? 'record' : 'records'} preserved for review`,
         ),
         node('p', `Detected format: ${data.format}`, 'hint'),
       );
@@ -2853,6 +2865,8 @@ function renderImportForm(content: HTMLElement, view: State) {
       }
       const list = node('ul', '', 'preview-list import-schedule-preview');
       const previewCount = node('p', '', 'hint');
+      const previewTitle = (job: Job) =>
+        (job.title || 'Untitled snooze') + (job.pausedInSnoozz ? ' · Paused in Snoozz' : '');
       redrawPreview = (): void => {
         const groups = groupImported.input.checked
           ? groupMatchingSchedules(data.jobs)
@@ -2878,7 +2892,7 @@ function renderImportForm(content: HTMLElement, view: State) {
               titles.replaceChildren(
                 ...jobs
                   .slice(0, titleLimit)
-                  .map((memberJob) => node('li', memberJob.title || 'Untitled snooze')),
+                  .map((memberJob) => node('li', previewTitle(memberJob))),
               );
               if (jobs.length > titleLimit) {
                 const more = node('li');
@@ -2901,7 +2915,7 @@ function renderImportForm(content: HTMLElement, view: State) {
             details.append(titles);
             item.append(details);
           } else {
-            item.textContent = `${job.title} · ${job.members.length} ${job.members.length === 1 ? 'tab' : 'tabs'}${job.kind === 'window' ? ' · window' : ''} · ${schedule}`;
+            item.textContent = `${previewTitle(job)} · ${job.members.length} ${job.members.length === 1 ? 'tab' : 'tabs'}${job.kind === 'window' ? ' · window' : ''} · ${schedule}`;
           }
           list.append(item);
         }

@@ -377,3 +377,51 @@ test('a complete restore displays matching paused schedules together before acti
     ['paused', undefined],
   ]);
 });
+
+test('both file pickers advertise JSON and TXT; malformed files invalidate the previous preview', async ({
+  app,
+}) => {
+  const page = app.page;
+  await page.getByRole('button', { name: 'Import & backups' }).click();
+  for (const label of ['Choose an export', 'Snoozer archive']) {
+    await expect(page.getByLabel(label, { exact: true })).toHaveAttribute('accept', '.json,.txt');
+  }
+  const file = page.getByLabel('Choose an export');
+  const preview = page.getByRole('button', { name: 'Preview import' });
+  const commit = page.getByRole('button', { name: 'Import paused' });
+  const row = {
+    title: 'Example reminder',
+    url: 'https://example.com/reading',
+    timeCreated: future - 86400000,
+    wakeUpTime: future,
+  };
+  await file.setInputFiles({
+    name: 'snoozes.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from(JSON.stringify([row])),
+  });
+  await preview.click();
+  await expect(commit).toBeVisible();
+  const invalidBytes = Buffer.concat([
+    Buffer.from('[{"title":"'),
+    Buffer.from([255]),
+    Buffer.from('"}]'),
+  ]);
+  await file.setInputFiles({
+    name: 'invalid.json',
+    mimeType: 'application/json',
+    buffer: invalidBytes,
+  });
+  await expect(page.getByRole('status')).toContainText('UTF-8');
+  await expect(commit).toHaveCount(0);
+  await expect(page.getByLabel('Export contents')).toBeEmpty();
+  await file.setInputFiles({
+    name: 'notes.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('Ordinary text'),
+  });
+  await preview.click();
+  await expect(page.getByRole('status')).toContainText('not valid JSON');
+  await expect(commit).toHaveCount(0);
+  expect((await app.state()).jobs).toHaveLength(0);
+});

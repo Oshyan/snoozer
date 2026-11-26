@@ -1,3 +1,4 @@
+import { record } from '../core/validation';
 import type { Command, ImportPreview, Job, Response, State } from '../core/model';
 
 export const commandPort = 'snoozer-command';
@@ -8,7 +9,14 @@ const partLength = 1024 * 1024;
 
 // Archive evidence stays in the worker. Only Export everything requests the full payload.
 function displayJob(job: Job): Job {
-  const { provenance, restoreJournals, ...display } = job;
+  const { provenance, restoreJournals, pausedInSnoozz, ...display } = job;
+  if (
+    record(provenance) &&
+    provenance.source === 'snoozz' &&
+    record(provenance.raw) &&
+    provenance.raw.paused === true
+  )
+    return { ...display, pausedInSnoozz: true };
   return display;
 }
 function displayQuarantine(records: State['quarantine']): State['quarantine'] {

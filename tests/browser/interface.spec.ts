@@ -187,7 +187,7 @@ test('changed export overlap requires explicit additional-copy confirmation and 
     await expect(app.page.getByLabel('Export contents')).toHaveValue(contents);
     await app.page.getByRole('button', { name: 'Preview import', exact: true }).click();
     await expect(
-      app.page.getByRole('heading', { name: '1 snoozes · 0 records preserved for review' }),
+      app.page.getByRole('heading', { name: '1 snooze · 0 records preserved for review' }),
     ).toBeVisible();
   };
   await upload('sample-export.json', original);

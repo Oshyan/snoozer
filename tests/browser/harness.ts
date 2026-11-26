@@ -6,7 +6,7 @@ import {
   type Page,
   type Worker,
 } from '@playwright/test';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { Command, Job, Response, State } from '../../src/core/model';
@@ -114,7 +114,10 @@ export class ExtensionHarness {
       link.download = 'saved-fixture.json';
       link.click();
     });
-    return (await (await download).path())!;
+    const saved = await download;
+    const path = join(this.profile, saved.suggestedFilename());
+    await saved.saveAs(path);
+    return path;
   }
 
   async worker(): Promise<Worker> {
@@ -276,6 +279,16 @@ export const test = base.extend<{
   installedProfile: [false, { option: true }],
   app: async ({ desktop, observeHistory, installedProfile }, use, testInfo) => {
     const profile = await mkdtemp(join(tmpdir(), 'snoozer-browser-test-'));
+    if (process.env.SNOOZER_NATIVE_PICKER === '1') {
+      // Give the OS dialog a predictable starting folder. The test still selects a visible row.
+      const folder = join(profile, 'picker-fixtures');
+      await mkdir(folder);
+      await mkdir(join(profile, 'Default'));
+      await writeFile(
+        join(profile, 'Default', 'Preferences'),
+        JSON.stringify({ selectfile: { last_directory: folder } }),
+      );
+    }
     const app = new ExtensionHarness(profile, desktop, observeHistory, installedProfile);
     try {
       await app.launch();

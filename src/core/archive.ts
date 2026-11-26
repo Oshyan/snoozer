@@ -2,6 +2,15 @@ import { ARCHIVE_FILE_LIMIT } from './model';
 import { record } from './validation';
 export const MAX_METADATA_DEPTH = 256;
 
+export async function readExportText(file: Blob): Promise<string> {
+  const bytes = await file.arrayBuffer();
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error('This export is not valid UTF-8 text.');
+  }
+}
+
 // Bound bytes for legacy files and individual streamed fields. Most JSON is small
 // enough to fit even at three UTF-8 bytes per UTF-16 code unit.
 export function fitsArchive(text: string, limit = ARCHIVE_FILE_LIMIT): boolean {

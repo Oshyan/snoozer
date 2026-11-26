@@ -65,3 +65,31 @@ test('an additive copy retains the exact cutoff enforced on its exported series'
   expect((await app.state()).jobs[0].status).toBe('paused');
   expect(await app.page.evaluate(() => chrome.alarms.get('due'))).toBeUndefined();
 });
+
+test('switching a startup snooze to a date validates the displayed deadline immediately', async ({
+  app,
+}) => {
+  const [job] = await app.importJobs([
+    syntheticJob(3, { wakeAt: Date.now() - 86400000, wakeOnStartup: true }),
+  ]);
+  const page = app.page;
+  await page.reload();
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
+  const trigger = page.getByLabel('Wake trigger');
+  const save = page.getByRole('button', { name: 'Save changes' });
+  await trigger.selectOption('calendar');
+  await expect(page.locator('.date-preview.error')).toContainText(/future/i);
+  await expect(save).toBeDisabled();
+  await trigger.selectOption('startup');
+  await expect(save).toBeEnabled();
+  await trigger.selectOption('calendar');
+  await page
+    .getByLabel('Wake date', { exact: true })
+    .fill(new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10));
+  await expect(page.locator('.date-preview.error')).toHaveCount(0);
+  await save.click();
+  await expect
+    .poll(async () => (await app.state()).jobs.find((j) => j.id === job.id)?.wakeOnStartup ?? false)
+    .toBe(false);
+  expect((await app.state()).jobs[0].wakeAt).toBeGreaterThan(Date.now());
+});

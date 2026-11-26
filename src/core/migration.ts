@@ -33,15 +33,17 @@ const number = (v: unknown): number => {
 };
 const text = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
 function safeShape(root: unknown): void {
-  const pending: { value: unknown; depth: number }[] = [{ value: root, depth: 0 }];
   let nodes = 0;
-  while (pending.length) {
-    const { value, depth } = pending.pop()!;
+  function visit(value: unknown, depth: number) {
     if (++nodes > 200000 || depth > 32)
       throw new Error('Import is too deeply nested or too large.');
-    if (value && typeof value === 'object')
-      for (const child of Object.values(value)) pending.push({ value: child, depth: depth + 1 });
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item, depth + 1);
+    } else if (value && typeof value === 'object')
+      for (const key in value)
+        if (Object.hasOwn(value, key)) visit((value as Record<string, unknown>)[key], depth + 1);
   }
+  visit(root, 0);
 }
 function timeFromDecimal(v: unknown): string {
   if (
@@ -244,12 +246,17 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
       reason:
         'Original schedule index retained for comparison; item timestamps determine imported wake times.',
     });
-  } else if (record(root) && Object.keys(root).some((k) => /^\d+$/.test(k))) {
+  } else if (
+    record(root) &&
+    Object.entries(root).some(([k, v]) => /^\d+$/.test(k) && Array.isArray(v))
+  ) {
     result.format = 'Snooooze V1';
     for (const [key, value] of Object.entries(root)) {
-      if (/^\d+$/.test(key) && Array.isArray(value))
-        sources.push(...value.map((raw) => ({ raw, format: 'snooooze', timestamp: Number(key) })));
-      else if (key !== 'tabCount')
+      if (/^\d+$/.test(key) && Array.isArray(value)) {
+        if (sources.length + value.length > 50000)
+          throw new Error('Import contains too many records.');
+        for (const raw of value) sources.push({ raw, format: 'snooooze', timestamp: Number(key) });
+      } else if (key !== 'tabCount')
         result.quarantine.push({
           source: key,
           raw: value,
@@ -270,6 +277,8 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
               : 'unknown',
     }));
     const formats = [...new Set(sources.map((s) => s.format))];
+    if (formats.length === 1 && formats[0] === 'unknown' && Array.isArray(root))
+      throw new Error('Unrecognized export format. No records were imported.');
     if (formats.includes('continued'))
       result.warnings.push(
         'This export does not identify which tabs were snoozed together. Each tab keeps its schedule, but original windows cannot be reconstructed.',

@@ -95,6 +95,8 @@ export type Job = {
   };
   error?: string;
   provenance?: unknown;
+  // Dashboard projection of the original export. Never used for scheduling.
+  pausedInSnoozz?: boolean;
   restoreJournals?: unknown[];
 };
 // A queued wake has no Chrome effects. A fully delivered wake needs only its final journal write.

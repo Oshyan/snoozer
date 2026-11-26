@@ -8,6 +8,12 @@ Prioritize wrong-target actions, lost schedules, silent missed wakes and failure
 
 Prefer a test that exercises one decision across entry points or event orderings. Keep separate browser cases when they prove different external effects, such as an alarm firing, a worker stopping, or a change to a real tab. Remove examples whose guarantees another test already covers.
 
+## File import qualification
+
+Exercise file compatibility from the source tool’s Export button through the operating system’s Open dialog, the import preview and the saved schedules. Use invented snoozes in disposable profiles. Pasting JSON and assigning files directly are useful for parser and fault tests. Both bypass the file filter.
+
+On a macOS desktop, set `SNOOZER_BROWSER_EXECUTABLE` to Chrome for Testing and run `SNOOZER_NATIVE_PICKER=1 SNOOZER_HEADED=1 npm run test:browser -- native-import-picker` after building. The test uses macOS Accessibility and the Open panel’s list view. The disposable profile starts the panel in a folder of invented fixtures and the test selects visible file rows there. It checks the default filter, malformed contents, source pause labels, partial import after review and the separate complete-backup form. To check an actual Snoozz export, supply its path in `SNOOZER_EXAMPLE_EXPORT`. The expected fixture contains two matching daily reminders titled “Example active” and “Example paused”, with only the latter paused at the source.
+
 ## Comparing release candidates
 
 Run the same changed-workflow tests against the last published or qualified build and the candidate in separate disposable profiles. Use the same fixtures and expectations for both. Record newly passing cases, passing controls, and any regressions separately. After the full suite, have an independent reviewer exercise related workflows outside the original reproductions.

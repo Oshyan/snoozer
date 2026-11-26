@@ -1,3 +1,4 @@
+import { readExportText } from './core/archive';
 import { readStreamedArchive, archiveParts, recoveryParts } from './core/archive-stream';
 import { archivePort, recoveryPort, serveArchive } from './platform/archive-port';
 import { commandPort, serveCommand } from './platform/command-port';
@@ -94,7 +95,7 @@ async function dispatchMessage(command: Command): Promise<Response> {
     } else {
       const blob = await response.blob();
       if (blob.size > ARCHIVE_FILE_LIMIT) throw new Error(ARCHIVE_LIMIT_MESSAGE);
-      source = { text: await blob.text() };
+      source = { text: await readExportText(blob) };
     }
     const result = await engine.dispatch({
       type: 'restore-archive',

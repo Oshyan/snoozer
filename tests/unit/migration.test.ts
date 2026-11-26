@@ -505,3 +505,12 @@ it('repeated full restore keeps source metadata and journal depth stable', async
   ]);
   expect({ ...parseNativeRestore(file(next)), generation: next.generation }).toEqual(next);
 });
+
+it('rejects unrelated JSON before offering an import', async () => {
+  for (const contents of [[{ unrelated: true }], { '123': 'not a list' }])
+    await expect(parse(contents)).rejects.toThrow('Unrecognized export format');
+});
+
+it('limits large timestamp buckets before expanding their rows', async () => {
+  await expect(parse({ '123': Array(50001).fill(null) })).rejects.toThrow('too many records');
+});
