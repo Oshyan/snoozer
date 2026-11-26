@@ -81,6 +81,25 @@ button.primary,
   color: var(--accent-ink);
   border-color: var(--accent);
 }
+.button[data-recovery-link] {
+  justify-self: start;
+  background: light-dark(#984500, #ffc078);
+  border-color: transparent;
+  color: light-dark(white, #36200a);
+}
+.button[data-recovery-link]:hover {
+  background: light-dark(#783600, #ffd29f);
+}
+.recovery-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 1.15em;
+  height: 1.15em;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+  font-weight: 800;
+  line-height: 1;
+}
 button.danger {
   color: var(--danger);
 }

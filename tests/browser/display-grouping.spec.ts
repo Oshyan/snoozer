@@ -52,6 +52,8 @@ test('display grouping preserves independent jobs, schedules and wake destinatio
   expect((await app.state()).jobs).toEqual(before);
   await app.page.locator('.schedule-group').first().locator('summary').click();
   await expect(app.page.locator('.schedule-group').first().locator('.job')).toHaveCount(2);
+  const members = app.page.locator(`[data-job-id="${window.id}"] .member-details`);
+  await members.locator('summary').click();
   await app.command({ type: 'settings', patch: { theme: 'dark' } });
   await expect
     .poll(async () => app.page.evaluate(() => document.documentElement.style.colorScheme))
@@ -61,6 +63,11 @@ test('display grouping preserves independent jobs, schedules and wake destinatio
     '',
   );
   await expect(app.page.locator('.schedule-group').first().locator('.job')).toHaveCount(2);
+  await expect(members.locator('ol a')).toHaveCount(2);
+  await expect(members.locator('ol')).toBeVisible();
+  await members.locator('summary').click();
+  await app.page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect(members).not.toHaveAttribute('open', '');
   await app.page.reload();
   await expect(option).toBeChecked();
   const firstGroup = app.page.locator('.schedule-group').first();

@@ -292,6 +292,7 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
   } else throw new Error('Unrecognized export format. No records were imported.');
   if (sources.length > 50000) throw new Error('Import contains too many records.');
   const grouped = new Map<string, { job: Job; entries: Map<number, GroupEntry> }>();
+  let convertedSelections = 0;
   for (let index = 0; index < sources.length; index++) {
     const source = sources[index];
     const raw = source.raw;
@@ -406,6 +407,14 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
       }
       validateJob(job);
       result.jobs.push(job);
+      if (
+        source.format === 'snoozz' &&
+        Array.isArray(raw.tabs) &&
+        raw.selection &&
+        !raw.newWindow &&
+        !raw.incognito
+      )
+        convertedSelections++;
     } catch (error) {
       if (error instanceof ImportLimitError) throw error;
       result.quarantine.push({
@@ -415,6 +424,10 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
       });
     }
   }
+  if (convertedSelections)
+    result.warnings.push(
+      `${convertedSelections === 1 ? '1 Snoozz tab selection was' : convertedSelections + ' Snoozz tab selections were'} set to wake in an existing window. In Snoozer, the tabs in each selection will wake together in a new window.`,
+    );
   // Assemble each bounded group once, retaining ordered raw provenance.
   for (const { job, entries } of grouped.values()) {
     const ordered = [...entries.values()].sort((a, b) => a.index - b.index);

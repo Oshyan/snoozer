@@ -298,9 +298,10 @@ for (const desktop of ['wide', 'narrow'] as const) {
       await app.page.evaluate(() => {
         const doc = chrome.extension.getViews({ type: 'popup' })[0].document;
         const dates = doc.querySelectorAll<HTMLButtonElement>('.month-grid button:not(:disabled)');
-        const tomorrow = dates[1];
-        tomorrow.scrollIntoView({ block: 'nearest' });
-        tomorrow.click();
+        // Pick a date different from the prefilled tomorrow to create an unsaved edit.
+        const dayAfterTomorrow = dates[2];
+        dayAfterTomorrow.scrollIntoView({ block: 'nearest' });
+        dayAfterTomorrow.click();
       });
       const geometry = () =>
         app.page.evaluate(() => {
@@ -362,7 +363,7 @@ for (const desktop of ['wide', 'narrow'] as const) {
         if (doc.querySelector('#popup-schedule'))
           throw new Error('The discarded schedule is still open');
         const dates = doc.querySelectorAll<HTMLButtonElement>('.month-grid button:not(:disabled)');
-        dates[1].click();
+        dates[2].click();
       });
       await expect
         .poll(geometry)

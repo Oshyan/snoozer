@@ -107,17 +107,16 @@ const selected = new Map<string, string>();
 const selectedVersion = (snapshot: State, job: Job): string =>
   JSON.stringify([datasetGeneration(snapshot), jobVersion(job)]);
 // View state survives background refreshes, without becoming part of saved jobs.
-const expandedGroups = new Set<string>();
 const expandedLimits = new Map<string, number>();
 const scheduleGroupKey = (jobs: readonly Job[]): string =>
-  JSON.stringify(jobs.map((job) => job.id));
-function rememberOpenScheduleGroups(): void {
-  for (const details of root.querySelectorAll<HTMLDetailsElement>('.schedule-group-details')) {
-    const key = details.dataset.groupKey;
-    if (!key) continue;
-    if (details.open) expandedGroups.add(key);
-    else expandedGroups.delete(key);
-  }
+  JSON.stringify([state.generation, 'group', ...jobs.map((job) => job.id)]);
+function openRowKeys(): Set<string> {
+  return new Set(
+    Array.from(
+      root.querySelectorAll<HTMLDetailsElement>('details[open][data-row-key]'),
+      (details) => details.dataset.rowKey!,
+    ),
+  );
 }
 const pendingWakeRequests = new Map<string, string>();
 const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -258,7 +257,6 @@ async function send(
       lastImportedText = '';
       historyPage = 0;
       selected.clear();
-      expandedGroups.clear();
       expandedLimits.clear();
       pendingWakeRequests.clear();
     } else if (selected.size) {
@@ -525,7 +523,7 @@ function scheduleForm(
     'date',
     rule?.anchorDate ?? Temporal.Now.plainDateISO(resolveTimezone(zone.value)).toString(),
   );
-  const start = input('date', rule?.startDate ?? '');
+  const start = input('date', rule?.startDate ?? (initial || template ? '' : date.value));
   const firstDate = label('Start on or after', start);
   const until = input('date', rule?.until ?? '');
   const importedCutoff = rule?.untilInstant;
@@ -882,7 +880,7 @@ function updateRecoveryLink() {
   if (!link) return;
   const count = state.jobs.filter(needsRecovery).length;
   link.hidden = !count;
-  link.textContent = 'Review interrupted snoozes (' + count + ')';
+  link.querySelector('span:last-child')!.textContent = 'Review interrupted snoozes (' + count + ')';
 }
 async function renderPopup(): Promise<void> {
   const { send } = viewCommands(state);
@@ -935,6 +933,9 @@ async function renderPopup(): Promise<void> {
   const actions = group('popup-links', keyToggle, settingsLink, manage);
   main.append(group('header', node('h1', 'Snoozer', 'wordmark'), actions), keyPanel);
   const recoveryLink = node('a', '', 'button small');
+  const alertIcon = node('span', '!', 'recovery-icon');
+  alertIcon.setAttribute('aria-hidden', 'true');
+  recoveryLink.append(alertIcon, node('span'));
   recoveryLink.dataset.recoveryLink = '';
   recoveryLink.href = chrome.runtime.getURL('dashboard.html#recovery');
   recoveryLink.target = '_blank';
@@ -1438,7 +1439,6 @@ function showSection(next: string): void {
 
 function renderDashboard(): void {
   refreshList = undefined;
-  rememberOpenScheduleGroups();
   const page = node('main', '', 'page');
   const version = chrome.runtime.getManifest().version;
   page.append(
@@ -1498,8 +1498,10 @@ function savedAddress(url: string): HTMLElement {
   return link;
 }
 
-function memberList(job: Job): HTMLDetailsElement {
+function memberList(job: Job, key: string, openKeys: Set<string>): HTMLDetailsElement {
   const details = node('details', '', 'member-details');
+  details.dataset.rowKey = key;
+  details.open = openKeys.has(key);
   details.append(
     node(
       'summary',
@@ -1650,7 +1652,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
       ),
     );
   };
-  const jobRow = (job: Job, snapshot: State): HTMLElement => {
+  const jobRow = (job: Job, snapshot: State, openKeys: Set<string>): HTMLElement => {
     const { mutate } = viewCommands(snapshot);
     const row = node('article', '', 'job');
     row.dataset.jobId = job.id;
@@ -1697,7 +1699,8 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
       if (member.group) meta.append(node('span', `Group: ${member.group.title || 'Unnamed'}`));
     }
     const body = group('job-body', heading, meta);
-    if (job.members.length > 1) body.append(memberList(job));
+    if (job.members.length > 1)
+      body.append(memberList(job, JSON.stringify([snapshot.generation, 'job', job.id]), openKeys));
     const error = scheduleError(job);
     if (error) body.append(node('p', error, 'notice'));
     const actions = group('row job-actions');
@@ -1750,7 +1753,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     row.append(body, actions);
     return row;
   };
-  const scheduleGroup = (jobs: Job[], snapshot: State): HTMLElement => {
+  const scheduleGroup = (jobs: Job[], snapshot: State, openKeys: Set<string>): HTMLElement => {
     const first = jobs[0];
     const key = scheduleGroupKey(jobs);
     const row = node('article', '', 'schedule-group');
@@ -1768,7 +1771,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
       draw();
     });
     const details = node('details', '', 'schedule-group-details');
-    details.dataset.groupKey = key;
+    details.dataset.rowKey = key;
     const summary = node('summary');
     summary.setAttribute('aria-label', `${jobs.length} tabs with matching schedules`);
     const heading = node('span', `${jobs.length} tabs`, 'job-title group-title');
@@ -1789,7 +1792,9 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     details.append(summary, children);
     const renderChildren = (): void => {
       const limit = expandedLimits.get(key) ?? 100;
-      children.replaceChildren(...jobs.slice(0, limit).map((job) => jobRow(job, snapshot)));
+      children.replaceChildren(
+        ...jobs.slice(0, limit).map((job) => jobRow(job, snapshot, openKeys)),
+      );
       if (jobs.length > limit)
         children.append(
           button(
@@ -1805,23 +1810,19 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     const populate = (): void => {
       if (!children.childElementCount) renderChildren();
     };
-    details.open = expandedGroups.has(key);
+    details.open = openKeys.has(key);
     if (details.open) populate();
     details.addEventListener('toggle', () => {
       if (!details.isConnected) return;
-      if (details.open) {
-        expandedGroups.add(key);
-        populate();
-      } else expandedGroups.delete(key);
+      if (details.open) populate();
     });
     row.append(check, details);
     return row;
   };
   const draw = (): void => {
-    rememberOpenScheduleGroups();
+    const openKeys = openRowKeys();
     const groups = displayGroups();
     const currentKeys = new Set(groups.filter((jobs) => jobs.length > 1).map(scheduleGroupKey));
-    for (const key of expandedGroups) if (!currentKeys.has(key)) expandedGroups.delete(key);
     for (const key of expandedLimits.keys()) if (!currentKeys.has(key)) expandedLimits.delete(key);
     // Show the new result even when a previous search, group or page hid it.
     if (revealScheduledId && !recovery) {
@@ -1833,7 +1834,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
         const members = groups[groupIndex];
         if (members.length > 1) {
           const key = scheduleGroupKey(members);
-          expandedGroups.add(key);
+          openKeys.add(key);
           expandedLimits.set(
             key,
             Math.max(
@@ -1878,8 +1879,8 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     }
     const fragment = document.createDocumentFragment();
     for (const jobs of groups.slice(0, listView.limit)) {
-      if (jobs.length === 1) fragment.append(jobRow(jobs[0], snapshot));
-      else fragment.append(scheduleGroup(jobs, snapshot));
+      if (jobs.length === 1) fragment.append(jobRow(jobs[0], snapshot, openKeys));
+      else fragment.append(scheduleGroup(jobs, snapshot, openKeys));
     }
     list.append(fragment);
     if (groups.length > listView.limit)
@@ -2349,6 +2350,7 @@ function renderHistory(content: HTMLElement): void {
 
 function renderHistoryResults(content: HTMLElement, results: HTMLElement, view: State) {
   const { send } = viewCommands(view);
+  const openKeys = openRowKeys();
   results.replaceChildren();
   const list = node('div', '', 'list');
   const pageSize = 100;
@@ -2367,7 +2369,7 @@ function renderHistoryResults(content: HTMLElement, results: HTMLElement, view: 
           `${entry.action === 'woke' ? 'Opened' : 'Deleted'} ${formatTime(entry.at)}`,
           'job-meta',
         ),
-        memberList(entry.job),
+        memberList(entry.job, JSON.stringify([view.generation, 'history', entry.id]), openKeys),
       ),
     );
     row.append(

@@ -78,6 +78,36 @@ test('preview distinguishes browser-startup triggers and month-end policies in t
     .poll(async () => (await app.state()).jobs.slice(2, 4).map((job) => job.wakeAt))
     .toEqual([Date.UTC(2040, 2, 31, 9), Date.UTC(2040, 1, 29, 9)]);
 });
+test('Snoozz preview discloses the destination change for selected tabs', async ({ app }) => {
+  const selection = {
+    title: 'Reading selection',
+    timeCreated: future - 86400000,
+    wakeUpTime: future,
+    selection: true,
+    tabs: [{ title: 'Article', url: 'https://example.com/article' }],
+  };
+  const records = [
+    { ...selection, newWindow: true },
+    { ...selection, selection: false },
+    { ...selection, opened: true },
+  ];
+  const page = app.page;
+  await page.getByRole('button', { name: 'Import & backups' }).click();
+  const preview = page.getByRole('button', { name: 'Preview import' });
+  const warning = page.getByText(/Snoozz tab selection.*existing window/);
+  await page.getByLabel('Export contents').fill(JSON.stringify(records));
+  await preview.click();
+  await expect(page.getByRole('button', { name: 'Import paused' })).toBeVisible();
+  await expect(warning).toHaveCount(0);
+  await page.getByLabel('Export contents').fill(JSON.stringify([...records, selection]));
+  await preview.click();
+  await expect(warning).toHaveText(
+    '1 Snoozz tab selection was set to wake in an existing window. In Snoozer, the tabs in each selection will wake together in a new window.',
+  );
+  await expect(warning).toBeVisible();
+  expect((await app.state()).jobs).toHaveLength(0);
+});
+
 const recurring = {
   title: 'Monthly reading',
   url: 'https://example.com/monthly-reading',

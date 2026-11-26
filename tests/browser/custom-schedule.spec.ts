@@ -1,5 +1,46 @@
 import { test, expect } from './harness';
 
+for (const pattern of ['daily', 'weekly', 'monthly', 'yearly', 'interval', 'hourly'] as const) {
+  test(`Repeat previews and saves the same ${pattern} schedule for prefilled and clicked Tomorrow`, async ({
+    app,
+  }) => {
+    await app.command({ type: 'settings', patch: { timezone: 'UTC' } });
+    const day = '2035-06-15'; // Friday, away from the first of the month.
+    const firstTime = pattern === 'hourly' ? '00:25' : '19:25';
+    const results = [];
+    for (const path of ['prefilled', 'clicked']) {
+      const popup = await app.context.newPage();
+      await popup.clock.setFixedTime(new Date('2035-06-14T12:00Z'));
+      const source = await app.context.newPage();
+      await source.goto('https://example.com/' + path);
+      await source.bringToFront();
+      await popup.goto(`chrome-extension://${app.id}/popup.html`);
+      if (path === 'prefilled') {
+        await popup.getByText('Custom date or recurring snooze', { exact: true }).click();
+      } else {
+        await popup
+          .getByRole('region', { name: 'Choose a wake date' })
+          .getByRole('button', { name: 'Tomorrow', exact: true })
+          .click();
+      }
+      await expect(popup.getByLabel('Wake date', { exact: true })).toHaveValue(day);
+      await popup.getByLabel('Wake time', { exact: true }).fill('19:25');
+      await popup.getByLabel('Repeat this snooze').check();
+      await popup.getByLabel('Pattern').selectOption(pattern);
+      const preview = await popup.locator('#schedule-preview').innerText();
+      expect(preview).toMatch(/^Next: Jun 15\b/);
+      await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
+      await expect(popup.getByRole('status')).toContainText('Saved for');
+      const job = (await app.state()).jobs.find((j) => j.members[0].url === source.url())!;
+      expect(job.wakeAt).toBe(Date.parse(`${day}T${firstTime}Z`));
+      expect(job.recurrence?.frequency).toBe(pattern);
+      results.push({ preview, firstWake: job.wakeAt, rule: job.recurrence });
+      await popup.close();
+    }
+    expect(results[0]).toEqual(results[1]);
+  });
+}
+
 test('a custom wake warns immediately, keeps the chosen time, and expires while open', async ({
   app,
 }) => {

@@ -257,7 +257,8 @@ test('first failure leads directly to Recovery from the alert and popup', async 
   ]);
   const popup = await app.context.newPage();
   await popup.goto('chrome-extension://' + app.id + '/popup.html');
-  const link = popup.getByRole('link', { name: 'Review interrupted snoozes (1)' });
+  const link = popup.getByRole('link', { name: 'Review interrupted snoozes (1)', exact: true });
+  await expect(link.locator('[aria-hidden="true"]')).toHaveText('!');
   await expect(link).toBeVisible();
   const viaPopup = app.context.waitForEvent('page');
   await link.click();
