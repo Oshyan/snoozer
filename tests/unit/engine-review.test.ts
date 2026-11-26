@@ -43,8 +43,18 @@ class BrowserFixture implements Browser {
   async window(n: number) {
     return { id: n, type: 'normal', incognito: false } as chrome.windows.Window;
   }
-  async group() {
-    return { id: 1, title: 'Group', color: 'green', collapsed: false } as chrome.tabGroups.TabGroup;
+  async captureGroups(session: string, windowId: number, ids: number[]) {
+    return new Map(
+      ids.map((id) => [
+        id,
+        {
+          id: `${session}:${windowId}:${id}`,
+          title: 'Example group',
+          color: 'green' as const,
+          collapsed: false,
+        },
+      ]),
+    );
   }
   async requestClose(n: number) {
     this.items.delete(n);

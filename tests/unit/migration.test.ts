@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { nextOccurrence } from '../../src/core/recurrence';
-import { parseImport } from '../../src/core/migration';
+import { importOverlap, parseImport } from '../../src/core/migration';
 import { emptyState } from '../../src/core/model';
 const legacy = (patch = {}) => ({
   title: 'Example',
@@ -148,11 +148,14 @@ describe('lossless migration', () => {
   });
   it('native import strips live journals but preserves them as provenance', async () => {
     const job = (await parse([legacy()])).jobs[0];
+    job.kind = 'window';
+    job.bounds = { left: 10, top: 20, width: 800, height: 600, state: 'normal' };
     job.capture = { session: 'old', sources: [{ id: 42, url: job.members[0].url, closed: true }] };
     const state = emptyState();
     state.jobs = [job];
     state.quarantine = [{ source: 'old', raw: { secretShape: 'invented' }, reason: 'review' }];
     const p = await parse({ format: 'snoozer', version: 1, state });
+    expect(p.jobs[0].bounds).toEqual(job.bounds);
     expect(p.jobs[0].capture).toBeUndefined();
     expect(p.jobs[0].status).toBe('paused');
     expect(p.jobs[0].provenance).toMatchObject({ raw: { capture: job.capture } });
@@ -290,7 +293,6 @@ it('full backup restore archives cleanup intents rather than acting on old brows
 });
 describe('changed-export conflict detection', () => {
   it('finds unchanged records despite file whitespace, JSON key order and generated IDs', async () => {
-    const { findImportConflicts } = await import('../../src/core/migration');
     const source = legacy({ period: { type: 'weekly', hour: 9, days: [1, 3] } });
     const a = await parseImport(JSON.stringify([source]), 'UTC');
     const reordered = {
@@ -306,58 +308,54 @@ describe('changed-export conflict detection', () => {
     expect(a.batchId).not.toBe(b.batchId);
     expect(a.jobs[0].id).not.toBe(b.jobs[0].id);
     const before = JSON.stringify([a, b]);
-    expect(findImportConflicts(b.jobs, a.jobs)).toEqual([
+    expect(importOverlap(b.jobs, a.jobs).conflicts).toEqual([
       { incomingId: b.jobs[0].id, existingId: a.jobs[0].id, title: b.jobs[0].title },
     ]);
     expect(JSON.stringify([a, b])).toBe(before);
   });
   it('does not flag the same URL at a different scheduled time', async () => {
-    const { findImportConflicts } = await import('../../src/core/migration');
     const a = await parse([legacy()]),
       b = await parse([legacy({ when: 1767610900000 })]);
-    expect(findImportConflicts(b.jobs, a.jobs)).toEqual([]);
+    expect(importOverlap(b.jobs, a.jobs).conflicts).toEqual([]);
   });
   it('preserves intentional duplicate rows and flags only overlap with existing jobs', async () => {
-    const { findImportConflicts } = await import('../../src/core/migration');
     const a = await parse([legacy(), legacy()]);
     expect(a.jobs).toHaveLength(2);
-    expect(findImportConflicts(a.jobs, [])).toEqual([]);
+    expect(importOverlap(a.jobs, []).conflicts).toEqual([]);
     const existing = {
       ...structuredClone(a.jobs[0]),
       id: 'existing',
       status: 'scheduled' as const,
     };
-    const conflicts = findImportConflicts(a.jobs, [existing]);
+    const conflicts = importOverlap(a.jobs, [existing]).conflicts;
     expect(conflicts).toHaveLength(2);
     expect(conflicts.map((c) => c.incomingId)).toEqual(a.jobs.map((j) => j.id));
     expect(conflicts.every((c) => c.existingId === 'existing')).toBe(true);
     expect(a.jobs).toHaveLength(2);
   });
   it('distinguishes recurrence, pinning, startup semantics and ordered window members', async () => {
-    const { findImportConflicts } = await import('../../src/core/migration');
     const a = (await parse([legacy()])).jobs[0];
     const recurring = {
       ...structuredClone(a),
       recurrence: { frequency: 'daily' as const, time: '09:00', timezone: 'UTC' },
     };
-    expect(findImportConflicts([recurring], [a])).toEqual([]);
+    expect(importOverlap([recurring], [a]).conflicts).toEqual([]);
     const pinned = structuredClone(a);
     pinned.members[0].pinned = true;
-    expect(findImportConflicts([pinned], [a])).toEqual([]);
-    expect(findImportConflicts([{ ...a, wakeOnStartup: true }], [a])).toEqual([]);
+    expect(importOverlap([pinned], [a]).conflicts).toEqual([]);
+    expect(importOverlap([{ ...a, wakeOnStartup: true }], [a]).conflicts).toEqual([]);
     const window = { ...structuredClone(a), kind: 'window' as const };
     window.members.push({ ...window.members[0], id: 'second', url: 'https://example.com/b' });
     const reversed = { ...structuredClone(window), members: [...window.members].reverse() };
-    expect(findImportConflicts([reversed], [window])).toEqual([]);
+    expect(importOverlap([reversed], [window]).conflicts).toEqual([]);
   });
   it('bounds reports to one representative match per incoming record', async () => {
-    const { findImportConflicts } = await import('../../src/core/migration');
     const a = (await parse([legacy()])).jobs[0];
     const many = Array.from({ length: 100 }, (_, i) => ({
       ...structuredClone(a),
       id: 'existing-' + i,
     }));
-    expect(findImportConflicts([{ ...a, id: 'new' }], many)).toEqual([
+    expect(importOverlap([{ ...a, id: 'new' }], many).conflicts).toEqual([
       { incomingId: 'new', existingId: 'existing-0', title: a.title },
     ]);
   });

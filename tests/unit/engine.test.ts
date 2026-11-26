@@ -64,13 +64,18 @@ class FakeBrowser implements Browser {
       height: 800,
     } as chrome.windows.Window;
   }
-  async group() {
-    return {
-      id: 1,
-      title: 'Example group',
-      color: 'green',
-      collapsed: false,
-    } as chrome.tabGroups.TabGroup;
+  async captureGroups(session: string, windowId: number, ids: number[]) {
+    return new Map(
+      ids.map((id) => [
+        id,
+        {
+          id: `${session}:${windowId}:${id}`,
+          title: 'Example group',
+          color: 'green' as const,
+          collapsed: false,
+        },
+      ]),
+    );
   }
   async requestClose(n: number) {
     if (this.closeFails) throw new Error('close failed');
@@ -168,6 +173,15 @@ const capture = (tabId: number, scope: 'tab' | 'window' = 'tab') => ({
   request: { scope, windowId: 1, tabId, wakeAt: now + 10000, requestId: 'capture-one' },
 });
 describe('durable engine invariants', () => {
+  it('rejects unknown target scopes before saving or closing any source', async () => {
+    const { store, browser, engine } = setup();
+    const first = browser.add('https://example.com/first');
+    browser.add('https://example.com/second');
+    const result = await engine.dispatch(capture(first, 'unknown' as 'window'));
+    expect(result.ok).toBe(false);
+    expect(store.state.jobs).toEqual([]);
+    expect(browser.closed).toEqual([]);
+  });
   it.each(['closed', 'moved', 'navigated', 'navigating'] as const)(
     'validates the entire submitted selection before capturing when a member has %s',
     async (change) => {

@@ -240,6 +240,11 @@ test('named recurring shortcut creates a recurring snooze through the popup', as
   const fields = popup.locator('form.shortcut-fields');
   await fields.getByRole('combobox', { name: 'Time zone', exact: true }).selectOption('Asia/Tokyo');
   await fields.getByRole('combobox', { name: 'Pattern', exact: true }).selectOption('daily');
+  await fields.getByLabel('Start on or after').fill('2035-11-24');
+  await fields.getByRole('combobox', { name: 'Pattern', exact: true }).selectOption('yearly');
+  await expect(fields.getByRole('combobox', { name: 'Month', exact: true })).toHaveValue('11');
+  await expect(fields.getByLabel('Day of month', { exact: true })).toHaveValue('24');
+  await fields.getByRole('combobox', { name: 'Pattern', exact: true }).selectOption('daily');
   await fields.getByLabel('Time', { exact: true }).fill('13:17');
   await popup.getByRole('button', { name: 'Add to shortcuts', exact: true }).click();
   await popup.getByRole('button', { name: 'Save shortcuts', exact: true }).click();

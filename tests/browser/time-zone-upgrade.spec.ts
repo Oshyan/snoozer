@@ -22,7 +22,11 @@ test('a clock-rule change in one saved series leaves its neighbors, history and 
     recurrence: { frequency: 'daily', time: '02:30', timezone: zone },
     deadlineBasis: { date: day, time: '02:30', zone },
   });
-  const neighbor = syntheticJob(2, { wakeAt: currentInstant + 10 * 86400000 });
+  const neighbor = syntheticJob(2, {
+    kind: 'window',
+    wakeAt: currentInstant + 10 * 86400000,
+    bounds: { left: 0, top: 0, width: 800, height: 600, state: 'normal' },
+  });
   const state = emptyState();
   state.jobs = [original, neighbor];
   state.deadlineBasisVersion = 2;

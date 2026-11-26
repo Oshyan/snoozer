@@ -20,10 +20,6 @@ export type Recurrence = {
   untilInstant?: number;
   missingMonthDay?: 'skip';
 };
-// Chrome group IDs are session-local. Bare IDs in older backups remain valid layout metadata.
-export function capturedGroupKey(session: string, windowId: number, groupId: number): string {
-  return `${session}:${windowId}:${groupId}`;
-}
 export type Member = {
   id: string;
   url: string;
@@ -88,7 +84,8 @@ export type Job = {
   wakeOnStartup?: boolean;
   startupRecurring?: boolean;
   startupSession?: string;
-  bounds?: { left: number; top: number; width: number; height: number; state?: 'maximized' };
+  // Older archives can contain arbitrary layout metadata. Only 'maximized' affects restoration.
+  bounds?: { left: number; top: number; width: number; height: number; state?: unknown };
   occurrence?: Occurrence;
   capture?: {
     notice?: RecoveryNotice;
@@ -289,14 +286,18 @@ export const eligibleUrl = (url: string): boolean => {
 };
 export type WallChoice = { value: string; zone: string };
 export type SelectedTab = { id: number; url?: string; pendingUrl?: string };
-export type CaptureRequest = {
+export type CaptureTarget = {
   selectedTabs?: SelectedTab[];
-  wallChoice?: WallChoice;
-  derivedWake?: boolean;
   scope: 'tab' | 'selected' | 'window';
   windowId: number;
   tabId?: number;
   expectedUrl?: string;
+  // Keep the active member of an explicit selection or a selection displaced by draft review.
+  activeTabId?: number;
+};
+export type CaptureRequest = CaptureTarget & {
+  wallChoice?: WallChoice;
+  derivedWake?: boolean;
   bundle?: boolean;
   wakeAt: number;
   recurrence?: Recurrence;
@@ -323,17 +324,12 @@ type CommandBody =
       requestId: string;
     }
   | { type: 'capture'; request: CaptureRequest }
-  | {
+  | (CaptureTarget & {
       type: 'repeat-last';
       displayed?: { schedule: LastSchedule; wakeAt: number };
-      scope: CaptureRequest['scope'];
-      selectedTabs?: SelectedTab[];
       bundle?: boolean;
-      windowId: number;
-      tabId?: number;
-      expectedUrl?: string;
       requestId: string;
-    }
+    })
   | { type: 'wake'; ids: string[]; consume?: boolean; expectedWakeAt?: number; requestId?: string }
   | { type: 'pause'; ids: string[]; paused: boolean }
   | { type: 'delete'; ids: string[] }

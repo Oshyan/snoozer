@@ -113,11 +113,29 @@ test('custom scheduling picks a city, changes days in one click and saves the se
   const jobs = (await app.state()).jobs;
   expect(jobs).toHaveLength(1);
   expect(jobs[0].wakeAt).toBe(Date.parse(`${dateInTokyo}T13:17:00+09:00`));
+  // A saved one-time reminder can also acquire a repeat in the dashboard.
+  await popup.close();
+  await app.page.reload();
+  await app.page.getByRole('button', { name: 'Edit', exact: true }).click();
+  await app.page
+    .getByRole('combobox', { name: 'Time zone', exact: true })
+    .selectOption('Asia/Tokyo');
+  await app.page.getByLabel('Wake date', { exact: true }).fill(dateInTokyo);
+  await app.page.getByLabel('Repeat this snooze').check();
+  await app.page.getByLabel('Pattern').selectOption('monthly');
+  await expect(app.page.getByLabel('Days of month (comma-separated)')).toHaveValue(
+    String(Number(dateInTokyo.slice(-2))),
+  );
 });
 
 test('editing retains a saved time zone alias and exact first instant', async ({ app }) => {
   const job = await app.captureWindow(['https://example.com/custom-edit'], true);
-  const rule = { ...job.recurrence!, timezone: 'US/Eastern' };
+  const rule = {
+    ...job.recurrence!,
+    frequency: 'weekly' as const,
+    weekdays: [0, 3, 6],
+    timezone: 'US/Eastern',
+  };
   await app.command({ type: 'edit', id: job.id, patch: { recurrence: rule } });
   await app.page.reload();
   await app.page.getByRole('button', { name: 'Edit', exact: true }).click();
@@ -298,27 +316,34 @@ test('expired Tonight disables in place and preserves other quick picks', async 
   expect(await random.innerText()).toBe(previous);
 });
 
-test('the real alarm follows a changed linked morning across a worker restart', async ({ app }) => {
-  await app.command({ type: 'settings', patch: { morning: '09:00' } });
+test('a linked morning is reviewed before capture and its alarm follows later changes across a restart', async ({
+  app,
+}) => {
+  await app.command({ type: 'settings', patch: { morning: '08:00', timezone: 'UTC' } });
   const date = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
-  const win = await app.createWindow(['https://example.com/linked-time']);
-  const rule = {
-    frequency: 'daily',
-    time: '09:00',
-    timeSource: 'morning',
-    timezone: 'UTC',
-  } as const;
-  await app.command({
-    type: 'capture',
-    request: {
-      scope: 'window',
-      windowId: win.id!,
-      requestId: 'linked-wake',
-      wakeAt: Date.parse(date + 'T09:00Z'),
-      derivedWake: true,
-      recurrence: rule,
-    },
-  });
+  const popup = await app.context.newPage();
+  const source = await app.context.newPage();
+  await source.goto('https://example.com/linked-time');
+  await source.bringToFront();
+  await popup.goto(`chrome-extension://${app.id}/popup.html`);
+  await popup.getByText('Custom date or recurring snooze', { exact: true }).click();
+  await popup.getByLabel('Wake date', { exact: true }).fill(date);
+  await popup.getByLabel('Repeat this snooze').check();
+  await popup
+    .getByRole('combobox', { name: 'Recurring time', exact: true })
+    .selectOption('morning');
+  const clock = popup.getByLabel('Time', { exact: true });
+  await expect(clock).toHaveValue('08:00');
+  const submit = popup.getByRole('button', { name: 'Snooze with this schedule' });
+  await app.command({ type: 'settings', patch: { morning: '09:00' } });
+  await submit.click();
+  await expect(popup.getByRole('status')).toContainText('updated wake time');
+  expect((await app.state()).jobs).toHaveLength(0);
+  expect((await app.tabs()).some((t) => t.url === 'https://example.com/linked-time')).toBe(true);
+  await expect(clock).toHaveValue('09:00');
+  await submit.click();
+  await expect(popup.getByRole('status')).toContainText('Saved for');
+  expect((await app.state()).jobs[0].wakeAt).toBe(Date.parse(date + 'T09:00Z'));
   await app.command({ type: 'settings', patch: { morning: '10:00' } });
   await app.stopWorker();
   await app.command({ type: 'reconcile' });
@@ -330,10 +355,12 @@ test('the real alarm follows a changed linked morning across a worker restart', 
   );
 });
 
-test('selecting a start day and enabling daily repeat saves the first wake on that day', async ({
+test('a chosen start day supplies repeat patterns and preserves explicit edits', async ({
   app,
 }) => {
   const popup = await app.context.newPage();
+  await app.command({ type: 'settings', patch: { timezone: 'Asia/Tokyo' } });
+  await popup.clock.setFixedTime(new Date('2035-11-16T18:00Z'));
   const source = await app.context.newPage();
   await source.goto('https://example.com/calendar-series');
   await source.bringToFront();
@@ -347,6 +374,33 @@ test('selecting a start day and enabling daily repeat saves the first wake on th
   await popup.getByLabel('Repeat this snooze').check();
   await popup.getByRole('combobox', { name: 'Time zone', exact: true }).selectOption('UTC');
   await expect(popup.getByLabel('Start on or after')).toHaveValue(day);
+  const pattern = popup.getByLabel('Pattern');
+  const start = popup.getByLabel('Start on or after');
+  expect(day).toBe('2035-11-24');
+  await pattern.selectOption('weekly');
+  const weekdays = popup.getByRole('group', { name: 'On these days' });
+  await expect(weekdays.locator('input:checked')).toHaveCount(1);
+  await expect(weekdays.getByLabel('Sat')).toBeChecked();
+  await weekdays.getByLabel('Tue').check();
+  await pattern.selectOption('monthly');
+  const dates = popup.getByLabel('Days of month (comma-separated)');
+  await expect(dates).toHaveValue('24');
+  await dates.fill('2, 24');
+  await pattern.selectOption('yearly');
+  await expect(popup.getByRole('combobox', { name: 'Month', exact: true })).toHaveValue('11');
+  await expect(popup.getByLabel('Day of month', { exact: true })).toHaveValue('24');
+  await pattern.selectOption('interval');
+  await expect(popup.getByLabel('Starting date')).toHaveValue('2035-11-24');
+  await pattern.selectOption('daily');
+  await start.fill('2035-11-30');
+  await pattern.selectOption('monthly');
+  await expect(dates).toHaveValue('2, 24');
+  await pattern.selectOption('weekly');
+  await expect(weekdays.locator('input:checked')).toHaveCount(2);
+  await expect(weekdays.getByLabel('Tue')).toBeChecked();
+  await expect(weekdays.getByLabel('Sat')).toBeChecked();
+  await pattern.selectOption('daily');
+  await start.fill(day);
   await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
   await expect
     .poll(async () => (await app.state()).jobs[0]?.wakeAt)

@@ -1,8 +1,9 @@
-import { beforeDraftAction, trackDraft, hasDraft, installDraftGuard } from './drafts';
+import { beforeDraftAction, formChanged, trackDraft, hasDraft, installDraftGuard } from './drafts';
 import { archiveHeader } from '../core/archive-stream';
 import { archivePort, recoveryPort, saveArchiveFile } from '../platform/archive-port';
 import { datasetGeneration, jobVersion, reviewedView } from '../core/view-command';
 import { readBrowserSession } from '../platform/browser';
+import { captureTarget, type CaptureBinding } from '../platform/capture-target';
 import {
   importDisplayZone,
   recurrenceKey,
@@ -16,7 +17,6 @@ import {
   IMPORT_FILE_LIMIT,
   canManageSchedule,
   eligibleUrl,
-  matchesSource,
 } from '../core/model';
 import { Temporal } from '@js-temporal/polyfill';
 import type {
@@ -90,9 +90,8 @@ let state: State;
 let updateCaptureFeedback: ((snapshot: State) => void) | undefined;
 let section = location.hash.slice(1) || 'pending';
 let sectionEntry = navigation.currentEntry?.key;
-let settingsDirty = false;
 let lastImportedText = '';
-let pendingRefresh = false;
+let refreshList: ((current: State) => void) | undefined;
 let historyPage = 0;
 let revealScheduledId: string | undefined;
 const lists = {
@@ -100,6 +99,10 @@ const lists = {
   recovery: { query: '', filter: 'all', limit: 100 },
 };
 const needsRecovery = (job: Job) => job.status === 'recovery' || job.status === 'capturing';
+function recoveryNavTitle(snapshot: State) {
+  const count = snapshot.jobs.filter(needsRecovery).length;
+  return count ? `Recovery (${count})` : 'Recovery';
+}
 const selected = new Map<string, string>();
 const selectedVersion = (snapshot: State, job: Job): string =>
   JSON.stringify([datasetGeneration(snapshot), jobVersion(job)]);
@@ -185,7 +188,7 @@ function select(options: [string, string][], value: string): HTMLSelectElement {
 function feedback(message: string, error = false): void {
   statusMessage = message;
   status.textContent = [
-    message || (settingsDirty ? 'Settings have unsaved changes.' : ''),
+    message || (hasDraft('Settings') ? 'Settings have unsaved changes.' : ''),
     maintenanceWarning,
   ]
     .filter(Boolean)
@@ -329,26 +332,33 @@ function recurrenceLabel(
   const time = rule.timeSource ? `${rule.timeSource} (${clock[rule.timeSource]})` : rule.time;
   return `${rule.frequency === 'daily' || rule.frequency === 'interval' ? '' : rule.frequency + ' · '}${day} at ${time}${zone}`;
 }
+// Keep controls and editors mounted. Each new result row binds its own reviewed snapshot.
+function watchList(draw: (snapshot: State) => void) {
+  let previous = state;
+  draw(previous);
+  refreshList = (current) => {
+    if (
+      current.revision === previous.revision &&
+      datasetGeneration(current) === datasetGeneration(previous)
+    )
+      return;
+    previous = current;
+    draw(current);
+  };
+}
 async function refresh(force = false): Promise<void> {
-  const editing = () =>
-    (!force && hasDraft()) ||
-    settingsDirty ||
-    root.querySelector('[data-import-draft]') ||
-    (!force &&
-      (root.querySelector('[data-job-editor]') ||
-        document.activeElement?.matches('input,select,textarea')));
-  if (editing()) {
-    pendingRefresh = true;
-    return;
-  }
   await send({ type: 'state' });
-  // A user can start editing while the worker is returning the snapshot.
-  if (editing()) {
-    pendingRefresh = true;
+  if (popup) return;
+  const recoveryNav = root.querySelector('[data-recovery-nav]');
+  if (recoveryNav) recoveryNav.textContent = recoveryNavTitle(state);
+  if (!force && refreshList) {
+    refreshList(state);
     return;
   }
-  pendingRefresh = false;
-  if (!popup) renderDashboard();
+  // List controls stay mounted across updates. Other sections keep the form or
+  // reviewed editor that owns an unfinished interaction until the user leaves it.
+  if (!force && (hasDraft() || document.activeElement?.closest('form'))) return;
+  renderDashboard();
 }
 async function mutate(command: ReviewedCommand, message: string): Promise<void> {
   await send(command);
@@ -616,7 +626,8 @@ function scheduleForm(
         : {}),
       ...(zone.value !== 'local' ? { timeZoneName: 'short' as const } : {}),
     }).format(ms);
-  const read = (): ScheduleChoice => {
+  let displayed: ScheduleChoice | undefined;
+  const calculate = (): ScheduleChoice => {
     const now = Date.now();
     if (trigger.value !== 'calendar')
       return {
@@ -692,7 +703,7 @@ function scheduleForm(
     let value: ScheduleChoice | undefined;
     try {
       if (!calendar.hidden && date.value) selectedDay = Temporal.PlainDate.from(date.value);
-      const choice = read();
+      const choice = calculate();
       if (choice.wakeOnStartup) {
         message = choice.startupRecurring
           ? 'Opens after each full browser restart. Worker restarts do not count.'
@@ -731,22 +742,39 @@ function scheduleForm(
     if (preview.textContent !== message) preview.textContent = message;
     preview.classList.toggle('error', !value);
     onDate?.(Temporal.Now.plainDateISO(resolveTimezone(zone.value)), selectedDay);
+    displayed = value;
     onValidity?.(Boolean(value));
     return value;
   };
-  // Only a picked or typed date constrains a new repeat. The suggested one-time date is not a choice.
-  if (onDate) {
-    date.addEventListener('input', () => {
-      start.value = date.value;
-      if (date.value) anchor.value = date.value;
-    });
-    start.addEventListener('input', () => {
-      if (start.value) {
-        date.value = start.value;
-        anchor.value = start.value;
-      }
-    });
-  }
+  // A chosen civil date supplies the pattern until the user edits that pattern's fields.
+  const editedPatterns = new Set<HTMLElement>();
+  for (const field of [daySet, dates, day, month, anchor])
+    field.addEventListener('input', () => editedPatterns.add(field));
+  const suggestPattern = (field: HTMLInputElement) => {
+    // Date inputs express their civil date as midnight UTC, regardless of the selected wake zone.
+    const chosen = field.valueAsDate;
+    if (!chosen) return;
+    const monthDay = String(chosen.getUTCDate());
+    if (rule?.frequency !== 'weekly' && !editedPatterns.has(daySet))
+      days.forEach(({ input }, index) => {
+        input.checked = index === chosen.getUTCDay();
+      });
+    if (rule?.frequency !== 'monthly' && !editedPatterns.has(dates)) dates.value = monthDay;
+    if (rule?.frequency !== 'yearly') {
+      if (!editedPatterns.has(day)) day.value = monthDay;
+      if (!editedPatterns.has(month)) month.value = String(chosen.getUTCMonth() + 1);
+    }
+    if (rule?.frequency !== 'interval' && !editedPatterns.has(anchor)) anchor.value = field.value;
+  };
+  suggestPattern(initial ? date : start);
+  date.addEventListener('input', () => {
+    if (onDate) start.value = date.value;
+    suggestPattern(date);
+  });
+  start.addEventListener('input', () => {
+    if (start.value && onDate) date.value = start.value;
+    suggestPattern(start);
+  });
   const pickDate = (day: Temporal.PlainDate) => {
     if (onDate) trigger.value = 'calendar';
     date.value = day.toString();
@@ -790,7 +818,11 @@ function scheduleForm(
     preview,
     pickDate,
     pickRelativeDate,
-    read,
+    read() {
+      if (!displayed) throw new Error(preview.textContent || 'Choose a valid schedule.');
+      // Startup has no displayed instant. Calendar submissions use the exact preview.
+      return displayed.wakeOnStartup ? { ...displayed, wakeAt: Date.now() + 60000 } : displayed;
+    },
     refresh: update,
   };
 }
@@ -814,32 +846,35 @@ function shortcutDate(date: Temporal.PlainDate, title: string, showYear: boolean
   return label;
 }
 
-async function popupTarget(): Promise<chrome.tabs.Tab | undefined> {
+async function popupTarget(): Promise<CaptureBinding> {
   const key = new URLSearchParams(location.search).get('chooser');
-  if (key === null) return (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+  if (key === null) {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const windowId = tab?.windowId ?? (await chrome.windows.getCurrent()).id;
+    if (windowId === undefined) throw new Error('Open Snoozer in a normal browser window.');
+    return { tabId: tab?.id, windowId, url: tab?.url, title: tab?.title };
+  }
   // A restored or copied chooser URL must never reuse a previous session's tab IDs.
   if (!/^chooser-[0-9a-f-]{36}$/.test(key))
     throw new Error('Open Snoozer again on the selected tab.');
-  const binding = (await chrome.storage.session.get(key))[key];
+  const binding = (await chrome.storage.session.get<Record<string, CaptureBinding>>(key))[key];
   await chrome.storage.session.remove(key);
-  if (
-    !binding ||
-    typeof binding !== 'object' ||
-    !('tabId' in binding) ||
-    typeof binding.tabId !== 'number' ||
-    !('windowId' in binding)
-  )
+  if (!binding || typeof binding.tabId !== 'number' || typeof binding.windowId !== 'number')
     throw new Error('This chooser expired. Open Snoozer again on the selected tab.');
-  const target = await chrome.tabs.get(binding.tabId).catch(() => undefined);
-  if (!target || target.windowId !== binding.windowId)
-    throw new Error('The selected tab closed or moved. Open Snoozer again on that tab.');
-  if (
-    !('url' in binding) ||
-    typeof binding.url !== 'string' ||
-    !matchesSource(target, target.windowId, binding.url)
-  )
-    throw new Error('The selected page changed. Open Snoozer again on the page you want.');
-  return target;
+  if (binding.displaced) {
+    const onHighlight = (selection: { windowId: number; tabIds: number[] }) => {
+      if (selection.windowId !== binding.windowId) return;
+      if (selection.tabIds.length === 1 && selection.tabIds[0] === binding.displaced?.editorId)
+        return;
+      delete binding.displaced;
+      chrome.tabs.onHighlighted.removeListener(onHighlight);
+    };
+    chrome.tabs.onHighlighted.addListener(onHighlight);
+  }
+  // An older chooser binding may have only the original address. Keep the
+  // single-page identity; the user can still choose the window or a selection.
+  binding.title ??= binding.url;
+  return binding;
 }
 
 function updateRecoveryLink() {
@@ -851,10 +886,8 @@ function updateRecoveryLink() {
 }
 async function renderPopup(): Promise<void> {
   const { send } = viewCommands(state);
-  const [active, commands] = await Promise.all([popupTarget(), chrome.commands.getAll()]);
+  const [binding, commands] = await Promise.all([popupTarget(), chrome.commands.getAll()]);
   void updateToolbarTooltip(commands);
-  const windowId = active?.windowId ?? (await chrome.windows.getCurrent()).id;
-  if (windowId === undefined) throw new Error('Open Snoozer in a normal browser window.');
   let scope: 'tab' | 'selected' | 'window' = 'tab';
   const bundle = checkbox('Wake selected tabs together in a new window');
   bundle.label.hidden = true;
@@ -907,7 +940,7 @@ async function renderPopup(): Promise<void> {
   recoveryLink.target = '_blank';
   recoveryLink.rel = 'noopener';
   main.append(recoveryLink);
-  const context = node('p', active?.title ?? '', 'tab-context');
+  const context = node('p', binding.title ?? '', 'tab-context');
   context.title = context.textContent ?? '';
   context.setAttribute('aria-label', 'Tab title: ' + context.title);
   const scopePicker = select(
@@ -922,9 +955,9 @@ async function renderPopup(): Promise<void> {
   scopePicker.addEventListener('change', () => {
     scope = scopePicker.value as typeof scope;
     bundle.label.hidden = scope !== 'selected';
-    context.hidden = scope !== 'tab' || !active?.title;
+    context.hidden = scope !== 'tab' || !binding.title;
   });
-  context.hidden = !active?.title;
+  context.hidden = !binding.title;
   main.append(group('capture-context', scopePicker, context, bundle.label));
   let captureState: 'ready' | 'saving' | 'saved' = 'ready';
   const captureRequests = new Map<string, string>();
@@ -943,9 +976,7 @@ async function renderPopup(): Promise<void> {
       throw new Error('Choose a wake time in the future.');
     const request = {
       scope,
-      windowId,
-      tabId: active?.id,
-      expectedUrl: active?.url,
+      windowId: binding.windowId,
       derivedWake: Boolean(recurrence),
       wallChoice,
       bundle: scope === 'selected' && bundle.input.checked,
@@ -962,28 +993,17 @@ async function renderPopup(): Promise<void> {
     captureState = 'saving';
     let result;
     try {
-      // Ask Chrome for the selected pages at submission, before queueing the worker command.
-      const selectedTabs =
-        request.scope === 'selected'
-          ? (await chrome.tabs.query({ windowId, highlighted: true }))
-              .sort((a, b) => a.index - b.index)
-              .filter((tab) => tab.id !== undefined)
-              .map((tab) => ({ id: tab.id!, url: tab.url, pendingUrl: tab.pendingUrl }))
-          : undefined;
+      const target = await captureTarget(binding, request.scope);
       result = await send(
         repeated
           ? {
               type: 'repeat-last',
-              scope: request.scope,
-              selectedTabs,
-              windowId,
-              tabId: active?.id,
-              expectedUrl: active?.url,
+              ...target,
               bundle: request.bundle,
               requestId,
               displayed: { schedule: repeated, wakeAt },
             }
-          : { type: 'capture', request: { ...request, selectedTabs, requestId } },
+          : { type: 'capture', request: { ...request, ...target, requestId } },
       );
     } catch (error) {
       captureState = 'ready';
@@ -1258,9 +1278,7 @@ async function renderPopup(): Promise<void> {
   drawChoices();
   const panel = group('shortcut-panel');
   panel.hidden = true;
-  const panelDraft = trackDraft(panel, 'shortcut customization', () => closeEditor());
   const closeEditor = () => {
-    panelDraft.clear();
     panel.hidden = true;
     panel.replaceChildren();
     customize.setAttribute('aria-expanded', 'false');
@@ -1293,14 +1311,13 @@ async function renderPopup(): Promise<void> {
             const form = scheduleForm(undefined, { rule });
             return { element: form.element, read: () => form.read().recurrence! };
           },
-          panelDraft.change,
+          customize,
         ),
       );
       panel.querySelector<HTMLElement>('input,button')?.focus();
     },
     'quiet small',
   );
-  panelDraft.related(customize);
   customize.setAttribute('aria-label', 'Customize shortcuts');
   customize.setAttribute('aria-expanded', 'false');
   const quick = group(
@@ -1338,6 +1355,15 @@ async function renderPopup(): Promise<void> {
     if (schedule) return schedule;
     const form = node('form', '', 'stack');
     form.id = 'popup-schedule';
+    const submit = node('button', 'Snooze with this schedule', 'primary capture-submit');
+    submit.type = 'submit';
+    submit.setAttribute('form', form.id);
+    let saving = false;
+    const draft = scheduleForm(undefined, undefined, calendar.sync, (valid) => {
+      submit.disabled = !valid || saving || captureState !== 'ready';
+    });
+    schedule = draft;
+    form.append(draft.element);
     const edit = trackDraft(form, 'the custom schedule', () => {
       custom.open = false;
       form.remove();
@@ -1350,22 +1376,13 @@ async function renderPopup(): Promise<void> {
     edit.related(confirmation);
     edit.related(scopePicker);
     edit.related(bundle.label);
-    const submit = node('button', 'Snooze with this schedule', 'primary capture-submit');
-    submit.type = 'submit';
-    submit.setAttribute('form', form.id);
-    let saving = false;
-    const draft = scheduleForm(undefined, undefined, calendar.sync, (valid) => {
-      submit.disabled = !valid || saving || captureState !== 'ready';
-    });
-    schedule = draft;
-    form.append(draft.element);
     draft.preview.id = 'schedule-preview';
     submit.setAttribute('aria-describedby', draft.preview.id);
     confirmation.append(draft.preview, submit);
     form.addEventListener('submit', (e) => {
       e.preventDefault();
-      const value = draft.refresh();
-      if (!value || submit.disabled) return;
+      if (submit.disabled) return;
+      const value = draft.read();
       saving = submit.disabled = true;
       void run(async () => {
         try {
@@ -1406,6 +1423,7 @@ async function renderPopup(): Promise<void> {
 function showSection(next: string): void {
   if (section === next) return;
   section = next;
+  refreshList = undefined;
   sectionEntry = navigation.currentEntry?.key;
   lastImportedText = '';
   selected.clear();
@@ -1413,16 +1431,13 @@ function showSection(next: string): void {
   void run(async () => {
     await send({ type: 'state' });
     if (section === next) {
-      pendingRefresh = false;
       renderDashboard();
     }
   });
 }
 
 function renderDashboard(): void {
-  // Rendering replaces the form, so any previous form's draft is gone.
-  settingsDirty = false;
-  feedback(statusMessage, status.classList.contains('error'));
+  refreshList = undefined;
   rememberOpenScheduleGroups();
   const page = node('main', '', 'page');
   const version = chrome.runtime.getManifest().version;
@@ -1443,11 +1458,10 @@ function renderDashboard(): void {
   );
   const nav = node('nav', '', 'nav');
   nav.setAttribute('aria-label', 'Snoozer sections');
-  const recoveries = state.jobs.filter(needsRecovery).length;
   for (const [id, title] of [
     ['pending', 'Scheduled'],
     ['history', 'History'],
-    ['recovery', `Recovery${recoveries ? ` (${recoveries})` : ''}`],
+    ['recovery', recoveryNavTitle(state)],
     ['data', 'Import & backups'],
     ['settings', 'Settings'],
   ]) {
@@ -1458,6 +1472,8 @@ function renderDashboard(): void {
       showSection(id);
     });
     b.setAttribute('aria-pressed', String(section === id));
+    if (section === id) b.setAttribute('aria-current', 'page');
+    if (id === 'recovery') b.dataset.recoveryNav = '';
     nav.append(b);
   }
   page.append(nav);
@@ -1469,6 +1485,7 @@ function renderDashboard(): void {
   else renderPending(content, section === 'recovery');
   page.append(content, status);
   root.replaceChildren(page);
+  feedback(statusMessage, status.classList.contains('error'));
 }
 
 function savedAddress(url: string): HTMLElement {
@@ -1504,7 +1521,6 @@ function memberList(job: Job): HTMLDetailsElement {
 }
 
 function renderPending(content: HTMLElement, recovery: boolean, snapshot = state): void {
-  const { send, mutate } = viewCommands(snapshot);
   const listView = recovery ? lists.recovery : lists.pending;
   content.append(
     group(
@@ -1592,6 +1608,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
       : jobs.map((job) => [job]);
   };
   const updateBulk = (): void => {
+    const { mutate } = viewCommands(snapshot);
     const ids = [...selected.keys()];
     const visible = displayedJobs.filter(canManageSchedule);
     selectAll.input.disabled = !visible.length;
@@ -1633,7 +1650,8 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
       ),
     );
   };
-  const jobRow = (job: Job): HTMLElement => {
+  const jobRow = (job: Job, snapshot: State): HTMLElement => {
+    const { mutate } = viewCommands(snapshot);
     const row = node('article', '', 'job');
     row.dataset.jobId = job.id;
     const check = input('checkbox');
@@ -1732,7 +1750,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     row.append(body, actions);
     return row;
   };
-  const scheduleGroup = (jobs: Job[]): HTMLElement => {
+  const scheduleGroup = (jobs: Job[], snapshot: State): HTMLElement => {
     const first = jobs[0];
     const key = scheduleGroupKey(jobs);
     const row = node('article', '', 'schedule-group');
@@ -1771,7 +1789,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     details.append(summary, children);
     const renderChildren = (): void => {
       const limit = expandedLimits.get(key) ?? 100;
-      children.replaceChildren(...jobs.slice(0, limit).map(jobRow));
+      children.replaceChildren(...jobs.slice(0, limit).map((job) => jobRow(job, snapshot)));
       if (jobs.length > limit)
         children.append(
           button(
@@ -1860,8 +1878,8 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     }
     const fragment = document.createDocumentFragment();
     for (const jobs of groups.slice(0, listView.limit)) {
-      if (jobs.length === 1) fragment.append(jobRow(jobs[0]));
-      else fragment.append(scheduleGroup(jobs));
+      if (jobs.length === 1) fragment.append(jobRow(jobs[0], snapshot));
+      else fragment.append(scheduleGroup(jobs, snapshot));
     }
     list.append(fragment);
     if (groups.length > listView.limit)
@@ -1880,7 +1898,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     void run(async () => {
       groupSchedules.input.disabled = true;
       try {
-        await send({
+        await viewCommands(snapshot).send({
           type: 'settings',
           patch: { groupMatchingSchedules: groupSchedules.input.checked },
         });
@@ -1906,34 +1924,43 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
       else selected.delete(j.id);
     draw();
   });
-  draw();
-  const trash = snapshot.trash.filter((t) => t.expiresAt > Date.now());
-  if (trash.length)
-    content.append(
-      group(
-        'notice row split',
-        node(
-          'span',
-          `${trash.length} recently deleted ${trash.length === 1 ? 'snooze' : 'snoozes'}. Activate restored snoozes in Scheduled tabs to resume wake-ups.`,
+  const trashNotice = node('div');
+  content.append(trashNotice);
+  const update = (current: State) => {
+    snapshot = current;
+    groupSchedules.input.checked = Boolean(snapshot.settings.groupMatchingSchedules);
+    draw();
+    trashNotice.replaceChildren();
+    const { mutate } = viewCommands(snapshot);
+    const trash = snapshot.trash.filter((t) => t.expiresAt > Date.now());
+    trashNotice.hidden = !trash.length;
+    if (trash.length)
+      trashNotice.append(
+        group(
+          'notice row split',
+          node(
+            'span',
+            `${trash.length} recently deleted ${trash.length === 1 ? 'snooze' : 'snoozes'}. Activate restored snoozes in Scheduled tabs to resume wake-ups.`,
+          ),
+          button(
+            'Restore all as paused',
+            () =>
+              mutate(
+                { type: 'undo', ids: trash.map((t) => t.job.id) },
+                'Restored as paused. Choose Activate in Scheduled tabs to resume wake-ups.',
+              ),
+            'small',
+          ),
         ),
-        button(
-          'Restore all as paused',
-          () =>
-            mutate(
-              { type: 'undo', ids: trash.map((t) => t.job.id) },
-              'Restored as paused. Choose Activate in Scheduled tabs to resume wake-ups.',
-            ),
-          'small',
-        ),
-      ),
-    );
+      );
+  };
+  watchList(update);
 }
 
 function openEditor(content: HTMLElement, title: string): HTMLFormElement {
   content.querySelector('.editor')?.remove();
   const form = node('form', '', 'editor');
   form.dataset.jobEditor = '';
-  trackDraft(form, title, () => form.remove());
   const heading = node('h2', title);
   heading.tabIndex = -1;
   form.append(
@@ -1944,7 +1971,6 @@ function openEditor(content: HTMLElement, title: string): HTMLFormElement {
         'Cancel',
         () => {
           form.remove();
-          if (pendingRefresh) void refresh(true);
         },
         'small quiet',
       ),
@@ -1968,12 +1994,7 @@ function editJob(job: Job, content: HTMLElement, view: State): void {
   const schedule = scheduleForm(job, undefined, undefined, (valid) => {
     save.disabled = !valid;
   });
-  let scheduleEdited = false;
-  const markEdited = () => {
-    scheduleEdited = true;
-  };
-  schedule.element.addEventListener('input', markEdited);
-  schedule.element.addEventListener('change', markEdited);
+  const scheduleChanged = formChanged(schedule.element);
   const members = job.members.map((member) => {
     const memberTitle = input('text', member.title);
     const url = input('url', member.url);
@@ -2043,7 +2064,7 @@ function editJob(job: Job, content: HTMLElement, view: State): void {
         // Chrome places pinned tabs first. Keep stable order inside each partition.
         patch.members = savedMembers.sort((a, b) => Number(b.pinned) - Number(a.pinned));
       }
-      const value = scheduleEdited ? schedule.read() : undefined;
+      const value = scheduleChanged() ? schedule.read() : undefined;
       if (value) {
         if (value.wakeAt !== job.wakeAt && !(value.wakeOnStartup && job.wakeOnStartup))
           patch.wakeAt = value.wakeAt;
@@ -2068,6 +2089,7 @@ function editJob(job: Job, content: HTMLElement, view: State): void {
       feedback('Snooze updated.');
     }, save);
   });
+  trackDraft(form, 'Edit snooze', () => form.remove());
   title.focus();
 }
 
@@ -2315,12 +2337,19 @@ async function recoveryEditor(listed: Job, content: HTMLElement, view: State): P
   }
 }
 
-function renderHistory(content: HTMLElement, view = state): void {
-  const { send } = viewCommands(view);
+function renderHistory(content: HTMLElement): void {
   content.append(
     node('h1', 'Snooze history'),
     node('p', 'Revisit a completed snooze or schedule its saved template again.', 'hint'),
   );
+  const results = group('stack');
+  content.append(results);
+  watchList((current) => renderHistoryResults(content, results, current));
+}
+
+function renderHistoryResults(content: HTMLElement, results: HTMLElement, view: State) {
+  const { send } = viewCommands(view);
+  results.replaceChildren();
   const list = node('div', '', 'list');
   const pageSize = 100;
   const pageCount = Math.ceil(view.history.length / pageSize);
@@ -2387,6 +2416,7 @@ function renderHistory(content: HTMLElement, view = state): void {
           };
           when.addEventListener('input', validate);
           form.append(warning, save);
+          trackDraft(form, 'Snooze this template again', () => form.remove());
           validate();
           const submissions = new Map<number, string>();
           form.addEventListener('submit', (e) => {
@@ -2437,8 +2467,8 @@ function renderHistory(content: HTMLElement, view = state): void {
   if (pageCount > 1) {
     const turnPage = (delta: number) => {
       historyPage += delta;
-      renderDashboard();
-      document.querySelector<HTMLElement>('.history-pages span')?.focus();
+      renderHistoryResults(content, results, state);
+      results.querySelector<HTMLElement>('.history-pages span')?.focus();
     };
     const newer = button('Newer history', () => turnPage(-1), 'small');
     const older = button('Older history', () => turnPage(1), 'small');
@@ -2446,9 +2476,9 @@ function renderHistory(content: HTMLElement, view = state): void {
     older.disabled = historyPage === pageCount - 1;
     const position = node('span', `Page ${historyPage + 1} of ${pageCount}`);
     position.tabIndex = -1;
-    content.append(group('row history-pages', newer, position, older));
+    results.append(group('row history-pages', newer, position, older));
   }
-  content.append(list);
+  results.append(list);
 }
 
 function archiveFileForm(view: State | undefined): HTMLFormElement {
@@ -2521,13 +2551,18 @@ function preservedRecords(records: State['quarantine'], pageSize: number) {
     next.disabled = offset + visible.length >= records.length;
   }
   section.append(list);
-  if (records.length > pageSize) section.append(group('row', previous, range, next));
-  show(0);
-  return section;
+  const pager = group('row', previous, range, next);
+  section.append(pager);
+  const update = (current: State['quarantine']) => {
+    records = current;
+    pager.hidden = records.length <= pageSize;
+    show(Math.max(0, Math.min(page, Math.ceil(records.length / pageSize) - 1)));
+  };
+  update(records);
+  return { element: section, update };
 }
 
 function renderData(content: HTMLElement): void {
-  const { send } = viewCommands(state);
   content.append(
     node('h1', 'Import & backups'),
     node(
@@ -2552,81 +2587,125 @@ function renderData(content: HTMLElement): void {
         },
         'primary',
       ),
-      button('Show local backups', async () => {
-        const r = await send({ type: 'backups' });
-        const entries = Array.isArray(r.data) ? r.data : [];
-        backupList.replaceChildren(
-          node('h2', 'Local recovery snapshots'),
-          node(
-            'p',
-            'A previous snapshot can bring back snoozes that have already opened or were deleted. Export the current state first. Restored jobs remain paused for review.',
-            'notice',
-          ),
-        );
-        if (!entries.length)
-          backupList.append(node('p', 'No recovery snapshots are available yet.', 'hint'));
-        entries.forEach((raw: unknown, i: number) => {
-          const v = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-          const index = typeof v.index === 'number' ? v.index : i;
-          const count = Array.isArray(v.jobs)
-            ? v.jobs.length
-            : typeof v.jobs === 'number'
-              ? v.jobs
-              : 'unknown';
-          const summary = `Snapshot ${index + 1} · ${count} jobs${typeof v.revision === 'number' ? ` · revision ${v.revision}` : ''}${typeof v.at === 'number' ? ` · ${formatTime(v.at)}` : ''}`;
-          backupList.append(
-            group(
-              'backup-row',
-              node('span', summary),
-              button(
-                'Review restore',
-                () => {
-                  backupList.querySelector('[data-restore-confirmation]')?.remove();
-                  const confirm = group(
-                    'notice stack',
-                    node(
-                      'p',
-                      `Restore ${summary.toLowerCase()}? Current schedules may differ. The current state is retained as a recovery snapshot.`,
-                    ),
-                  );
-                  const ack = checkbox(
-                    'I exported my current state and want to restore this snapshot.',
-                  );
-                  confirm.append(
-                    ack.label,
-                    button(
-                      'Restore paused',
-                      async () => {
-                        if (!ack.input.checked)
-                          throw new Error('Confirm that you exported the current state first.');
-                        await send({
-                          type: 'restore-backup',
-                          index,
-                          token: typeof v.token === 'string' ? v.token : undefined,
-                        });
-                        lastImportedText = '';
-                        renderDashboard();
-                        feedback('Snapshot restored. Review paused snoozes before activating.');
-                      },
-                      'danger',
-                    ),
-                  );
-                  trackDraft(confirm, 'snapshot restoration', () => confirm.remove());
-                  confirm.dataset.restoreConfirmation = '';
-                  backupList.append(confirm);
-                },
-                'small',
-              ),
-            ),
-          );
-        });
-      }),
+      button('Show local backups', () => showBackups(state)),
     ),
   );
   const backupList = group('stack');
-  const archive = node('details');
-  archive.append(node('summary', 'Restore a complete Snoozer backup'), archiveFileForm(state));
-  content.append(backupList, archive);
+  const confirmed = node('div');
+  let showingBackups = false;
+  let backupRequest = 0;
+  async function showBackups(view: State) {
+    showingBackups = true;
+    const request = ++backupRequest;
+    const { send } = viewCommands(view);
+    const r = await send({ type: 'backups' });
+    if (request !== backupRequest || !backupList.isConnected) return;
+    const entries = Array.isArray(r.data) ? r.data : [];
+    backupList.replaceChildren(
+      node('h2', 'Local recovery snapshots'),
+      node(
+        'p',
+        'A previous snapshot can bring back snoozes that have already opened or were deleted. Export the current state first. Restored jobs remain paused for review.',
+        'notice',
+      ),
+    );
+    if (!entries.length)
+      backupList.append(node('p', 'No recovery snapshots are available yet.', 'hint'));
+    entries.forEach((raw: unknown, i: number) => {
+      const v = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+      const index = typeof v.index === 'number' ? v.index : i;
+      const count = Array.isArray(v.jobs)
+        ? v.jobs.length
+        : typeof v.jobs === 'number'
+          ? v.jobs
+          : 'unknown';
+      const summary = `Snapshot ${index + 1} · ${count} jobs${typeof v.revision === 'number' ? ` · revision ${v.revision}` : ''}${typeof v.at === 'number' ? ` · ${formatTime(v.at)}` : ''}`;
+      backupList.append(
+        group(
+          'backup-row',
+          node('span', summary),
+          button(
+            'Review restore',
+            () => {
+              confirmed.replaceChildren();
+              const confirm = group(
+                'notice stack',
+                node(
+                  'p',
+                  `Restore ${summary.toLowerCase()}? Current schedules may differ. The current state is retained as a recovery snapshot.`,
+                ),
+              );
+              const ack = checkbox(
+                'I exported my current state and want to restore this snapshot.',
+              );
+              confirm.append(
+                ack.label,
+                button(
+                  'Restore paused',
+                  async () => {
+                    if (!ack.input.checked)
+                      throw new Error('Confirm that you exported the current state first.');
+                    await send({
+                      type: 'restore-backup',
+                      index,
+                      token: typeof v.token === 'string' ? v.token : undefined,
+                    });
+                    lastImportedText = '';
+                    renderDashboard();
+                    feedback('Snapshot restored. Review paused snoozes before activating.');
+                  },
+                  'danger',
+                ),
+              );
+              trackDraft(confirm, 'snapshot restoration', () => confirm.remove());
+              confirmed.append(confirm);
+            },
+            'small',
+          ),
+        ),
+      );
+    });
+  }
+  const forms = group('stack');
+  const records = node('details');
+  const summary = node('summary');
+  const savedRecords = preservedRecords([], 100);
+  records.append(
+    summary,
+    savedRecords.element,
+    node(
+      'p',
+      'The complete raw records are included in Export everything. They are never silently discarded.',
+      'hint',
+    ),
+  );
+  content.append(backupList, confirmed, forms, records);
+  watchList((current) => {
+    const count = current.quarantine.length;
+    records.hidden = !count;
+    summary.textContent = `${count} preserved ${count === 1 ? 'record needs' : 'records need'} review`;
+    savedRecords.update(current.quarantine);
+    if (showingBackups) void run(() => showBackups(current));
+    if (
+      !forms.childElementCount ||
+      (!hasDraft() &&
+        !forms.contains(document.activeElement) &&
+        !forms.querySelector('details[open]'))
+    ) {
+      forms.replaceChildren();
+      const archive = node('details');
+      archive.append(
+        node('summary', 'Restore a complete Snoozer backup'),
+        archiveFileForm(current),
+      );
+      forms.append(archive);
+      renderImportForm(forms, current);
+    }
+  });
+}
+
+function renderImportForm(content: HTMLElement, view: State) {
+  const { send } = viewCommands(view);
   const form = node('form', '', 'editor');
   form.append(node('h2', 'Import snoozes'));
   const file = input('file');
@@ -2636,7 +2715,7 @@ function renderData(content: HTMLElement): void {
   text.spellcheck = false;
   const previewArea = group('stack');
   text.value = lastImportedText;
-  const reviewedGrouping = state.settings.groupMatchingSchedules;
+  const reviewedGrouping = view.settings.groupMatchingSchedules;
   const groupImported = checkbox(
     'Group matching schedules in the list after import',
     Boolean(reviewedGrouping),
@@ -2650,7 +2729,6 @@ function renderData(content: HTMLElement): void {
   groupImported.input.setAttribute('aria-describedby', importGroupingHelp.id);
   let redrawPreview: (() => void) | undefined;
   groupImported.input.addEventListener('change', () => {
-    form.dataset.importDraft = '';
     redrawPreview?.();
   });
   let draftVersion = 0;
@@ -2658,7 +2736,6 @@ function renderData(content: HTMLElement): void {
   const invalidatePreview = () => {
     draftVersion++;
     readingFile = false;
-    form.dataset.importDraft = '';
     previewArea.replaceChildren();
     redrawPreview = undefined;
   };
@@ -2666,10 +2743,18 @@ function renderData(content: HTMLElement): void {
     text.value = file.value = lastImportedText = '';
     groupImported.input.checked = Boolean(reviewedGrouping);
     invalidatePreview();
-    delete form.dataset.importDraft;
     feedback('');
   };
-  const importDraft = trackDraft(form, 'the import preview', discardImport);
+  const importDraft = trackDraft(
+    form,
+    'the import preview',
+    discardImport,
+    () =>
+      text.value !== lastImportedText ||
+      Boolean(file.files?.length) ||
+      groupImported.input.checked !== Boolean(reviewedGrouping) ||
+      Boolean(redrawPreview),
+  );
   file.addEventListener('change', () => {
     void run(async () => {
       invalidatePreview();
@@ -2707,7 +2792,6 @@ function renderData(content: HTMLElement): void {
         () => {
           discardImport();
           importDraft.clear();
-          if (pendingRefresh) void refresh(true);
         },
         'quiet',
       ),
@@ -2826,8 +2910,9 @@ function renderData(content: HTMLElement): void {
             : '';
       };
       redrawPreview();
+      importDraft.change();
       previewArea.append(list, previewCount);
-      if (data.quarantine.length) previewArea.append(preservedRecords(data.quarantine, 10));
+      if (data.quarantine.length) previewArea.append(preservedRecords(data.quarantine, 10).element);
       previewArea.append(
         node(
           'p',
@@ -2924,24 +3009,6 @@ function renderData(content: HTMLElement): void {
     }, preview);
   });
   content.append(form);
-  if (state.quarantine.length) {
-    const details = node('details');
-    details.append(
-      node(
-        'summary',
-        `${state.quarantine.length} preserved ${state.quarantine.length === 1 ? 'record needs' : 'records need'} review`,
-      ),
-    );
-    details.append(
-      preservedRecords(state.quarantine, 100),
-      node(
-        'p',
-        'The complete raw records are included in Export everything. They are never silently discarded.',
-        'hint',
-      ),
-    );
-    content.append(details);
-  }
 }
 
 function renderSettings(content: HTMLElement): void {
@@ -3081,21 +3148,20 @@ function renderSettings(content: HTMLElement): void {
     Object.entries(readControls()).filter(
       ([key, value]) => !Object.is(value, original[key as keyof typeof original]),
     );
-  const updateDraft = () => {
-    settingsDirty = changedControls().length > 0;
-    if (!settingsDirty) settingsDraft.clear();
-    feedback('');
-  };
-  const settingsDraft = trackDraft(form, 'Settings', () => {
-    settingsDirty = false;
-    // Rebuild just this form. The independent action that requested the discard stays connected.
-    const replacement = node('section');
-    renderSettings(replacement);
-    form.replaceWith(replacement.querySelector('form')!);
-    feedback('');
-  });
-  form.addEventListener('input', updateDraft);
-  form.addEventListener('change', updateDraft);
+  trackDraft(
+    form,
+    'Settings',
+    () => {
+      // Keep the independent action that requested the discard connected.
+      const replacement = node('section');
+      renderSettings(replacement);
+      form.replaceWith(replacement.querySelector('form')!);
+      feedback('');
+    },
+    () => changedControls().length > 0,
+  );
+  form.addEventListener('input', () => feedback(''));
+  form.addEventListener('change', () => feedback(''));
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     void run(async () => {
@@ -3202,10 +3268,6 @@ async function start(): Promise<void> {
     });
   window.addEventListener('focus', () => {
     if (!popup) void run(() => refresh());
-  });
-  document.addEventListener('focusout', () => {
-    if (pendingRefresh && !root.querySelector('[data-job-editor]'))
-      queueMicrotask(() => void run(() => refresh()));
   });
 }
 

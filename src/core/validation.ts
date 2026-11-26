@@ -196,7 +196,6 @@ export function validateJob(v: unknown): asserts v is Job {
   if (
     v.bounds !== undefined &&
     (!record(v.bounds) ||
-      (v.bounds.state !== undefined && v.bounds.state !== 'maximized') ||
       !integer(v.bounds.left, -100000, 100000) ||
       !integer(v.bounds.top, -100000, 100000) ||
       !integer(v.bounds.width, 100, 100000) ||

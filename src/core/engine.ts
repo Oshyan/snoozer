@@ -1,6 +1,5 @@
 import {
   MAX_JOBS,
-  capturedGroupKey,
   canManageSchedule,
   eligibleUrl,
   isFileUrl,
@@ -383,6 +382,7 @@ export class Engine {
             windowId: c.windowId,
             tabId: c.tabId,
             expectedUrl: c.expectedUrl,
+            activeTabId: c.activeTabId,
             requestId: c.requestId,
             wakeAt,
             derivedWake: Boolean(
@@ -948,15 +948,16 @@ export class Engine {
     if (window.incognito || window.type !== 'normal')
       throw new Error('Only normal, non-private browser windows can be snoozed.');
     let tabs = (await this.browser.tabs(r.windowId)).sort((a, b) => a.index - b.index);
-    if (r.tabId !== undefined && !tabs.some((tab) => tab.id === r.tabId))
-      throw new Error('The selected tab closed or moved. Choose the target again.');
-    if (
-      r.expectedUrl !== undefined &&
-      !tabs.some((tab) => tab.id === r.tabId && matchesSource(tab, r.windowId, r.expectedUrl!))
-    )
-      throw new Error('The selected page changed. Open Snoozer again on the page you want.');
-    if (r.scope === 'tab') tabs = tabs.filter((t) => t.id === r.tabId);
-    else if (r.scope === 'selected') {
+    const active =
+      tabs.find((tab) => r.activeTabId !== undefined && tab.id === r.activeTabId) ??
+      tabs.find((tab) => tab.active);
+    if (r.scope === 'tab') {
+      const tab = tabs.find((t) => t.id === r.tabId);
+      if (!tab) throw new Error('The selected tab closed or moved. Choose the target again.');
+      if (r.expectedUrl !== undefined && !matchesSource(tab, r.windowId, r.expectedUrl))
+        throw new Error('The selected page changed. Open Snoozer again on the page you want.');
+      tabs = [tab];
+    } else if (r.scope === 'selected') {
       if (!Array.isArray(r.selectedTabs) || !r.selectedTabs.length)
         throw new Error('Select the tabs to snooze and try again.');
       const available = new Map(tabs.map((tab) => [tab.id, tab]));
@@ -993,27 +994,19 @@ export class Engine {
       throw new Error(
         'One of these tabs already belongs to an unfinished snooze. Check Recovery or wait for it to finish.',
       );
-    const members: Member[] = [];
-    for (const tab of eligible) {
-      let group: Member['group'];
-      if (tab.groupId !== undefined && tab.groupId >= 0) {
-        const g = await this.browser.group(tab.groupId);
-        group = {
-          id: capturedGroupKey(session, r.windowId, g.id),
-          title: g.title ?? '',
-          color: g.color,
-          collapsed: g.collapsed,
-        };
-      }
-      members.push({
+    const groupIds = [...new Set(eligible.map((tab) => tab.groupId).filter((id) => id >= 0))];
+    const groups = await this.browser.captureGroups(session, r.windowId, groupIds);
+    const members = eligible.map((tab): Member => {
+      const group = groups.get(tab.groupId);
+      return {
         id: id(),
         url: tab.url!,
         title: tab.title ?? tab.url!,
         pinned: tab.pinned ?? false,
-        active: tab.active ?? false,
+        active: tab.id === active?.id,
         ...(group ? { group } : {}),
-      });
-    }
+      };
+    });
     const bundle = r.scope === 'window' || r.bundle;
     const parts = bundle ? [members] : members.map((m) => [m]);
     const created: Job[] = [];

@@ -1,5 +1,4 @@
 import {
-  capturedGroupKey,
   eligibleUrl,
   isFileUrl,
   matchesDestination,
@@ -19,7 +18,11 @@ export interface Browser {
   tabs(windowId?: number): Promise<chrome.tabs.Tab[]>;
   tab(id: number): Promise<chrome.tabs.Tab | undefined>;
   window(id: number): Promise<chrome.windows.Window>;
-  group(id: number): Promise<chrome.tabGroups.TabGroup>;
+  captureGroups(
+    session: string,
+    windowId: number,
+    ids: number[],
+  ): Promise<Map<number, NonNullable<Member['group']>>>;
   requestClose(id: number, windowId: number, url: string): Promise<{ closed: Promise<void> }>;
   birth?(marker: string): Promise<Destination | undefined>;
   forgetBirth?(marker: string): Promise<void>;
@@ -101,8 +104,32 @@ export class ChromeBrowser implements Browser {
   window(id: number) {
     return chrome.windows.get(id);
   }
-  group(id: number) {
-    return chrome.tabGroups.get(id);
+  private async groupSources(session: string, windowId: number, ids: number[]) {
+    const saved = ids.length
+      ? await chrome.storage.session.get<Record<string, string>>(
+          ids.map((id) => 'group-source:' + id),
+        )
+      : {};
+    return new Map(
+      ids.map((id) => [id, saved['group-source:' + id] ?? `${session}:${windowId}:${id}`]),
+    );
+  }
+  async captureGroups(session: string, windowId: number, ids: number[]) {
+    const [sources, groups] = await Promise.all([
+      this.groupSources(session, windowId, ids),
+      Promise.all(ids.map((id) => chrome.tabGroups.get(id))),
+    ]);
+    return new Map(
+      groups.map((g) => [
+        g.id,
+        {
+          id: sources.get(g.id)!,
+          title: g.title ?? '',
+          color: g.color,
+          collapsed: g.collapsed,
+        },
+      ]),
+    );
   }
   async requestClose(id: number, windowId: number, url: string) {
     const tab = await this.tab(id);
@@ -337,25 +364,19 @@ export class ChromeBrowser implements Browser {
       const remaining = members.filter((id) => present.has(id));
       if (!remaining.length) continue;
       const liveGroups = [...new Set(tabs.map((t) => t.groupId).filter((id) => id >= 0))];
-      const nativeSource = job.kind === 'tab' && /^[a-f0-9-]{36}:\d+:\d+$/i.test(meta.id);
-      let groupId = nativeSource
-        ? liveGroups.find(
-            (id) => capturedGroupKey(job.occurrence!.session, windowId, id) === meta.id,
-          )
+      const nativeSource = /^[a-f0-9-]{36}:\d+:\d+$/i.test(meta.id);
+      const sources = nativeSource
+        ? await this.groupSources(job.occurrence!.session, windowId, liveGroups)
         : undefined;
-      if (nativeSource && groupId === undefined && liveGroups.length) {
-        const sources = await chrome.storage.session.get(
-          liveGroups.map((id) => 'group-source:' + id),
-        );
-        groupId = liveGroups.find((id) => sources['group-source:' + id] === meta.id);
-      }
+      let groupId = liveGroups.find((id) => sources?.get(id) === meta.id);
       if (groupId !== undefined) {
         await chrome.tabs.group({
           groupId,
           tabIds: remaining as [number, ...number[]],
         });
         // Activating a tab in a collapsed group would expand the user's group.
-        if (activate >= 0 && (await this.group(groupId)).collapsed) activate = -1;
+        if (remaining.includes(ids[activate]) && (await chrome.tabGroups.get(groupId)).collapsed)
+          activate = -1;
         continue;
       }
       groupId = await chrome.tabs.group({

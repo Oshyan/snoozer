@@ -16,9 +16,36 @@ function localDrafts() {
   return [...dirty];
 }
 (window as DraftWindow).snoozerDrafts = localDrafts;
-export const hasDraft = () => localDrafts().length > 0;
+export const hasDraft = (name?: string) =>
+  localDrafts().some((draft) => !name || draft.name === name);
 
-export function trackDraft(area: HTMLElement, name: string, discard: () => void) {
+// Hidden schedule fields retain choices across modes. Include those and incomplete native input.
+export function formChanged(area: HTMLElement) {
+  const values = () =>
+    JSON.stringify(
+      Array.from(
+        area.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+          'input,select,textarea',
+        ),
+        (field) => {
+          if (field instanceof HTMLInputElement) {
+            if (field.type === 'checkbox' || field.type === 'radio') return field.checked;
+            if (field.validity.badInput) return { incomplete: true };
+          }
+          return field.value;
+        },
+      ),
+    );
+  const original = values();
+  return () => values() !== original;
+}
+
+export function trackDraft(
+  area: HTMLElement,
+  name: string,
+  discard: () => void,
+  changed = formChanged(area),
+) {
   const clear = () => dirty.delete(draft);
   const draft: Draft = {
     documentKey,
@@ -32,7 +59,8 @@ export function trackDraft(area: HTMLElement, name: string, discard: () => void)
   };
   const change = () => {
     draft.revision++;
-    dirty.add(draft);
+    if (changed()) dirty.add(draft);
+    else clear();
   };
   const related = (element: Element) => owners.set(element, draft);
   related(area);
@@ -148,7 +176,7 @@ export function installDraftGuard() {
         }
         beforeDraftAction(
           null,
-          () => respond(true),
+          () => respond({ allowed: true, tabId: tab?.id, windowId: tab?.windowId }),
           () => respond(false),
         );
       })().catch(() => respond(false));
@@ -166,7 +194,12 @@ export function installDraftGuard() {
           type === 'submit' && target instanceof HTMLFormElement
             ? target
             : target.closest<HTMLElement>(controls);
-        if (!control || !conflicts(ownerOf(control)).length) return;
+        if (
+          !control ||
+          control.matches('nav [aria-current="page"]') ||
+          !conflicts(ownerOf(control)).length
+        )
+          return;
         if (type === 'auxclick' && (event as MouseEvent).button !== 1) return;
         event.preventDefault();
         event.stopImmediatePropagation();

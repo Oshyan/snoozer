@@ -8,6 +8,28 @@ Prioritize wrong-target actions, lost schedules, silent missed wakes and failure
 
 Prefer a test that exercises one decision across entry points or event orderings. Keep separate browser cases when they prove different external effects, such as an alarm firing, a worker stopping, or a change to a real tab. Remove examples whose guarantees another test already covers.
 
+## Comparing release candidates
+
+Run the same changed-workflow tests against the last published or qualified build and the candidate in separate disposable profiles. Use the same fixtures and expectations for both. Record newly passing cases, passing controls, and any regressions separately. After the full suite, have an independent reviewer exercise related workflows outside the original reproductions.
+
+Run `npm run test:workflows` for the candidate. Set `SNOOZER_TEST_EXTENSION_DIR` to the absolute path of an isolated build of the previous revision and run the same command for the comparison. Both runs use fresh browser profiles. Keep that build outside any folder loaded in your everyday Chrome profile.
+
+| Ordinary workflow                                                                                                                     | Observable result                                                                                                                                             |
+| ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Choose a tab, a selection or a window through the toolbar, a context menu or a keyboard command. Continue after a draft confirmation. | The saved URLs, source tabs left open, active member and destination match the chosen scope. An intentional new selection in a detached chooser takes effect. |
+| Search or edit while another view changes Scheduled tabs, History or backup records.                                                  | Matching rows and available actions reflect the update. The search, caret and draft survive. Leaving a reverted edit needs no confirmation.                   |
+| Pick a day, choose a repeat pattern, edit its fields, then save.                                                                      | The selected day supplies the initial pattern. Explicit edits survive, and the first saved wake matches the preview.                                          |
+| Restore grouped tabs across multiple snoozes, individually and as part of a window.                                                   | Tabs returning to the same destination rejoin their group. An unrelated group with identical appearance stays separate.                                       |
+| Open previously accepted saved data, then preview and restore an export of it.                                                        | Supported schedules and unrelated jobs remain accessible. Older optional metadata survives the round trip.                                                    |
+
+## Release candidate 0.1.45
+
+The fixed comparison set passed 26 of 45 checks on 0.1.44 and all 45 on 0.1.45. The set concentrates on the workflows affected by this change. It includes related cases that exercise the same defect through different user actions.
+
+An independent reviewer ran five additional workflows against both builds. One passed on 0.1.44, four on the first 0.1.45 candidate, and all five on the final candidate. The intermediate regression involved cancelling a History editor after another snooze woke. Keeping History rows current while the editor stays open resolved it.
+
+The complete qualification passed formatting, type checking, the build, 293 unit tests and 236 disposable browser tests. Browser tests ran in Chrome for Testing 159.0.8154.6 with retries disabled. Keyboard and context-menu tests invoke the extension's registered handlers. Chrome performs the tab selection, capture, closure and restoration.
+
 ## Release candidate 0.1.39
 
 Formatting, type checking, the build, 290 unit tests and 199 disposable Chrome tests passed with zero browser retries. On 0.1.38, five regression checks failed and both window-membership controls passed. All seven passed on 0.1.39, along with a check for a file-permission change after partial delivery. Those eight checks also passed separately in Playwright’s bundled browser.

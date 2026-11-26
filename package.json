@@ -1,6 +1,6 @@
 {
   "name": "snoozer",
-  "version": "0.1.44",
+  "version": "0.1.45",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:browser": "playwright test",
+    "test:workflows": "playwright test invocation-target.spec.ts bundled-tabs.spec.ts custom-schedule.spec.ts dashboard-refresh.spec.ts streamed-backup.spec.ts time-zone-upgrade.spec.ts",
     "check": "npm run typecheck && npm test && npm run build",
     "format": "prettier --write .",
     "format:check": "prettier --check ."

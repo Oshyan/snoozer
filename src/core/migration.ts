@@ -1,4 +1,3 @@
-import { Temporal } from '@js-temporal/polyfill';
 import type {
   ImportPreview,
   ImportPlan,
@@ -428,13 +427,6 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
     checkNativeStateDepth({ jobs: result.jobs, quarantine: result.quarantine });
   return result;
 }
-/** Display helper for migration previews, with explicit timezone offset. */
-export function describeInstant(epoch: number, zone: string): string {
-  return Temporal.Instant.fromEpochMilliseconds(epoch)
-    .toZonedDateTimeISO(resolveTimezone(zone))
-    .toString({ smallestUnit: 'second' });
-}
-
 /** Explicit replacement restore, distinct from additive migration/import.
  * Preserves settings, history, trash, IDs, import ledger and unknown metadata.
  * Every actionable job is paused and all browser identities are archival only.
@@ -539,11 +531,7 @@ function importFingerprint(job: Job): string {
  * One representative existing match per incoming record bounds output even
  * when both collections deliberately contain many identical schedules.
  */
-export function findImportConflicts(incoming: Job[], existing: Job[]): ImportConflict[] {
-  return importOverlap(incoming, existing).conflicts;
-}
-
-function importOverlap(incoming: Job[], existing: Job[]) {
+export function importOverlap(incoming: Job[], existing: Job[]) {
   // Each matching job identity appears once in the plan, even when both sides
   // contain thousands of equivalent schedules.
   const groups = new Map<string, { incoming: Job[]; existing: Job[] }>();

@@ -1,4 +1,4 @@
-import { expect, test } from './harness';
+import { expect, syntheticJob, test } from './harness';
 import { archiveParts } from '../../src/core/archive-stream';
 import { emptyState } from '../../src/core/model';
 
@@ -7,6 +7,13 @@ test('a streamed complete backup restores atomically through the dashboard file 
 }) => {
   const original = await app.captureWindow(['https://example.com/preserve']);
   const archive = emptyState();
+  archive.jobs = [
+    syntheticJob(1),
+    syntheticJob(2, {
+      kind: 'window',
+      bounds: { left: 0, top: 0, width: 800, height: 600, state: 'normal' },
+    }),
+  ];
   archive.settings.morning = '10:15';
   archive.quarantine = [
     { source: 'Example', reason: 'Preserved evidence', raw: 'Example 💤'.repeat(9000) },
@@ -32,5 +39,7 @@ test('a streamed complete backup restores atomically through the dashboard file 
   await choose(text);
   await expect.poll(async () => (await app.state()).settings.morning).toBe('10:15');
   expect((await app.state()).quarantine).toEqual(archive.quarantine);
-  expect((await app.state()).jobs).toHaveLength(0);
+  expect(
+    (await app.state()).jobs.map(({ id, status, bounds }) => ({ id, status, bounds })),
+  ).toEqual(archive.jobs.map(({ id, bounds }) => ({ id, status: 'paused', bounds })));
 });

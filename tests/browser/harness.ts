@@ -12,6 +12,8 @@ import { join, resolve } from 'node:path';
 import type { Command, Job, Response, State } from '../../src/core/model';
 import { emptyState } from '../../src/core/model';
 
+export const testBuild = resolve(process.env.SNOOZER_TEST_EXTENSION_DIR ?? 'dist');
+
 export class ExtensionHarness {
   context!: BrowserContext;
   page!: Page;
@@ -21,7 +23,7 @@ export class ExtensionHarness {
     readonly desktop: 'default' | 'wide' | 'narrow' = 'default',
     readonly observeHistory = false,
     readonly installedProfile = false,
-    readonly extensionDirectory = resolve('dist'),
+    readonly extensionDirectory = testBuild,
   ) {}
 
   async launch(): Promise<void> {

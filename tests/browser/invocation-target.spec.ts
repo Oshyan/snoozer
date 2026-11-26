@@ -1,7 +1,7 @@
 import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { ExtensionHarness, expect, test as base } from './harness';
+import { join } from 'node:path';
+import { ExtensionHarness, expect, test as base, testBuild } from './harness';
 
 type Listeners = {
   invokeNotification: (id: string) => void;
@@ -18,7 +18,7 @@ const test = base.extend<{ app: ExtensionHarness }>({
     const extension = join(temp, 'extension');
     const app = new ExtensionHarness(join(temp, 'profile'), 'default', false, false, extension);
     try {
-      await cp(resolve('dist'), extension, { recursive: true });
+      await cp(testBuild, extension, { recursive: true });
       const path = join(extension, 'background.js');
       const worker = await readFile(path, 'utf8');
       const capture = `for (const [key, event] of [['invokeNotification', chrome.notifications.onClicked], ['invokeMenu', chrome.contextMenus.onClicked], ['invokeShortcut', chrome.commands.onCommand]]) {
@@ -341,3 +341,147 @@ test('a browser shortcut resolves pending edits before closing its original targ
     .toEqual(['https://example.com/invoked']);
   expect((await app.state()).settings.morning).toBe(saved);
 });
+
+async function reviewedSourceTabs(app: ExtensionHarness) {
+  const urls = ['first', 'second', 'other'].map((name) => 'https://example.com/review/' + name);
+  for (const url of urls) {
+    const page = await app.context.newPage();
+    await page.goto(url);
+  }
+  await app.page.bringToFront();
+  await app.page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await app.page.getByLabel('Morning', { exact: true }).fill('08:17');
+  const sources = (await app.tabs()).filter((tab) => urls.includes(tab.url!));
+  await app.page.evaluate(
+    (tabs) =>
+      chrome.tabs.highlight({ windowId: tabs[0].windowId, tabs: [tabs[1].index, tabs[0].index] }),
+    sources,
+  );
+  return sources;
+}
+
+for (const mode of [
+  'independent',
+  'repeat bundle',
+  'change selection',
+  'member navigated',
+] as const) {
+  test(
+    'the chooser uses the selected pages after a browser draft review: ' + mode,
+    async ({ app }) => {
+      if (mode === 'repeat bundle')
+        await app.command({
+          type: 'schedule-link',
+          url: 'https://example.com/previous',
+          requestId: 'previous',
+          wakeAt: Date.now() + 86400000,
+          preset: 'tomorrow',
+        });
+      const sources = await reviewedSourceTabs(app);
+      const opened = chooser(app, sources[0]);
+      await app.page.getByRole('button', { name: 'Discard and continue' }).click();
+      const popup = await opened;
+      await popup.getByRole('combobox', { name: 'Tabs to snooze' }).selectOption('selected');
+      if (mode === 'change selection') {
+        await app.page.evaluate(
+          (tab) => chrome.tabs.highlight({ windowId: tab.windowId, tabs: [tab.index] }),
+          sources[2],
+        );
+      }
+      if (mode === 'member navigated') {
+        const member = app.context.pages().find((page) => page.url() === sources[1].url)!;
+        await member.goto('https://example.com/replaced');
+      }
+      if (mode === 'repeat bundle') {
+        await popup
+          .getByLabel('Wake selected tabs together in a new window', { exact: true })
+          .check();
+        await popup.getByRole('button', { name: 'Repeat last', exact: true }).click();
+      } else await popup.locator('[data-preset="tomorrow"]').click();
+      if (mode === 'member navigated') {
+        await expect(popup.getByRole('status')).toContainText('A selected page changed');
+        expect((await app.state()).jobs).toEqual([]);
+        expect((await app.tabs()).filter((t) => sources.some((s) => s.id === t.id))).toHaveLength(
+          3,
+        );
+        return;
+      }
+      await expect(popup.getByRole('status')).toContainText('Saved for');
+      const expected = mode === 'change selection' ? sources.slice(2) : sources.slice(0, 2);
+      const captures = (await app.state()).jobs.filter(
+        (j) => j.members[0].url !== 'https://example.com/previous',
+      );
+      expect(captures.map((j) => j.kind)).toEqual(
+        mode === 'repeat bundle' ? ['window'] : expected.map(() => 'tab'),
+      );
+      expect(captures.flatMap((j) => j.members.map((m) => [m.url, m.active]))).toEqual(
+        expected.map((t) => [
+          t.url,
+          t.id === (mode === 'change selection' ? sources[2].id : sources[1].id),
+        ]),
+      );
+      expect(
+        (await app.tabs()).filter((t) => expected.some((original) => original.id === t.id)),
+      ).toHaveLength(0);
+    },
+  );
+}
+
+test('a reviewed whole-window command preserves its active page and includes arrivals', async ({
+  app,
+}) => {
+  const sources = await reviewedSourceTabs(app);
+  await (
+    await app.worker()
+  ).evaluate(
+    (target) =>
+      (globalThis as typeof globalThis & Listeners).invokeShortcut(
+        'snooze-window-tomorrow',
+        target,
+      ),
+    sources[1],
+  );
+  await app.page.getByRole('dialog').waitFor();
+  const arrival = 'https://example.com/new-member';
+  await app.page.evaluate(
+    ({ windowId, url }) => chrome.tabs.create({ windowId, url, active: false }),
+    { windowId: sources[0].windowId, url: arrival },
+  );
+  await app.waitForUrls([arrival]);
+  await app.page.getByRole('button', { name: 'Discard and continue' }).click();
+  await expect.poll(async () => (await app.state()).jobs[0]?.status).toBe('scheduled');
+  const [job] = (await app.state()).jobs;
+  const urls = [...sources.map((t) => t.url!), arrival];
+  expect(job.members.map((m) => m.url)).toEqual(urls);
+  expect(job.members.filter((m) => m.active).map((m) => m.url)).toEqual([sources[1].url]);
+  await app.command({ type: 'wake', ids: [job.id] });
+  await app.waitForUrls(urls);
+  expect(
+    (await app.tabs()).filter((t) => urls.includes(t.url!) && t.active).map((t) => t.url),
+  ).toEqual([sources[1].url]);
+});
+
+for (const scope of ['selected', 'window'] as const) {
+  test(
+    'a detached chooser binds ' + scope + ' independently of its original tab',
+    async ({ app }) => {
+      const urls = ['origin', 'chosen', 'sibling'].map((s) => 'https://example.com/scope/' + s);
+      const win = await app.createWindow(urls);
+      const tabs = (await app.tabs()).filter((t) => t.windowId === win.id);
+      const popup = await chooser(app, tabs[0]);
+      await popup.getByRole('combobox', { name: 'Tabs to snooze' }).selectOption(scope);
+      await app.page.evaluate(async (tabs) => {
+        await chrome.tabs.remove(tabs[0].id!);
+        const current = await chrome.tabs.get(tabs[1].id!);
+        await chrome.tabs.highlight({ windowId: current.windowId, tabs: [current.index] });
+      }, tabs);
+      await popup.locator('[data-preset="tomorrow"]').click();
+      await expect(popup.getByRole('status')).toContainText('Saved for');
+      const expected = scope === 'selected' ? urls.slice(1, 2) : urls.slice(1);
+      expect((await app.state()).jobs.flatMap((j) => j.members.map((m) => m.url))).toEqual(
+        expected,
+      );
+      expect((await app.tabs()).filter((t) => expected.includes(t.url!))).toHaveLength(0);
+    },
+  );
+}

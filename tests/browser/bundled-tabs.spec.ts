@@ -276,7 +276,26 @@ for (const keepOriginal of [true, false]) {
     const groupOfOther = (await app.tabs()).find((tab) => tab.id === ids[3])!.groupId;
     const jobs = (await app.state()).jobs;
     expect(jobs).toHaveLength(2);
-    await app.command({ type: 'wake', ids: jobs.map((job) => job.id) });
+    // Wake one member, snooze it again, then wake both. Identity must survive
+    // the intermediate capture even when its replacement group disappears.
+    await app.command({ type: 'wake', ids: [jobs[0].id] });
+    const firstUrl = jobs[0].members[0].url;
+    await app.waitForUrls([firstUrl]);
+    const first = (await app.tabs()).find((t) => t.url === firstUrl)!;
+    await app.command({
+      type: 'capture',
+      request: {
+        scope: 'tab',
+        tabId: first.id!,
+        expectedUrl: firstUrl,
+        windowId: first.windowId,
+        wakeAt: Date.now() + 3600000,
+        requestId: crypto.randomUUID(),
+      },
+    });
+    const pending = (await app.state()).jobs;
+    expect(pending).toHaveLength(2);
+    await app.command({ type: 'wake', ids: pending.map((job) => job.id) });
     await expect.poll(async () => (await app.state()).jobs.length).toBe(0);
     const returned = (await app.tabs()).filter((tab) =>
       selected.some((source) => source.url === tab.url),
@@ -302,3 +321,54 @@ for (const keepOriginal of [true, false]) {
     }
   });
 }
+
+test('a window restore preserves its group identity for members returning independently', async ({
+  app,
+}) => {
+  const urls = ['article', 'notes'].map((name) => 'https://example.com/' + name);
+  const source = await app.createWindow(urls);
+  const tabs = (await app.tabs()).filter((t) => t.windowId === source.id);
+  await app.page.evaluate(
+    async ([first, second]) => {
+      const { windowId } = await chrome.tabs.get(first);
+      const id = await chrome.tabs.group({
+        tabIds: [first, second],
+        createProperties: { windowId },
+      });
+      await chrome.tabGroups.update(id, { title: 'Reading', color: 'blue' });
+    },
+    tabs.map((t) => t.id!),
+  );
+  for (const scope of ['tab', 'window'] as const) {
+    await app.command({
+      type: 'capture',
+      request: {
+        scope,
+        windowId: source.id!,
+        ...(scope === 'tab' ? { tabId: tabs[0].id!, expectedUrl: urls[0] } : {}),
+        wakeAt: Date.now() + 3600000,
+        requestId: crypto.randomUUID(),
+      },
+    });
+  }
+  const jobs = (await app.state()).jobs;
+  const bundle = jobs.find((j) => j.kind === 'window')!;
+  expect(bundle.members.map((m) => m.url)).toEqual([urls[1]]);
+  await app.command({ type: 'wake', ids: [bundle.id] });
+  await app.waitForUrls([urls[1]]);
+  const destination = (await app.tabs()).find((t) => t.url === urls[1])!;
+  // Leave the restored window as the sole destination in this disposable profile.
+  await app.page.evaluate(async (id) => {
+    const dashboard = (await chrome.tabs.getCurrent())!;
+    await chrome.tabs.move(dashboard.id!, { windowId: id, index: -1 });
+    if ((await chrome.windows.getAll()).some((win) => win.id === dashboard.windowId))
+      await chrome.windows.remove(dashboard.windowId);
+  }, destination.windowId);
+  await app.command({ type: 'wake', ids: [jobs.find((j) => j.kind === 'tab')!.id] });
+  await app.waitForUrls(urls);
+  const returned = (await app.tabs()).filter((t) => urls.includes(t.url!));
+  expect(returned).toHaveLength(2);
+  expect(destination.groupId).toBeGreaterThanOrEqual(0);
+  for (const tab of returned)
+    expect(tab).toMatchObject({ windowId: destination.windowId, groupId: destination.groupId });
+});

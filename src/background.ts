@@ -11,6 +11,7 @@ import {
 import { presetTime, calendarDayBounds } from './core/recurrence';
 import { Database } from './platform/store';
 import { ChromeBrowser } from './platform/browser';
+import { captureTarget, highlightedTabs, type DisplacedSelection } from './platform/capture-target';
 import { updateToolbarTooltip } from './ui/command-tooltip';
 const database = new Database();
 const engine = new Engine(database, new ChromeBrowser(() => scheduleNavigationCheck()));
@@ -149,20 +150,33 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
 });
 // Browser commands have no form of their own. Review any pending input in
 // its owning document before dispatching the command against the original tab.
-async function allowBrowserAction() {
+async function allowBrowserAction(
+  windowId?: number,
+): Promise<false | { displaced?: DisplacedSelection }> {
   let draft;
   try {
     draft = await chrome.runtime.sendMessage({ type: 'find-draft' });
   } catch (error) {
-    return error instanceof Error && error.message.includes('Receiving end does not exist');
+    return error instanceof Error && error.message.includes('Receiving end does not exist')
+      ? {}
+      : false;
   }
-  if (!draft?.documentKey) return true;
-  return await chrome.runtime
+  if (!draft?.documentKey) return {};
+  // The review may activate an editor tab and clear Chrome's highlights.
+  const selection = windowId === undefined ? undefined : await highlightedTabs(windowId);
+  const answer = await chrome.runtime
     .sendMessage({ type: 'review-draft', documentKey: draft.documentKey })
-    .then(
-      (answer) => answer === true,
-      () => false,
-    );
+    .catch(() => false);
+  if (answer?.allowed !== true) return false;
+  if (
+    windowId !== undefined &&
+    answer.windowId === windowId &&
+    typeof answer.tabId === 'number' &&
+    selection?.tabs.length &&
+    (selection.tabs.length !== 1 || selection.tabs[0].id !== answer.tabId)
+  )
+    return { displaced: { editorId: answer.tabId, ...selection } };
+  return {};
 }
 async function quickSnooze(
   scope: 'tab' | 'window',
@@ -172,7 +186,8 @@ async function quickSnooze(
 ) {
   // Snapshot the invocation before a queued journal read can outlast a focus change.
   const target = tab ?? (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
-  if (!(await allowBrowserAction())) return;
+  const review = await allowBrowserAction(link ? undefined : target?.windowId);
+  if (!review) return;
   const state = await engine.dispatch({ type: 'state' });
   let result = state;
   if (state.ok && state.state) {
@@ -186,12 +201,15 @@ async function quickSnooze(
         preset: 'tomorrow',
         requestId,
       });
-    } else if (target?.id !== undefined && typeof target.url === 'string') {
+    } else if (
+      target &&
+      (scope === 'window' || (target.id !== undefined && typeof target.url === 'string'))
+    ) {
       const source = {
-        scope,
-        tabId: target.id,
-        windowId: target.windowId,
-        expectedUrl: target.url,
+        ...(await captureTarget(
+          { windowId: target.windowId, tabId: target.id, url: target.url, ...review },
+          scope,
+        )),
         requestId,
       };
       result = await engine.dispatch(
@@ -267,10 +285,11 @@ chrome.runtime.onInstalled.addListener(() => {
   reconcile();
 });
 async function openChooser(tab: chrome.tabs.Tab) {
-  if (!(await allowBrowserAction())) return;
+  const review = await allowBrowserAction(tab.windowId);
+  if (!review) return;
   const key = 'chooser-' + crypto.randomUUID();
   await chrome.storage.session.set({
-    [key]: { tabId: tab.id, windowId: tab.windowId, url: tab.url },
+    [key]: { tabId: tab.id, windowId: tab.windowId, url: tab.url, title: tab.title, ...review },
   });
   try {
     await chrome.windows.create({
