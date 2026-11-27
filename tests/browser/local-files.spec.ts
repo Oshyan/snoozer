@@ -1,7 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { test, expect, type ExtensionHarness } from './harness';
+import { test, expect, syntheticJob, type ExtensionHarness } from './harness';
 
 async function setFileAccess(app: ExtensionHarness, allowed: boolean): Promise<void> {
   if ((await app.page.evaluate(() => chrome.extension.isAllowedFileSchemeAccess())) === allowed)
@@ -31,6 +31,38 @@ async function localPage(profile: string): Promise<string> {
   await writeFile(path, '<!doctype html><title>Local example</title><p>Local fixture restored</p>');
   return pathToFileURL(path).href;
 }
+
+test('changing a destination or opening a saved file respects current Chrome permission', async ({
+  app,
+}) => {
+  const fileUrl = await localPage(app.profile);
+  await setFileAccess(app, false);
+  const [job] = await app.importJobs([syntheticJob(45)]);
+  await app.page.getByRole('button', { name: 'Edit', exact: true }).click();
+  await app.page.getByText('Edit 1 saved tab', { exact: true }).click();
+  const address = app.page.getByLabel('URL', { exact: true });
+  await address.fill(fileUrl);
+  await app.page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(app.page.getByRole('status')).toContainText('Allow access to file URLs');
+  expect((await app.state()).jobs[0].members).toEqual(job.members);
+  await address.fill('https://example.com/updated');
+  await app.page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(app.page.getByRole('status')).toContainText('Snooze updated');
+
+  const saved = syntheticJob(46, { title: 'Local reading' });
+  saved.members[0].url = fileUrl;
+  const [imported] = await app.importJobs([saved]);
+  expect(imported.status).toBe('paused');
+  const local = () => app.page.getByRole('button', { name: 'Local reading', exact: true });
+  await expect(local()).toBeVisible();
+  await local().click();
+  await expect(app.page.getByRole('status')).toContainText('Allow access to file URLs');
+  expect((await app.tabs()).filter((t) => t.url === fileUrl)).toHaveLength(0);
+  await setFileAccess(app, true);
+  await local().click();
+  await app.waitForUrls([fileUrl]);
+  expect((await app.state()).jobs.every((item) => item.status === 'paused')).toBe(true);
+});
 
 test('local file capture and restore open the actual file once', async ({ app }) => {
   const url = await localPage(app.profile);
@@ -135,8 +167,11 @@ test('denied file access preserves source tabs and imported records for recovery
     ]),
   });
   const job = (await app.state()).jobs[0];
-  await app.command({ type: 'activate', ids: [job.id] });
-  await app.command({ type: 'reconcile' });
+  await app.page.getByRole('button', { name: 'Activate', exact: true }).click();
+  await expect(app.page.getByRole('status')).toContainText('Allow access to file URLs');
+  expect((await app.state()).jobs[0]).toEqual(job);
+  // An immediate wake still records a delivery failure for review.
+  await app.page.getByRole('button', { name: 'Wake now', exact: true }).click();
   const pending = (await app.state()).jobs[0];
   expect(pending).toMatchObject({
     id: job.id,
@@ -148,10 +183,18 @@ test('denied file access preserves source tabs and imported records for recovery
   expect((await app.state()).history.some((h) => h.action === 'woke')).toBe(false);
   await app.page.getByRole('button', { name: /^Recovery/ }).click();
   await app.page.getByRole('button', { name: 'Review recovery' }).click();
+  await app.page.getByRole('button', { name: url, exact: true }).click();
+  await expect(app.page.getByRole('status')).toContainText('Allow access to file URLs');
+  expect((await app.tabs()).filter((t) => t.url === url)).toHaveLength(0);
   const opened = await app.context.newPage();
   await opened.goto(url);
   await app.page.getByRole('button', { name: 'These tabs are already open', exact: true }).click();
   await expect(app.page.getByRole('status')).toContainText('Recovery finished');
+  await app.page.getByRole('button', { name: 'History', exact: true }).click();
+  await app.page.getByRole('button', { name: 'Snooze again' }).click();
+  await app.page.getByRole('button', { name: 'Create snooze' }).click();
+  await expect(app.page.getByRole('status')).toContainText('Allow access to file URLs');
+  expect((await app.state()).jobs).toHaveLength(0);
   await setFileAccess(app, true);
   await app.page.getByRole('button', { name: 'History', exact: true }).click();
   await app.page.getByRole('button', { name: 'Snooze again' }).click();

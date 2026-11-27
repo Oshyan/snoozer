@@ -6,6 +6,7 @@ import { Engine } from './core/engine';
 import {
   ARCHIVE_FILE_LIMIT,
   ARCHIVE_LIMIT_MESSAGE,
+  needsRecovery,
   type Response,
   type Command,
 } from './core/model';
@@ -52,7 +53,7 @@ const signal = async () => {
   // A cosmetic Chrome API failure must not suppress journal change notifications.
   try {
     await chrome.action.setBadgeText({
-      text: !r.ok || r.state?.jobs.some((j) => j.status === 'recovery') ? '!' : badge,
+      text: !r.ok || r.state?.jobs.some(needsRecovery) ? '!' : badge,
     });
     await chrome.action.setBadgeBackgroundColor({ color: '#a23e32' });
   } catch {}

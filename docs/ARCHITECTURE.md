@@ -54,6 +54,10 @@ A restore member whose blank placeholder is still loading stays in the journal. 
 
 Deleting a snooze from Recovery retires the interrupted attempt and moves its schedule to Trash in one write. Undo restores it paused. Completed pages and uncertain navigations stay open. Ordinary bulk controls operate only on scheduled or paused jobs.
 
+Chrome operations that open, navigate, or close a saved page go through `platform/page-access.ts`. They check current file access at the point of use. The writer also checks when accepting new destinations or activating paused jobs so an undeliverable schedule is reported immediately. Paused imports, backups and Trash can retain a local address while access is off. Dashboard and legacy history controls expose native links only for web pages.
+
+Recovery alerts and open reviews follow the journal. Notification cleanup compares Chrome’s Recovery IDs with the unresolved attempts, including after worker restart or dataset replacement. A review updates member evidence in place and closes when its decision ends. Opening a member manually is a reviewed writer command for both individual tabs and windows. Restore actions use the selected Trash IDs and preserve the original recurrence. File replacement consent belongs to the selected file.
+
 ### Scheduled instants and civil time
 
 A new snooze and a named shortcut each have one draft start date and clock. Switching controls preserves the last edit to each component. An hourly rule uses the minute. Choosing Exact time freezes the displayed linked time. Saved series may also have a separately chosen next wake or an interval anchor independent of their lower bound. Editing preserves those distinctions.

@@ -1,8 +1,8 @@
 import {
   MAX_JOBS,
   canManageSchedule,
+  needsRecovery,
   eligibleUrl,
-  isFileUrl,
   matchesDestination,
   matchesSource,
   restoreMemberToken,
@@ -45,6 +45,7 @@ import {
 } from './view-command';
 import { DamagedStateError, type Store } from '../platform/store';
 import type { Browser } from '../platform/browser';
+import { requirePageAccess } from '../platform/page-access';
 import { inspectSource, observeSourceClose, sourceClaims } from './source-close';
 const id = () => crypto.randomUUID();
 const digest = async (value: string) =>
@@ -354,7 +355,7 @@ export class Engine {
           updatedAt: this.now(),
           status: 'scheduled',
         };
-        this.recordSnooze(s, [job], { wakeAt: c.wakeAt, preset: c.preset, exact: !c.preset });
+        await this.recordSnooze(s, [job], { wakeAt: c.wakeAt, preset: c.preset, exact: !c.preset });
         s.requests[c.requestId] = [job.id];
         data = { ids: [job.id] };
         this.prune(s);
@@ -548,7 +549,10 @@ export class Engine {
           assertReviewedView(s, c);
         }
         let session = s.browserStartup;
-        for (const j of this.select(s, c.ids)) {
+        const jobs = this.select(s, c.ids);
+        if (c.type === 'activate' || !c.paused)
+          await this.requireDestinationAccess(jobs.flatMap((job) => job.members));
+        for (const j of jobs) {
           this.mutable(j);
           if ((c.type === 'activate' || !c.paused) && !eligibleDeadline(j))
             throw new Error('Edit the next wake or its cutoff before activating this schedule.');
@@ -624,11 +628,16 @@ export class Engine {
           s.settings,
           Boolean(c.wallChoice),
         );
+        const oldMembers = j.members;
         Object.assign(j, c.patch, { revision: j.revision + 1, updatedAt: this.now() });
         if (!j.recurrence) delete j.recurrence;
         if (j.wakeOnStartup && (c.patch.wakeOnStartup || c.patch.startupRecurring !== undefined))
           j.startupSession = s.browserStartup ?? (await this.browser.session());
         validateJob(j);
+        if (c.patch.members) {
+          const prior = new Set(oldMembers.map((member) => member.url));
+          await this.requireDestinationAccess(j.members.filter((member) => !prior.has(member.url)));
+        }
         await this.save(s);
         break;
       }
@@ -663,7 +672,7 @@ export class Engine {
           createdAt: now,
           updatedAt: now,
         };
-        this.recordSnooze(s, [job], { wakeAt: c.wakeAt, exact: true });
+        await this.recordSnooze(s, [job], { wakeAt: c.wakeAt, exact: true });
         if (receipt) {
           s.requests[receipt] = [job.id];
           this.prune(s);
@@ -705,6 +714,26 @@ export class Engine {
         this.refreshDeadlines(s);
         await this.save(s);
         break;
+      }
+      case 'open-recovery-page': {
+        const job = s.jobs.find((item) => item.id === c.id);
+        const occurrence = job?.occurrence;
+        const index = job?.members.findIndex((member) => member.id === c.memberId) ?? -1;
+        const progress = occurrence?.progress[index];
+        const canOpen = job?.capture
+          ? job.capture.sources[index]?.closed
+          : progress && progress.phase !== 'done';
+        if (!c.reviewed || job?.status !== 'recovery' || !canOpen)
+          throw new StaleViewError('This page no longer needs recovery. Review the current tabs.');
+        const member = job.members[index];
+        const destination =
+          job.kind === 'window' &&
+          occurrence &&
+          occurrence.session === (await this.browser.session())
+            ? occurrence.windowId
+            : undefined;
+        const warning = await this.browser.openReviewedPage(member.url, c.active, destination);
+        return { ok: true, warning };
       }
       case 'recover': {
         const j = s.jobs.find((j) => j.id === c.id);
@@ -792,9 +821,21 @@ export class Engine {
     } catch (error) {
       warnings.push('Saved. Snoozer will retry placeholder cleanup. ' + errorText(error));
     }
-    for (const job of s.jobs) {
+    const recoveryNotices = s.jobs.flatMap((job) => {
       const notice = (job.occurrence ?? job.capture)?.notice;
-      if (job.status !== 'recovery' || !notice || notice.delivered) continue;
+      return needsRecovery(job) && notice ? [notice] : [];
+    });
+    try {
+      await this.browser.retireRecoveryNotices(
+        new Set(
+          s.settings.notifications ? recoveryNotices.map((notice) => 'recovery:' + notice.id) : [],
+        ),
+      );
+    } catch {
+      warnings.push('Saved. Snoozer will retry clearing old Recovery notifications.');
+    }
+    for (const notice of recoveryNotices) {
+      if (notice.delivered) continue;
       try {
         if (s.settings.notifications)
           await this.browser.notify(
@@ -883,8 +924,14 @@ export class Engine {
       if (s.captureExclusions) delete s.captureExclusions[key];
     }
   }
+  private async requireDestinationAccess(members: Pick<Member, 'url'>[]) {
+    await requirePageAccess(
+      members.map((member) => member.url),
+      () => this.browser.fileAccessAllowed(),
+    );
+  }
   // The new jobs and the reusable schedule are committed in the same save.
-  private recordSnooze(
+  private async recordSnooze(
     s: State,
     jobs: Job[],
     r: Pick<
@@ -893,6 +940,7 @@ export class Engine {
     > & { exact: boolean },
     repeated?: LastSchedule,
   ) {
+    await this.requireDestinationAccess(jobs.flatMap((job) => job.members));
     s.jobs.push(...jobs);
     s.lastSnooze = repeated ?? {
       delayMs: Math.max(0, r.wakeAt - this.now()),
@@ -980,10 +1028,6 @@ export class Engine {
     );
     if (!eligible.length)
       throw new Error('No eligible pages. Internal, private, and unsupported pages remain open.');
-    if (eligible.some((tab) => isFileUrl(tab.url!)) && !(await this.browser.fileAccessAllowed()))
-      throw new Error(
-        'Enable “Allow access to file URLs” in Snoozer’s Chrome extension details before snoozing local files. All selected tabs were left open.',
-      );
     const session = await this.browser.session();
     const { owners } = sourceClaims(s.jobs, session);
     if (eligible.some((tab) => owners.has(tab.id!)))
@@ -1056,7 +1100,7 @@ export class Engine {
       validateJob(job);
       created.push(job);
     }
-    this.recordSnooze(
+    await this.recordSnooze(
       s,
       created,
       { ...r, exact: Boolean(r.wallChoice && !r.recurrence) },
@@ -1186,26 +1230,16 @@ export class Engine {
   }
   private async openDestination(s: State, j: Job) {
     const occurrence = j.occurrence!;
-    if (j.members.some((member) => isFileUrl(member.url))) {
-      let allowed;
-      try {
-        allowed = await this.browser.fileAccessAllowed();
-      } catch (error) {
-        await this.recovery(
-          s,
-          j,
-          'Chrome could not check file access. Try finishing this wake again. ' + errorText(error),
-        );
-        return;
-      }
-      if (!allowed) {
-        await this.recovery(
-          s,
-          j,
-          'Enable “Allow access to file URLs” in Snoozer’s Chrome extension details, then return to Recovery and choose Finish opening the tabs. This wake has not opened any tabs.',
-        );
-        return;
-      }
+    try {
+      await this.requireDestinationAccess(j.members);
+    } catch (error) {
+      await this.recovery(
+        s,
+        j,
+        errorText(error) +
+          ' Then return to Recovery and choose Finish opening the tabs. This wake has not opened any tabs.',
+      );
+      return;
     }
     occurrence.phase = 'opening';
     await this.save(s);

@@ -118,6 +118,10 @@ export function recoverySessionMessage(job: Job, session: string | undefined): s
     return 'Chrome or Snoozer restarted. Check the listed pages. You can open any missing pages yourself and confirm they are open, or reopen the entire saved set.';
 }
 
+export function needsRecovery(job: Job): boolean {
+  return job.status === 'recovery';
+}
+
 export function canManageSchedule(job: Job): boolean {
   return job.status === 'scheduled' || job.status === 'paused';
 }
@@ -364,6 +368,7 @@ type CommandBody =
   | { type: 'preview-import'; text: string }
   | { type: 'import'; text: string; planId?: string; allowDuplicates?: boolean }
   | { type: 'activate'; ids: string[] }
+  | { type: 'open-recovery-page'; id: string; memberId: string; active: boolean }
   | { type: 'recover'; id: string; action: 'resume' | 'complete' | 'retry' | 'delete' }
   | { type: 'reconcile'; browserStarted?: boolean }
   | { type: 'backups' }

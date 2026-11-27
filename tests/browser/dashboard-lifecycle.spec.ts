@@ -71,8 +71,8 @@ for (const paused of [false, true]) {
       await expect(complete).toHaveAccessibleDescription(
         paused ? /stays paused/ : /remaining repeats/,
       );
-      const missing = editor.getByRole('link', { name: url, exact: true });
-      await expect(missing).toHaveAttribute('href', url);
+      const missing = editor.getByRole('button', { name: url, exact: true });
+      await expect(missing).toBeVisible();
       const signin = app.context.pages().find((p) => p.url() === login)!;
       redirect = false;
       if (paused) {
@@ -90,15 +90,13 @@ for (const paused of [false, true]) {
           .map((t) => t.windowId);
         expect(windows).toEqual([destination, destination]);
       } else {
-        await page.getByRole('button', { name: 'Refresh' }).click();
-        await expect(editor).toHaveCount(0);
         await signin.goto(url);
         await expect
           .poll(async () => (await app.state()).jobs[0].occurrence!.progress.map((p) => p.phase))
           .toEqual(['done', 'done']);
         await page.bringToFront();
-        await review.click();
         await expect(editor.locator('.recovery-members strong')).toHaveText(['Opened', 'Opened']);
+        await expect(missing).toHaveCount(0);
       }
       await complete.click();
       await expect

@@ -1,4 +1,5 @@
 import { sendCommand } from '../platform/command-port';
+import { savedPage } from './saved-page';
 import { eligibleUrl, type Response } from '../core/model';
 
 // Older Chrome history entries still point here. Read their occurrence from
@@ -37,9 +38,9 @@ async function showRecord() {
     detail.textContent =
       members.length === 1 ? 'Open the page from this wake.' : 'Choose a page from this wake.';
     for (const item of members) {
-      const link = document.createElement('a');
-      link.textContent = item.title || item.url;
-      link.href = item.url;
+      const link = savedPage(item.url, item.title || item.url, false, (message) => {
+        detail.textContent = message;
+      });
       link.title = item.url;
       const row = document.createElement('li');
       row.append(link);

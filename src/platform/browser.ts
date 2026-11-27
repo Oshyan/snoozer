@@ -1,12 +1,11 @@
+import { eligibleUrl, matchesDestination, wakeGroup, type Job, type Member } from '../core/model';
 import {
-  eligibleUrl,
-  isFileUrl,
-  matchesDestination,
-  matchesSource,
-  wakeGroup,
-  type Job,
-  type Member,
-} from '../core/model';
+  openPageTab,
+  openPageWindow,
+  navigateStagedTab,
+  closeSourceTab,
+  readTab,
+} from './page-access';
 export async function readBrowserSession(): Promise<string | undefined> {
   const { session } = await chrome.storage.session.get('session');
   return typeof session === 'string' ? session : undefined;
@@ -45,6 +44,8 @@ export interface Browser {
   find(url: string): Promise<chrome.tabs.Tab[]>;
   finish(job: Job, ids: number[]): Promise<void>;
   sound?(): Promise<void>;
+  retireRecoveryNotices(active: ReadonlySet<string>): Promise<void>;
+  openReviewedPage(url: string, active: boolean, windowId?: number): Promise<string | undefined>;
   notify(title: string, message: string, notificationId?: string): Promise<void>;
   alarm(when?: number): Promise<void>;
   marker(token: string): string;
@@ -93,15 +94,7 @@ export class ChromeBrowser implements Browser {
   tabs(windowId?: number) {
     return chrome.tabs.query(windowId === undefined ? {} : { windowId });
   }
-  async tab(id: number) {
-    try {
-      return await chrome.tabs.get(id);
-    } catch (error) {
-      if (error instanceof Error && /No tab with id|Invalid tab ID/i.test(error.message))
-        return undefined;
-      throw error;
-    }
-  }
+  tab = readTab;
   window(id: number) {
     return chrome.windows.get(id);
   }
@@ -132,13 +125,7 @@ export class ChromeBrowser implements Browser {
       ]),
     );
   }
-  async requestClose(id: number, windowId: number, url: string) {
-    const tab = await this.tab(id);
-    if (!tab) return { closed: Promise.resolve() };
-    if (!matchesSource(tab, windowId, url))
-      throw new Error('The tab changed or moved. It was left open.');
-    return { closed: chrome.tabs.remove(id) };
-  }
+  requestClose = closeSourceTab;
   // Only the first tab-created event during this call may identify its original tab.
   // Missing data, an unrelated creation or unexpected event order leaves the reply unproved.
   private async observeCreation<T>(
@@ -192,7 +179,7 @@ export class ChromeBrowser implements Browser {
         return { windowId: target.id, tabId: await this.createTab(target.id, url) };
     }
     const created = await this.observeCreation(url, undefined, () =>
-      chrome.windows.create({
+      openPageWindow({
         url,
         type: 'normal',
         focused: false,
@@ -216,7 +203,7 @@ export class ChromeBrowser implements Browser {
   }
   async createTab(windowId: number, url: string) {
     const tab = await this.observeCreation(url, windowId, () =>
-      chrome.tabs.create({ windowId, url, active: false }),
+      openPageTab({ windowId, url, active: false }),
     );
     if (tab.id === undefined) throw new Error('Chrome did not acknowledge the new tab.');
     return tab.id;
@@ -283,10 +270,6 @@ export class ChromeBrowser implements Browser {
     );
   }
   async navigate(id: number, member: Member, marker: string, windowId: number) {
-    if (isFileUrl(member.url) && !(await this.fileAccessAllowed()))
-      throw new Error(
-        'Enable “Allow access to file URLs” in Snoozer’s Chrome extension details, then review which pages still need to open in Recovery.',
-      );
     // A second navigation can be superseded by the initial load of a new
     // background tab, even when tabs.update resolves with the destination pending.
     await this.waitForTab(
@@ -300,19 +283,7 @@ export class ChromeBrowser implements Browser {
       },
       150,
     );
-    // Readiness may have been reported by a queued Chrome event.
-    const tab = await this.tab(id);
-    if (
-      !tab ||
-      tab.windowId !== windowId ||
-      tab.incognito ||
-      (tab.pendingUrl || tab.url) !== marker
-    )
-      throw new Error('The destination tab changed or moved. It was left untouched.');
-    // Still loading our own marker: no navigation was issued. The worker can
-    // let other members progress and resume on a Chrome event or the watchdog.
-    if (!matchesSource(tab, windowId, marker) || tab.status !== 'complete') return false as const;
-    await chrome.tabs.update(id, { url: member.url });
+    return navigateStagedTab(id, windowId, marker, member.url);
   }
   async find(url: string) {
     return (await this.tabs()).filter((t) => t.url === url || t.pendingUrl === url);
@@ -408,6 +379,43 @@ export class ChromeBrowser implements Browser {
     // worker interruption cannot replay it, even if the audio document expires.
     await chrome.storage.local.set({ lastWakeSoundMinute: Math.floor(Date.now() / 60_000) });
     await chrome.runtime.sendMessage({ type: 'sound' });
+  }
+  async openReviewedPage(url: string, active: boolean, windowId?: number) {
+    try {
+      await openPageTab({ url, active, windowId });
+    } catch (error) {
+      if (
+        windowId === undefined ||
+        !(error instanceof Error) ||
+        !/no window with id|invalid window id/i.test(error.message)
+      )
+        throw error;
+      await openPageTab({ url, active });
+      return 'The restored window was closed. The saved page opened in a new tab.';
+    }
+    if (windowId !== undefined && active) {
+      try {
+        await chrome.windows.update(windowId, { focused: true });
+      } catch {
+        return 'The saved page opened in the restored window.';
+      }
+    }
+    return undefined;
+  }
+  private retainedNotices?: ReadonlySet<string>;
+  async retireRecoveryNotices(active: ReadonlySet<string>) {
+    // Chrome keeps notifications across worker restarts. Recheck its inventory
+    // on startup and when the set of unresolved decisions changes.
+    const previous = this.retainedNotices;
+    if (previous?.size === active.size && [...active].every((id) => previous.has(id))) return;
+    this.retainedNotices = undefined;
+    const existing = await chrome.notifications.getAll();
+    await Promise.all(
+      Object.keys(existing)
+        .filter((id) => id.startsWith('recovery:') && !active.has(id))
+        .map((id) => chrome.notifications.clear(id)),
+    );
+    this.retainedNotices = active;
   }
   async notify(title: string, message: string, notificationId?: string) {
     const options = { type: 'basic' as const, iconUrl: 'icons/128.png', title, message };

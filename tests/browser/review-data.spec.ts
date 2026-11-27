@@ -341,3 +341,42 @@ test('hourly edits reject an empty minute and accept explicit zero', async ({ ap
   await save.click();
   await expect.poll(async () => (await app.state()).jobs[0].recurrence?.time).toBe('00:00');
 });
+for (const surface of ['Scheduled', 'History'] as const) {
+  test('restore a single deleted recurrence from ' + surface, async ({ app }) => {
+    if (surface === 'Scheduled')
+      await app.command({ type: 'settings', patch: { historyLimit: 0 } });
+    const [first, second] = await app.importJobs([
+      syntheticJob(81),
+      syntheticJob(82, { recurrence: { frequency: 'daily', time: '09:00', timezone: 'UTC' } }),
+    ]);
+    for (const job of [first, second]) {
+      const row = app.page.locator('[data-job-id="' + job.id + '"]');
+      await row.getByRole('button', { name: 'Delete', exact: true }).click();
+      await expect(row).toHaveCount(0);
+    }
+    if (surface === 'Scheduled') {
+      const picker = app.page.getByLabel('Recently deleted snooze');
+      await picker.selectOption(second.id);
+      const archive = (await app.command({ type: 'export' })).data;
+      await app.command({ type: 'restore-archive', text: JSON.stringify(archive) });
+      await expect(picker).toHaveValue('');
+      await picker.selectOption(second.id);
+      await app.page.getByRole('button', { name: 'Restore as paused', exact: true }).click();
+    } else {
+      await app.page.getByRole('button', { name: 'History', exact: true }).click();
+      const row = app.page
+        .locator('article')
+        .filter({ has: app.page.getByRole('heading', { name: second.title, exact: true }) });
+      await row.getByRole('button', { name: 'Restore original snooze' }).click();
+    }
+    await expect.poll(async () => (await app.state()).jobs.map((j) => j.id)).toEqual([second.id]);
+    const final = await app.state();
+    expect(final.jobs[0]).toMatchObject({
+      status: 'paused',
+      wakeAt: second.wakeAt,
+      recurrence: second.recurrence,
+      members: second.members,
+    });
+    expect(final.trash.map((item) => item.job.id)).toEqual([first.id]);
+  });
+}

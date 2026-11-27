@@ -28,6 +28,10 @@ class BrowserFixture implements Browser {
   items = new Map<number, chrome.tabs.Tab>();
   counter = 0;
   opened = 0;
+  async retireRecoveryNotices() {}
+  async openReviewedPage() {
+    return undefined;
+  }
   async fileAccessAllowed() {
     return true;
   }

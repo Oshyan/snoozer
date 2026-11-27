@@ -14,6 +14,16 @@ export function jobVersion(job: Pick<Job, 'revision' | 'status' | 'occurrence'>)
   return JSON.stringify([job.revision, job.status, job.occurrence?.id]);
 }
 
+export function recoveryVersion(job: Job): string {
+  return JSON.stringify([
+    jobVersion(job),
+    job.capture?.sources.map((source) =>
+      source.closed ? 'closed' : (source.closeAttempt ?? 'open'),
+    ),
+    job.occurrence?.progress.map((member) => member.phase),
+  ]);
+}
+
 function subjects(command: Command): readonly string[] {
   switch (command.type) {
     case 'wake':
@@ -23,6 +33,7 @@ function subjects(command: Command): readonly string[] {
     case 'undo':
       return command.ids;
     case 'edit':
+    case 'open-recovery-page':
     case 'recover':
       return [command.id];
     default:
@@ -51,14 +62,8 @@ export function reviewedView(state: State | undefined, command: Command): Review
       .filter((job) => selected.has(job.id))
       .map((job) => [
         job.id,
-        command.type === 'recover'
-          ? JSON.stringify([
-              jobVersion(job),
-              job.capture?.sources.map((source) =>
-                source.closed ? 'closed' : (source.closeAttempt ?? 'open'),
-              ),
-              job.occurrence?.progress.map((member) => member.phase),
-            ])
+        command.type === 'recover' || command.type === 'open-recovery-page'
+          ? recoveryVersion(job)
           : jobVersion(job),
       ]),
   };

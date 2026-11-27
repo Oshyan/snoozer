@@ -114,6 +114,8 @@ test('native Open filters by filename, previews external snoozes and validates c
   await expect(page.getByRole('status')).toContainText('Choose a complete');
   expect((await app.state()).jobs).toEqual(before.jobs);
   await pick('Snoozer archive', 'complete.txt');
+  await expect(page.getByLabel('I exported the recovery data')).not.toBeChecked();
+  await page.getByLabel('I exported the recovery data').check();
   await page.getByRole('button', { name: 'Restore archive paused' }).click();
   await expect(page.getByRole('status')).toContainText('Backup restored');
   expect((await app.state()).jobs.map((j) => [j.title, j.status])).toEqual([

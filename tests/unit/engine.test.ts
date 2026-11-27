@@ -41,6 +41,10 @@ class FakeBrowser implements Browser {
   createFail = false;
   closeFails = false;
   afterCreate?: () => void;
+  async retireRecoveryNotices() {}
+  async openReviewedPage() {
+    return undefined;
+  }
   async fileAccessAllowed() {
     return this.allowFiles;
   }

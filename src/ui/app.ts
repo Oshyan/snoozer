@@ -1,11 +1,12 @@
 import { DraftClock, showClockValue } from './draft-clock';
 import { preserveListFocus } from './list-focus';
 import { playWakeSound } from './wake-sound';
+import { savedPage } from './saved-page';
 import { beforeDraftAction, formChanged, trackDraft, hasDraft, installDraftGuard } from './drafts';
 import { readExportText } from '../core/archive';
 import { archiveHeader } from '../core/archive-stream';
 import { archivePort, recoveryPort, saveArchiveFile } from '../platform/archive-port';
-import { datasetGeneration, jobVersion, reviewedView } from '../core/view-command';
+import { datasetGeneration, jobVersion, recoveryVersion, reviewedView } from '../core/view-command';
 import { readBrowserSession } from '../platform/browser';
 import { captureTarget, type CaptureBinding } from '../platform/capture-target';
 import { importDisplayZone, recurrenceKey, recoverySessionMessage } from '../core/model';
@@ -15,6 +16,7 @@ import {
   ARCHIVE_LIMIT_MESSAGE,
   IMPORT_FILE_LIMIT,
   canManageSchedule,
+  needsRecovery,
   wakeGroup,
   eligibleUrl,
 } from '../core/model';
@@ -93,13 +95,13 @@ let section = location.hash.slice(1) || 'pending';
 let sectionEntry = navigation.currentEntry?.key;
 let lastImportedText = '';
 let refreshList: ((current: State) => void) | undefined;
+let refreshReview: ((current: State) => void) | undefined;
 let historyPage = 0;
 let revealScheduledId: string | undefined;
 const lists = {
   pending: { query: '', filter: 'all', limit: 100 },
   recovery: { query: '', filter: 'all', limit: 100 },
 };
-const needsRecovery = (job: Job) => job.status === 'recovery' || job.status === 'capturing';
 function recoveryNavTitle(snapshot: State) {
   const count = snapshot.jobs.filter(needsRecovery).length;
   return count ? `Recovery (${count})` : 'Recovery';
@@ -351,6 +353,7 @@ async function refresh(force = false): Promise<void> {
   // Keep editors mounted during background refreshes. Capture the current focus
   // after the asynchronous read, just before replacing any controls.
   if (!force && !refreshList && (hasDraft() || document.activeElement?.closest('form'))) return;
+  refreshReview?.(state);
   preserveListFocus(root, () => {
     if (!force && refreshList) refreshList(state);
     else renderDashboard();
@@ -1058,7 +1061,7 @@ async function renderPopup(): Promise<void> {
         return;
       }
       const jobs = snapshot.jobs.filter((job) => ids.has(job.id));
-      if (jobs.some((job) => job.status === 'recovery')) {
+      if (jobs.some(needsRecovery)) {
         feedback(
           'Saved, but some original tabs could not be closed safely. Open Recovery to review this capture.' +
             excluded,
@@ -1473,6 +1476,7 @@ function showSection(next: string): void {
 
 function renderDashboard(): void {
   refreshList = undefined;
+  refreshReview = undefined;
   const page = node('main', '', 'page');
   const version = chrome.runtime.getManifest().version;
   page.append(
@@ -1523,11 +1527,7 @@ function renderDashboard(): void {
 }
 
 function savedAddress(url: string): HTMLElement {
-  if (!eligibleUrl(url)) return node('span', url);
-  const link = node('a', url);
-  link.href = url;
-  link.target = '_blank';
-  link.rel = 'noopener noreferrer';
+  const link = savedPage(url, url, true, (message) => feedback(message, true));
   link.title = 'Open this saved page in a new tab';
   return link;
 }
@@ -1705,10 +1705,9 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     const title = node('h2', '', 'job-title');
     const member = job.members[0];
     if (job.members.length === 1 && member) {
-      const link = node('a', job.title || member.title || member.url);
-      link.href = member.url;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
+      const link = savedPage(member.url, job.title || member.title || member.url, true, (message) =>
+        feedback(message, true),
+      );
       link.title = `${member.url}\nOpen a copy; keep the snooze scheduled.`;
       title.append(link);
     } else {
@@ -1745,7 +1744,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     const error = scheduleError(job);
     if (error) body.append(node('p', error, 'notice'));
     const actions = group('row job-actions');
-    if (job.status === 'recovery') {
+    if (needsRecovery(job)) {
       actions.append(
         button('Review recovery', () => recoveryEditor(job, content, snapshot), 'small primary'),
       );
@@ -1969,6 +1968,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     updateBulk();
   });
   const trashNotice = node('div');
+  let chosenDeleted: { id: string; version: string } | undefined;
   content.append(trashNotice);
   const update = (current: State) => {
     snapshot = current;
@@ -1977,6 +1977,41 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     trashNotice.replaceChildren();
     const { mutate } = viewCommands(snapshot);
     const trash = snapshot.trash.filter((t) => t.expiresAt > Date.now());
+    if (
+      chosenDeleted &&
+      !trash.some(
+        ({ job }) =>
+          job.id === chosenDeleted?.id && selectedVersion(current, job) === chosenDeleted.version,
+      )
+    )
+      chosenDeleted = undefined;
+    if (trash.length > 1) {
+      const picker = select(
+        [
+          ['', 'Choose a snooze'],
+          ...trash
+            .slice()
+            .reverse()
+            .map(({ job }): [string, string] => [
+              job.id,
+              job.title + ' · ' + formatTime(job.wakeAt),
+            ]),
+        ],
+        chosenDeleted?.id ?? '',
+      );
+      const restore = button(
+        'Restore as paused',
+        () => mutate({ type: 'undo', ids: [picker.value] }, 'Snooze restored as paused.'),
+        'small',
+      );
+      restore.disabled = !picker.value;
+      picker.addEventListener('change', () => {
+        const job = trash.find((item) => item.job.id === picker.value)?.job;
+        chosenDeleted = job && { id: job.id, version: selectedVersion(current, job) };
+        restore.disabled = !picker.value;
+      });
+      trashNotice.append(group('row', label('Recently deleted snooze', picker), restore));
+    }
     trashNotice.hidden = !trash.length;
     if (trash.length)
       trashNotice.append(
@@ -2002,6 +2037,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
 }
 
 function openEditor(content: HTMLElement, title: string): HTMLFormElement {
+  refreshReview = undefined;
   content.querySelector('.editor')?.remove();
   const form = node('form', '', 'editor');
   form.dataset.jobEditor = '';
@@ -2162,65 +2198,32 @@ function recoveryMemberList(job: Job, view: State, session?: string): HTMLElemen
         ? openingLabels[progress.phase]
         : 'Status unknown';
     const row = node('li');
-    let address: HTMLElement = source?.closed ? savedAddress(member.url) : node('span', member.url);
-    if (progress && progress.phase !== 'done' && eligibleUrl(member.url)) {
-      const link = node('a', member.url);
-      link.href = member.url;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      const occurrence = job.occurrence;
-      const destination =
-        job.kind === 'window' && session && occurrence?.session === session
-          ? occurrence.windowId
-          : undefined;
-      link.title =
-        destination === undefined
-          ? 'Open this saved page in a new tab'
-          : 'Open this page in the restored window';
-      if (destination !== undefined && occurrence) {
-        const open = (event: MouseEvent) => {
-          if (event.type === 'auxclick' && event.button !== 1) return;
-          event.preventDefault();
-          const active = event.button !== 1 && !event.ctrlKey && !event.metaKey;
-          void run(async () => {
-            const current = await send({ type: 'state' });
-            const latest = current.state?.jobs.find((item) => item.id === job.id);
-            if (
-              datasetGeneration(current.state) !== datasetGeneration(view) ||
-              latest?.status !== 'recovery' ||
-              latest.occurrence?.id !== occurrence.id ||
-              latest.occurrence.windowId !== destination ||
-              latest.occurrence.progress[i]?.phase === 'done' ||
-              (await readBrowserSession()) !== session
-            )
-              throw new Error(
-                'This recovery changed. Reopen Review recovery to check the current tabs.',
-              );
-            try {
-              await chrome.tabs.create({ windowId: destination, url: member.url, active });
-            } catch (error) {
-              if (
-                !(error instanceof Error) ||
-                !/no window with id|invalid window id/i.test(error.message)
-              )
-                throw error;
-              // Chrome positively rejected the vanished window. A manual page can still open here.
-              await chrome.tabs.create({ url: member.url, active });
-              feedback('The restored window was closed. The saved page opened in a new tab.');
-              return;
-            }
-            if (active) {
-              // The page is already open even if Chrome declines to focus its window.
-              await chrome.windows.update(destination, { focused: true }).catch(() => {
-                feedback('The saved page opened in the restored window.');
-              });
-            }
+    let address: HTMLElement = node('span', member.url);
+    if ((source?.closed || (progress && progress.phase !== 'done')) && eligibleUrl(member.url)) {
+      const open = node('button', member.url, 'recovery-page quiet');
+      open.type = 'button';
+      open.title =
+        job.kind === 'window' &&
+        session &&
+        job.occurrence?.session === session &&
+        job.occurrence.windowId !== undefined
+          ? 'Open this page in the restored window'
+          : 'Open this saved page in a new tab';
+      const openPage = (event: MouseEvent) => {
+        if (event.type === 'auxclick' && event.button !== 1) return;
+        event.preventDefault();
+        void run(async () => {
+          await viewCommands(view).send({
+            type: 'open-recovery-page',
+            id: job.id,
+            memberId: member.id,
+            active: event.button !== 1 && !event.ctrlKey && !event.metaKey,
           });
-        };
-        link.addEventListener('click', open);
-        link.addEventListener('auxclick', open);
-      }
-      address = link;
+        }, open);
+      };
+      open.addEventListener('click', openPage);
+      open.addEventListener('auxclick', openPage);
+      address = open;
     }
     row.append(node('b', member.title || member.url), node('strong', outcome), address);
     list.append(row);
@@ -2239,6 +2242,41 @@ async function recoveryEditor(listed: Job, content: HTMLElement, view: State): P
     feedback('Recovery has changed. Review the current list.');
     return;
   }
+  const attempt = (item: Job) => item.occurrence?.id ?? item.capture?.notice?.id;
+  if (attempt(listed) !== attempt(job)) {
+    form.remove();
+    feedback('The interrupted snooze changed. Review the current list.');
+    return;
+  }
+  let displayed = recoveryVersion(job);
+  renderRecoveryDecision(form, job, latest, session);
+  refreshReview = (snapshot) => {
+    if (!form.isConnected) {
+      refreshReview = undefined;
+      return;
+    }
+    const current = snapshot.jobs.find((item) => item.id === job.id);
+    if (
+      datasetGeneration(snapshot) !== datasetGeneration(latest) ||
+      current?.status !== 'recovery' ||
+      attempt(current) !== attempt(job)
+    ) {
+      form.remove();
+      refreshReview = undefined;
+      feedback('This recovery review has ended.');
+      return;
+    }
+    const version = recoveryVersion(current);
+    if (version === displayed) return;
+    displayed = version;
+    const focused = form.contains(document.activeElement);
+    while (form.children.length > 1) form.lastElementChild!.remove();
+    renderRecoveryDecision(form, current, snapshot, session);
+    if (focused) form.querySelector('h2')?.focus({ preventScroll: true });
+  };
+}
+
+function renderRecoveryDecision(form: HTMLFormElement, job: Job, latest: State, session?: string) {
   const commands = viewCommands(latest);
   const sessionReason = recoverySessionMessage(job, session);
   form.append(
@@ -2397,6 +2435,11 @@ function renderHistoryResults(content: HTMLElement, results: HTMLElement, view: 
   results.replaceChildren();
   const list = node('div', '', 'list');
   const pageSize = 100;
+  const restorable = new Map(
+    view.trash
+      .filter((item) => item.expiresAt > Date.now())
+      .map(({ job }) => [job.id, job.revision]),
+  );
   const pageCount = Math.ceil(view.history.length / pageSize);
   historyPage = Math.max(0, Math.min(historyPage, pageCount - 1));
   const offset = historyPage * pageSize;
@@ -2495,6 +2538,19 @@ function renderHistoryResults(content: HTMLElement, results: HTMLElement, view: 
         'small',
       ),
     );
+    if (entry.action === 'deleted' && restorable.get(entry.job.id) === entry.job.revision) {
+      row.append(
+        button(
+          'Restore original snooze',
+          () =>
+            viewCommands(view).mutate(
+              { type: 'undo', ids: [entry.job.id] },
+              'Original schedule restored as paused.',
+            ),
+          'small',
+        ),
+      );
+    }
     list.append(row);
   }
   if (!view.history.length)
@@ -2553,9 +2609,21 @@ function archiveFileForm(view: State | undefined): HTMLFormElement {
     ack.label,
     submit,
   );
+  let approvedFile: File | undefined;
+  const resetApproval = () => {
+    approvedFile = undefined;
+    ack.input.checked = false;
+    ack.input.disabled = !file.files?.length;
+  };
+  resetApproval();
+  file.addEventListener('change', resetApproval);
   trackDraft(archiveForm, 'backup file restoration', () => {
     file.value = '';
-    ack.input.checked = false;
+    resetApproval();
+  });
+  ack.input.addEventListener('change', () => {
+    approvedFile = ack.input.checked ? file.files?.[0] : undefined;
+    ack.input.checked = Boolean(approvedFile);
   });
   archiveForm.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -2563,7 +2631,8 @@ function archiveFileForm(view: State | undefined): HTMLFormElement {
       if (!ack.input.checked)
         throw new Error('Export the recovery data and confirm replacement first.');
       const chosen = file.files?.[0];
-      if (!chosen) throw new Error('Choose a Snoozer archive.');
+      if (!chosen || chosen !== approvedFile)
+        throw new Error('Choose the archive and confirm this file first.');
       const streamed =
         (await chosen.slice(0, archiveHeader.length + 1).text()) === archiveHeader + '\n';
       if (!streamed && chosen.size > ARCHIVE_FILE_LIMIT) throw new Error(ARCHIVE_LIMIT_MESSAGE);

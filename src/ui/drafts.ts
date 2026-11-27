@@ -1,3 +1,5 @@
+import { openPageTab } from '../platform/page-access';
+
 // Each open extension document owns its unsaved input. Closing it releases the draft.
 const documentKey = crypto.randomUUID();
 interface Draft {
@@ -210,7 +212,7 @@ export function installDraftGuard() {
             // Preserve Recovery's destination checks and the user's background-tab gesture.
             if (type === 'auxclick') {
               if (control.dispatchEvent(new MouseEvent(type, event)))
-                void chrome.tabs.create({ url: control.href, active: false });
+                void openPageTab({ url: control.href, active: false });
             } else control.dispatchEvent(new MouseEvent('click', event));
           } else {
             control.focus();

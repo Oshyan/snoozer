@@ -35,6 +35,8 @@ test('a chooser retry reports a pending receipt and updates when Chrome finishes
   await tomorrow.click();
   await expect(chooser.getByRole('status')).toContainText('Capture is pending');
   expect((await app.state()).jobs.map((item) => item.status)).toEqual(['capturing']);
+  await expect(chooser.getByRole('link', { name: /Review interrupted snoozes/ })).toHaveCount(0);
+  await expect(app.page.getByRole('button', { name: 'Recovery', exact: true })).toBeVisible();
   await app.command({ type: 'reconcile' });
   await expect(chooser.getByRole('status')).toContainText('Saved for');
   expect((await app.state()).jobs.map((item) => item.status)).toEqual(['scheduled']);

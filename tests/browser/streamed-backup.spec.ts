@@ -24,20 +24,29 @@ test('a streamed complete backup restores atomically through the dashboard file 
   const form = app.page
     .locator('form')
     .filter({ has: app.page.getByLabel('Snoozer archive', { exact: true }) });
+  const consent = form.getByRole('checkbox');
+  const restore = form.getByRole('button', { name: 'Restore archive paused' });
   const choose = async (contents: string) => {
     await form.getByLabel('Snoozer archive', { exact: true }).setInputFiles({
       name: 'example.json',
       mimeType: 'application/json',
       buffer: Buffer.from(contents),
     });
-    await form.getByRole('checkbox').check();
-    await form.getByRole('button', { name: 'Restore archive paused' }).click();
   };
   await choose(text.slice(0, -3));
+  await consent.check();
+  await restore.click();
   await expect(app.page.getByRole('status')).toContainText(/Incomplete|JSON/);
   expect((await app.state()).jobs[0].id).toBe(original.id);
   await choose(text);
-  await expect.poll(async () => (await app.state()).settings.morning).toBe('10:15');
+  await expect(consent).not.toBeChecked();
+  await restore.click();
+  await expect(app.page.getByRole('status')).toContainText('confirm');
+  expect((await app.state()).jobs[0].id).toBe(original.id);
+  await consent.check();
+  await restore.click();
+  await expect(app.page.getByRole('status')).toContainText('Backup restored.');
+  expect((await app.state()).settings.morning).toBe('10:15');
   expect((await app.state()).quarantine).toEqual(archive.quarantine);
   expect(
     (await app.state()).jobs.map(({ id, status, bounds }) => ({ id, status, bounds })),
