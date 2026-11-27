@@ -270,3 +270,100 @@ it('keeps the raw recovery export available when a damaged primary cannot be cop
   await expect(db.load()).rejects.toBeInstanceOf(DamagedStateError);
   expect((await db.raw()).primary).toEqual(damaged);
 });
+
+describe('one stored predecessor for every retained commit', () => {
+  const state = (revision: number) => ({
+    ...emptyState(),
+    revision,
+    jobs: [{ ...job(), title: 'Revision ' + revision }],
+  });
+  for (const revision of [10, 11]) {
+    it(
+      'restores revision ' + revision + ' after both retention rules overlap and then diverge',
+      async () => {
+        const db = new Database();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
+        await db.save(state(10));
+        await db.save(state(11));
+        expect(await db.raw()).toMatchObject({
+          previous: undefined,
+          backups: [{ state: state(10) }],
+        });
+        expect((await db.backups()).map((x) => x.state.revision)).toEqual([10]);
+        clock.mockReturnValue(105000);
+        await db.save(state(12));
+        const entries = await db.backups();
+        expect(entries.map((x) => x.state.revision)).toEqual([11, 10]);
+        const index = entries.findIndex((x) => x.state.revision === revision);
+        expect((await db.restore(index, snapshotToken(entries[index]))).jobs[0]).toMatchObject({
+          title: 'Revision ' + revision,
+          status: 'paused',
+        });
+      },
+    );
+  }
+  it('samples by elapsed time, forces before replacement, and prunes to five spaced states plus one rolling state', async () => {
+    const db = new Database();
+    const clock = vi.spyOn(Date, 'now');
+    for (let revision = 0; revision <= 8; revision++) {
+      clock.mockReturnValue(revision * 61000);
+      await db.save(state(revision));
+    }
+    await db.save(state(9));
+    expect((await db.backups()).map((x) => x.state.revision)).toEqual([8, 7, 6, 5, 4, 3]);
+    await db.save(state(10), true);
+    expect((await db.backups()).map((x) => x.state.revision)).toEqual([9, 7, 6, 5, 4]);
+    expect((await db.raw()).previous).toBeUndefined();
+  });
+  it('upgrades legacy overlaps atomically and keeps colliding revisions with different content selectable', async () => {
+    const db = new Database();
+    await db.save(state(12));
+    const legacy = { at: Date.now(), state: state(10) };
+    await rawWrite('previous', legacy);
+    await rawWrite('backups', [legacy, { at: 5, state: state(9) }]);
+    expect((await db.backups()).map((x) => x.state.revision)).toEqual([10, 9]);
+    const other = { ...legacy, at: legacy.at + 1, state: { ...legacy.state, jobs: [] } };
+    await rawWrite('previous', other);
+    expect(await db.backups()).toEqual([other, legacy, { at: 5, state: state(9) }]);
+    const before = await db.raw();
+    const put = IDBObjectStore.prototype.put;
+    const fault = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (
+      this: IDBObjectStore,
+      value: unknown,
+      key?: IDBValidKey,
+    ) {
+      if (key === 'current') throw new DOMException('Injected failure', 'QuotaExceededError');
+      return put.call(this, value, key);
+    });
+    await expect(db.save(state(13))).rejects.toThrow();
+    fault.mockRestore();
+    const reopened = new Database();
+    expect(await reopened.raw()).toEqual(before);
+    await reopened.save(state(13));
+    expect((await reopened.backups()).map((x) => x.state.revision)).toEqual([12, 10, 9]);
+  });
+});
+
+it('protects the current commit without reading or rewriting unchanged historical bodies', async () => {
+  const db = new Database();
+  const state = emptyState();
+  const clock = vi.spyOn(Date, 'now');
+  for (let revision = 0; revision < 7; revision++) {
+    clock.mockReturnValue(61000 * revision);
+    await db.save({ ...state, revision });
+  }
+  const get = vi.spyOn(IDBObjectStore.prototype, 'get');
+  const put = vi.spyOn(IDBObjectStore.prototype, 'put');
+  const add = vi.spyOn(IDBObjectStore.prototype, 'add');
+  await db.save({ ...state, revision: 7 });
+  expect(get.mock.calls.map(([key]) => key)).toEqual(['current']);
+  expect(put.mock.calls.map(([, key]) => key)).toEqual(['previous', 'current']);
+  expect(add).not.toHaveBeenCalled();
+  get.mockClear();
+  put.mockClear();
+  await db.save({ ...state, revision: 8 }, true);
+  expect(get.mock.calls.map(([key]) => key)).toEqual(['current']);
+  expect(put.mock.calls.map(([, key]) => key)).toEqual(['current']);
+  expect(add).toHaveBeenCalledTimes(1);
+  expect(add.mock.calls[0][0]).toMatchObject({ revision: 7 });
+});

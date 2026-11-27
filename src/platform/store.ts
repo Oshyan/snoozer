@@ -15,6 +15,120 @@ const request = <T>(r: IDBRequest<T>): Promise<T> =>
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
   });
+type Snapshot = { at: number; state: State };
+// Retained records sort by commit order, including when the system clock moves backwards.
+// The last key field supplies the sampling time without loading any historical state.
+type RetainedKey = ['snapshot', number, number];
+function retainedKeys(keys: IDBValidKey[]): RetainedKey[] {
+  return keys.filter(
+    (key): key is RetainedKey =>
+      Array.isArray(key) &&
+      key.length === 3 &&
+      key[0] === 'snapshot' &&
+      Number.isSafeInteger(key[1]) &&
+      Number.isFinite(key[2]),
+  );
+}
+function hasRecoveryData(keys: IDBValidKey[]) {
+  return (
+    retainedKeys(keys).length > 0 ||
+    keys.some((key) =>
+      ['previous', 'backups', 'corrupt-primary', 'corrupt-backups'].includes(String(key)),
+    )
+  );
+}
+function validSnapshot(value: unknown): value is Snapshot {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    !('at' in value) ||
+    typeof value.at !== 'number' ||
+    !Number.isFinite(value.at) ||
+    !('state' in value)
+  )
+    return false;
+  try {
+    validateState(value.state);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Before generation IDs, distinct legacy datasets could share a revision number.
+// Only collapse an overlap when the actual saved JSON trees agree.
+function sameSavedValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+  if (Array.isArray(left) || Array.isArray(right))
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((value, i) => sameSavedValue(value, right[i]))
+    );
+  if (
+    Object.getPrototypeOf(left) !== Object.prototype ||
+    Object.getPrototypeOf(right) !== Object.prototype
+  )
+    return false;
+  const a = left as Record<string, unknown>,
+    b = right as Record<string, unknown>;
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every((k) => Object.hasOwn(b, k) && sameSavedValue(a[k], b[k]))
+  );
+}
+function sameLegacyRevision(a: Snapshot, b: Snapshot) {
+  return (
+    a.state.revision === b.state.revision &&
+    datasetGeneration(a.state) === datasetGeneration(b.state) &&
+    sameSavedValue(a.state, b.state)
+  );
+}
+
+async function readRetained(records: IDBObjectStore, keys: IDBValidKey[]): Promise<Snapshot[]> {
+  return Promise.all(
+    retainedKeys(keys)
+      .reverse()
+      .map(async (key) => ({
+        at: key[2],
+        state: await request(records.get(key)),
+      })),
+  );
+}
+
+// All awaits in the operation are requests on this same IndexedDB transaction.
+async function transaction<T>(
+  db: IDBDatabase,
+  mode: IDBTransactionMode,
+  operation: (records: IDBObjectStore) => Promise<T>,
+): Promise<T> {
+  const tx = db.transaction(
+    'records',
+    mode,
+    mode === 'readwrite' ? { durability: 'strict' } : undefined,
+  );
+  const done = new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new Error('Storage transaction aborted'));
+  });
+  try {
+    const result = await operation(tx.objectStore('records'));
+    await done;
+    return result;
+  } catch (error) {
+    try {
+      tx.abort();
+    } catch {
+      /* IndexedDB may already have aborted. */
+    }
+    await done.catch(() => {});
+    throw error;
+  }
+}
+
 export class Database implements Store {
   private db?: Promise<IDBDatabase>;
   private open() {
@@ -51,35 +165,23 @@ export class Database implements Store {
     });
     return opened;
   }
-  private async read(key: string) {
-    return request(
-      (await this.open()).transaction('records', 'readonly').objectStore('records').get(key),
-    );
-  }
   async load(): Promise<State> {
-    const raw: unknown = await this.read('current');
-    if (raw === undefined) {
-      if (
-        (await this.read('previous')) !== undefined ||
-        (await this.read('backups')) !== undefined ||
-        (await this.read('corrupt-primary')) !== undefined
-      )
+    const db = await this.open();
+    const raw = await transaction(db, 'readonly', async (records) => {
+      const current: unknown = await request(records.get('current'));
+      if (current === undefined && hasRecoveryData(await request(records.getAllKeys())))
         throw new DamagedStateError(
           'Primary data is missing. Recovery snapshots have been preserved.',
         );
-      return emptyState();
-    }
+      return current;
+    });
+    if (raw === undefined) return emptyState();
     try {
       validateState(raw);
       return raw;
     } catch {
-      const db = await this.open();
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction('records', 'readwrite', { durability: 'strict' });
-        tx.objectStore('records').put({ at: Date.now(), raw }, 'corrupt-primary');
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
-        tx.onabort = () => reject(tx.error ?? new Error('Storage write aborted'));
+      await transaction(db, 'readwrite', async (records) => {
+        await request(records.put({ at: Date.now(), raw }, 'corrupt-primary'));
       }).catch(() => {
         throw new DamagedStateError(
           'Your saved data needs review. Snoozer could not make a local recovery copy. Export the original data before restoring a backup.',
@@ -93,101 +195,102 @@ export class Database implements Store {
   async save(state: State, forceBackup = false, reviewed?: ReviewedView): Promise<void> {
     validateState(state);
     const db = await this.open();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction('records', 'readwrite', { durability: 'strict' }),
-        records = tx.objectStore('records');
-      const current = records.get('current');
-      current.onsuccess = () => {
-        let previous = current.result as State | undefined;
+    await transaction(db, 'readwrite', async (records) => {
+      const [raw, keys] = await Promise.all([
+        request(records.get('current')),
+        request(records.getAllKeys()),
+      ]);
+      let previous: State | undefined = raw;
+      if (raw !== undefined) {
         try {
-          if (previous !== undefined) validateState(previous);
+          validateState(raw);
         } catch {
-          records.put({ at: Date.now(), raw: previous }, 'corrupt-primary');
+          records.put({ at: Date.now(), raw }, 'corrupt-primary');
           previous = undefined;
         }
-        const write = (observed: State | undefined) => {
-          if (reviewed) {
-            // Compare inside the transaction that will replace the primary.
-            if (
-              datasetGeneration(observed) !== reviewed.generation ||
-              (observed && observed.revision !== reviewed.revision)
-            ) {
-              tx.abort();
-              reject(
-                new StaleViewError(
-                  'Your saved data changed. Reopen the backup view before replacing it.',
-                ),
-              );
-              return;
-            }
-          }
-          if (previous) records.put({ at: Date.now(), state: previous }, 'previous');
-          const backup = records.get('backups');
-          backup.onsuccess = () => {
-            const backupRaw = backup.result;
-            const list = (Array.isArray(backupRaw) ? backupRaw : []) as {
-              at: number;
-              state: State;
-            }[];
-            if (backupRaw !== undefined && !Array.isArray(backupRaw))
-              records.put(backupRaw, 'corrupt-backups');
-            if (
-              previous &&
-              (forceBackup || !list.length || Date.now() - (list[0]?.at ?? 0) > 60_000)
-            ) {
-              list.unshift({ at: Date.now(), state: previous });
-              records.put(list.slice(0, 5), 'backups');
-            }
-            records.put(state, 'current');
-          };
-        };
-        if (reviewed && current.result === undefined) {
-          // A brand-new database and a missing primary have different consent.
-          const keys = records.getAllKeys();
-          keys.onsuccess = () =>
-            write(
-              keys.result.some((key) =>
-                ['previous', 'backups', 'corrupt-primary'].includes(String(key)),
-              )
-                ? undefined
-                : emptyState(),
-            );
-        } else write(previous);
+      }
+      if (reviewed) {
+        const observed = raw === undefined && !hasRecoveryData(keys) ? emptyState() : previous;
+        if (
+          datasetGeneration(observed) !== reviewed.generation ||
+          (observed && observed.revision !== reviewed.revision)
+        ) {
+          throw new StaleViewError(
+            'Your saved data changed. Reopen the backup view before replacing it.',
+          );
+        }
+      }
+      const retained = retainedKeys(keys);
+      const retain = (snapshot: Snapshot) => {
+        const key: RetainedKey = ['snapshot', (retained.at(-1)?.[1] ?? 0) + 1, snapshot.at];
+        records.add(snapshot.state, key);
+        retained.push(key);
+        if (retained.length > 5) records.delete(retained.shift()!);
       };
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Storage write failed'));
-      tx.onabort = () => reject(tx.error ?? new Error('Storage write aborted'));
+
+      // Migrate the old history on the first successful write. A failed or
+      // rejected save leaves the complete old format readable and exportable.
+      if (keys.includes('backups')) {
+        const legacy: unknown = await request(records.get('backups'));
+        if (Array.isArray(legacy)) {
+          const valid = legacy.filter(validSnapshot);
+          if (valid.length !== legacy.length) records.put(legacy, 'corrupt-backups');
+          for (const entry of valid.slice(0, 5).reverse()) retain(entry);
+          if (!previous && valid.length && keys.includes('previous')) {
+            const roll = await request(records.get('previous'));
+            if (validSnapshot(roll) && sameLegacyRevision(roll, valid[0]))
+              records.delete('previous');
+          }
+        } else records.put(legacy, 'corrupt-backups');
+        records.delete('backups');
+      }
+
+      if (previous) {
+        const at = Date.now();
+        const newest = retained.at(-1);
+        if (forceBackup || !newest || at - newest[2] > 60_000) {
+          // This retained snapshot is also the immediately previous commit.
+          retain({ at, state: previous });
+          records.delete('previous');
+        } else {
+          records.put({ at, state: previous }, 'previous');
+        }
+      }
+      records.put(state, 'current');
     });
   }
   async raw() {
-    // One read transaction gives every part the same snapshot.
-    const records = (await this.open()).transaction('records', 'readonly').objectStore('records');
-    const [primary, quarantined, quarantinedBackups, previous, backups] = await Promise.all(
-      ['current', 'corrupt-primary', 'corrupt-backups', 'previous', 'backups'].map((key) =>
-        request(records.get(key)),
-      ),
-    );
-    return { primary, quarantined, quarantinedBackups, previous, backups };
+    return transaction(await this.open(), 'readonly', async (records) => {
+      const [keys, primary, quarantined, quarantinedBackups, previous, legacy] = await Promise.all([
+        request(records.getAllKeys()),
+        ...['current', 'corrupt-primary', 'corrupt-backups', 'previous', 'backups'].map((key) =>
+          request(records.get(key)),
+        ),
+      ]);
+      const retained = await readRetained(records, keys);
+      return {
+        primary,
+        quarantined,
+        quarantinedBackups,
+        previous,
+        backups: legacy === undefined ? retained : legacy,
+        ...(legacy !== undefined && retained.length ? { retained } : {}),
+      };
+    });
   }
-  async backups() {
-    const raw = await this.read('backups');
-    const previous = await this.read('previous');
-    const entries = [...(previous ? [previous] : []), ...(Array.isArray(raw) ? raw : [])];
-    return entries.filter((v: unknown): v is { at: number; state: State } => {
-      try {
-        if (
-          !v ||
-          typeof v !== 'object' ||
-          !('state' in v) ||
-          !('at' in v) ||
-          typeof v.at !== 'number'
-        )
-          return false;
-        validateState(v.state);
-        return true;
-      } catch {
-        return false;
-      }
+  async backups(): Promise<Snapshot[]> {
+    return transaction(await this.open(), 'readonly', async (records) => {
+      const [keys, previous, legacy] = await Promise.all([
+        request(records.getAllKeys()),
+        request(records.get('previous')),
+        request(records.get('backups')),
+      ]);
+      const history = Array.isArray(legacy) ? legacy.filter(validSnapshot) : [];
+      const retained = await readRetained(records, keys);
+      const result = retained.filter(validSnapshot).concat(history);
+      if (validSnapshot(previous) && !(history[0] && sameLegacyRevision(previous, history[0])))
+        result.unshift(previous);
+      return result;
     });
   }
   async restore(index: number, token?: string, reviewed?: ReviewedView) {

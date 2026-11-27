@@ -164,8 +164,6 @@ export class Engine {
       if (outsideCutoff) {
         // Keep the saved tabs available for editing when a new clock exceeds the cutoff.
         job.status = 'paused';
-        job.error =
-          'This recurrence ends before its adjusted next wake. Edit the schedule to continue.';
       }
       job.revision++;
       job.updatedAt = this.now();
@@ -651,22 +649,20 @@ export class Engine {
           chosenWake(c.wallChoice.value, c.wallChoice.zone, this.now()) !== c.wakeAt
         )
           throw new Error('The wake date and time do not match the selected time zone.');
-        const job = structuredClone(entry.job);
-        delete job.deadlineBasis;
-        Object.assign(job, {
+        const { kind, title, members, bounds } = entry.job;
+        const now = this.now();
+        const job: Job = {
           id: id(),
           revision: 0,
+          kind,
+          title,
+          members: structuredClone(members),
+          ...(bounds && { bounds: structuredClone(bounds) }),
           status: 'scheduled',
           wakeAt: c.wakeAt,
-          createdAt: this.now(),
-          updatedAt: this.now(),
-        });
-        delete job.occurrence;
-        delete job.capture;
-        delete job.recurrence;
-        delete job.wakeOnStartup;
-        delete job.startupRecurring;
-        delete job.startupSession;
+          createdAt: now,
+          updatedAt: now,
+        };
         this.recordSnooze(s, [job], { wakeAt: c.wakeAt, exact: true });
         if (receipt) {
           s.requests[receipt] = [job.id];

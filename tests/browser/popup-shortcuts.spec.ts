@@ -240,6 +240,16 @@ test('named recurring shortcut creates a recurring snooze through the popup', as
   const fields = popup.locator('form.shortcut-fields');
   await fields.getByRole('combobox', { name: 'Time zone', exact: true }).selectOption('Asia/Tokyo');
   await fields.getByRole('combobox', { name: 'Pattern', exact: true }).selectOption('daily');
+  const pattern = fields.getByLabel('Pattern');
+  await expect(fields.getByLabel('Start on or after')).toHaveValue('');
+  await pattern.selectOption('interval');
+  await expect(fields.getByLabel('Starting date')).toHaveValue(/^\d{4}-\d{2}-\d{2}$/);
+  await fields.getByLabel('Starting date').fill('');
+  await pattern.selectOption('daily');
+  await pattern.selectOption('interval');
+  await expect(fields.getByLabel('Starting date')).toHaveValue('');
+  await expect(fields.locator('.date-preview')).toHaveClass(/error/);
+  await pattern.selectOption('daily');
   await fields.getByLabel('Start on or after').fill('2035-11-24');
   await fields.getByRole('combobox', { name: 'Pattern', exact: true }).selectOption('yearly');
   await expect(fields.getByRole('combobox', { name: 'Month', exact: true })).toHaveValue('11');
@@ -302,4 +312,50 @@ test('built-in shortcut icons support draft cancellation, saving and automatic d
   await save.click();
   await expect(icon).toHaveAttribute('data-icon', 'sunrise');
   expect((await app.state()).settings.shortcutIcons).toEqual({});
+});
+
+test('editing a saved interval shortcut preserves its independent anchor and start bound', async ({
+  app,
+}) => {
+  const rule = {
+    frequency: 'interval' as const,
+    intervalDays: 3,
+    anchorDate: '2035-06-01',
+    startDate: '2035-06-08',
+    time: '13:47',
+    timezone: 'UTC',
+  };
+  await app.command({
+    type: 'settings',
+    patch: {
+      customShortcuts: [
+        { id: 'custom-reading', name: 'Reading', schedule: { kind: 'recurring', rule } },
+      ],
+      popupShortcuts: ['custom-reading'],
+    },
+  });
+  const popup = await app.context.newPage();
+  const source = await app.context.newPage();
+  await source.goto('https://example.com/interval-reading');
+  await source.bringToFront();
+  await popup.goto('chrome-extension://' + app.id + '/popup.html');
+  await popup.getByRole('button', { name: 'Customize shortcuts' }).click();
+  await popup.getByRole('button', { name: 'Edit Reading' }).click();
+  const form = popup.locator('form.shortcut-fields');
+  await form.getByLabel('Shortcut name').fill('Reading day');
+  await form.getByLabel('Pattern').selectOption('daily');
+  await expect(form.getByLabel('Start on or after')).toHaveValue(rule.startDate);
+  await form.getByLabel('Pattern').selectOption('interval');
+  await expect(form.getByLabel('Starting date', { exact: true })).toHaveValue(rule.anchorDate);
+  await expect(form.locator('.date-preview')).toContainText(/Next: Jun 10.*1:47 PM/);
+  await form.getByRole('button', { name: 'Apply changes' }).click();
+  await popup.getByRole('button', { name: 'Save shortcuts' }).click();
+  await popup.getByRole('button', { name: /^Reading day/ }).click();
+  await expect(popup.getByRole('status')).toContainText('Saved for');
+  const [saved] = (await app.state()).jobs;
+  expect(saved.recurrence).toEqual(rule);
+  expect(saved.wakeAt).toBe(Date.parse('2035-06-10T13:47Z'));
+  await expect
+    .poll(() => app.page.evaluate(async () => (await chrome.alarms.get('due'))?.scheduledTime))
+    .toBe(saved.wakeAt);
 });

@@ -1,3 +1,4 @@
+import { DraftClock, showClockValue } from './draft-clock';
 import { formChanged, trackDraft } from './drafts';
 import {
   defaultPopupShortcuts,
@@ -15,7 +16,10 @@ import { resolveCustomSchedule, resolveTimezone } from '../core/recurrence';
 
 export { defaultPopupShortcuts, popupPresets } from '../core/model';
 
-type RecurringEditor = (rule?: Recurrence) => { element: HTMLElement; read: () => Recurrence };
+type RecurringEditor = (
+  rule: Recurrence | undefined,
+  clock: DraftClock,
+) => { element: HTMLElement; read: () => Recurrence; refresh: () => void };
 const weekdayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 function button(text: string, fn: () => void, className = 'small quiet'): HTMLButtonElement {
@@ -50,7 +54,7 @@ function input(type: string, value: string): HTMLInputElement {
 
 function customForm(
   previous: CustomShortcut | undefined,
-  settings: Settings,
+  getSettings: () => Settings,
   recurringEditor: RecurringEditor,
   onApply: (result: CustomShortcut) => void,
   onCancel: () => void,
@@ -89,10 +93,15 @@ function customForm(
     weekdayNames.map((day, i) => [String(i), day]),
     String(rule?.kind === 'weekday' ? rule.weekday : 1),
   );
-  const clock = input(
-    'time',
-    rule?.kind === 'days-at' || rule?.kind === 'weekday' ? rule.time : settings.morning,
+  const series = rule?.kind === 'recurring' ? rule.rule : undefined;
+  const draftClock = new DraftClock(
+    rule?.kind === 'days-at' || rule?.kind === 'weekday'
+      ? rule.time
+      : (series?.time ?? getSettings().morning),
+    series?.timeSource,
   );
+  const clock = input('time', draftClock.value(getSettings()));
+  clock.addEventListener('input', () => draftClock.setTime(clock.value));
   const timing = document.createElement('div');
   timing.className = 'shortcut-timing';
   const preview = document.createElement('output');
@@ -104,9 +113,13 @@ function customForm(
   const read = (): CustomSchedule => {
     switch (kind.value) {
       case 'days-at':
-        return { kind: 'days-at', days: days.valueAsNumber, time: clock.value };
+        return { kind: 'days-at', days: days.valueAsNumber, time: draftClock.value(getSettings()) };
       case 'weekday':
-        return { kind: 'weekday', weekday: Number(weekday.value), time: clock.value };
+        return {
+          kind: 'weekday',
+          weekday: Number(weekday.value),
+          time: draftClock.value(getSettings()),
+        };
       case 'recurring':
         return { kind: 'recurring', rule: recurrence!.read() };
       default:
@@ -123,9 +136,9 @@ function customForm(
     preview.hidden = kind.value === 'recurring';
     if (preview.hidden) return;
     try {
-      const { wakeAt } = resolveCustomSchedule(read(), settings);
+      const { wakeAt } = resolveCustomSchedule(read(), getSettings());
       const format = new Intl.DateTimeFormat(undefined, {
-        timeZone: resolveTimezone(settings.timezone),
+        timeZone: resolveTimezone(getSettings().timezone),
         weekday: 'short',
         month: 'short',
         day: 'numeric',
@@ -139,6 +152,10 @@ function customForm(
   };
   const drawTiming = () => {
     timing.classList.toggle('shortcut-recurrence', kind.value === 'recurring');
+    if (kind.value === 'days-at' || kind.value === 'weekday') {
+      draftClock.freeze(getSettings());
+      showClockValue(clock, draftClock.value(getSettings()));
+    }
     switch (kind.value) {
       case 'days-at':
         timing.replaceChildren(field('Days from now', days), field('Wake time', clock));
@@ -147,8 +164,9 @@ function customForm(
         timing.replaceChildren(field('Weekday', weekday), field('Wake time', clock));
         break;
       case 'recurring':
-        recurrence ??= recurringEditor(rule?.kind === 'recurring' ? rule.rule : undefined);
+        recurrence ??= recurringEditor(series, draftClock);
         timing.replaceChildren(recurrence.element);
+        recurrence.refresh();
         break;
       default:
         timing.replaceChildren(field('Amount', amount), field('Unit', unit));
@@ -181,7 +199,7 @@ function customForm(
         throw new Error('Enter a shortcut name.');
       }
       const schedule = read();
-      resolveCustomSchedule(schedule, settings);
+      resolveCustomSchedule(schedule, getSettings());
       onApply({ id: previous?.id ?? `custom-${crypto.randomUUID()}`, name: title, schedule });
     } catch (error) {
       notice.textContent = error instanceof Error ? error.message : 'Check the shortcut schedule.';
@@ -192,7 +210,7 @@ function customForm(
 }
 
 export function createShortcutEditor(
-  settings: Settings,
+  getSettings: () => Settings,
   onSave: (
     patch: Pick<Settings, 'customShortcuts' | 'popupShortcuts' | 'shortcutIcons'>,
   ) => Promise<void>,
@@ -202,6 +220,7 @@ export function createShortcutEditor(
   recurringEditor: RecurringEditor,
   customizeToggle: HTMLButtonElement,
 ): HTMLElement {
+  const settings = getSettings();
   const pinned = [...(settings.popupShortcuts ?? defaultPopupShortcuts)];
   const custom = [...(settings.customShortcuts ?? [])];
   const icons = { ...settings.shortcutIcons };
@@ -240,7 +259,7 @@ export function createShortcutEditor(
     };
     const form = customForm(
       previous,
-      settings,
+      getSettings,
       recurringEditor,
       (item) => {
         if (previous) custom.splice(custom.indexOf(previous), 1, item);

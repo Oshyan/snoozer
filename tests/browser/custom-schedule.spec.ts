@@ -1,35 +1,65 @@
 import { test, expect, syntheticJob } from './harness';
 
 for (const pattern of ['daily', 'weekly', 'monthly', 'yearly', 'interval', 'hourly'] as const) {
-  test(`Repeat previews and saves the same ${pattern} schedule for prefilled and clicked Tomorrow`, async ({
+  test(`Repeat previews and saves the same ${pattern} schedule from the calendar, default and named shortcut`, async ({
     app,
   }) => {
     await app.command({ type: 'settings', patch: { timezone: 'UTC' } });
     const day = '2035-06-15'; // Friday, away from the first of the month.
     const firstTime = pattern === 'hourly' ? '00:25' : '19:25';
     const results = [];
-    for (const path of ['prefilled', 'clicked']) {
+    for (const path of ['prefilled', 'clicked', 'shortcut']) {
       const popup = await app.context.newPage();
       await popup.clock.setFixedTime(new Date('2035-06-14T12:00Z'));
       const source = await app.context.newPage();
       await source.goto('https://example.com/' + path);
       await source.bringToFront();
       await popup.goto(`chrome-extension://${app.id}/popup.html`);
-      if (path === 'prefilled') {
-        await popup.getByText('Custom date or recurring snooze', { exact: true }).click();
+      const shortcut = path === 'shortcut';
+      const fields = shortcut
+        ? popup.locator('form.shortcut-fields')
+        : popup.locator('#popup-schedule');
+      if (shortcut) {
+        await popup.getByRole('button', { name: 'Customize shortcuts' }).click();
+        await popup.getByRole('button', { name: 'Add shortcut', exact: true }).click();
+        await fields.getByLabel('Shortcut name').fill('Reading reminder');
+        const kind = fields.getByLabel('Schedule type');
+        await kind.selectOption('weekday');
+        await fields.getByLabel('Wake time', { exact: true }).fill('19:17');
+        await kind.selectOption('recurring');
+        await fields.getByLabel('Pattern').selectOption('interval');
+        await fields.getByLabel('Starting date', { exact: true }).fill(day);
+        await expect(fields.getByLabel('Time', { exact: true })).toHaveValue('19:17');
+        await fields.getByLabel('Pattern').selectOption('hourly');
+        await fields.getByLabel('Minute past the hour').fill('25');
+        await kind.selectOption('days-at');
+        await expect(fields.getByLabel('Wake time', { exact: true })).toHaveValue('19:25');
+        await kind.selectOption('recurring');
       } else {
-        await popup
-          .getByRole('region', { name: 'Choose a wake date' })
-          .getByRole('button', { name: 'Tomorrow', exact: true })
-          .click();
+        if (path === 'prefilled') {
+          await popup.getByText('Custom date or recurring snooze', { exact: true }).click();
+        } else {
+          await popup
+            .getByRole('region', { name: 'Choose a wake date' })
+            .getByRole('button', { name: 'Tomorrow', exact: true })
+            .click();
+        }
+        await expect(fields.getByLabel('Wake date', { exact: true })).toHaveValue(day);
+        await fields.getByLabel('Wake time', { exact: true }).fill('19:25');
+        await fields.getByLabel('Repeat this snooze').check();
       }
-      await expect(popup.getByLabel('Wake date', { exact: true })).toHaveValue(day);
-      await popup.getByLabel('Wake time', { exact: true }).fill('19:25');
-      await popup.getByLabel('Repeat this snooze').check();
-      await popup.getByLabel('Pattern').selectOption(pattern);
-      const preview = await popup.locator('#schedule-preview').innerText();
+      await fields.getByLabel('Pattern').selectOption(pattern);
+      const preview = await (
+        shortcut ? fields.locator('.date-preview') : popup.locator('#schedule-preview')
+      ).innerText();
       expect(preview).toMatch(/^Next: Jun 15\b/);
-      await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
+      if (shortcut) {
+        await fields.getByRole('button', { name: 'Add to shortcuts', exact: true }).click();
+        await popup.getByRole('button', { name: 'Save shortcuts', exact: true }).click();
+        await popup.getByRole('button', { name: /^Reading reminder/ }).click();
+      } else {
+        await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
+      }
       await expect(popup.getByRole('status')).toContainText('Saved for');
       const job = (await app.state()).jobs.find((j) => j.members[0].url === source.url())!;
       expect(job.wakeAt).toBe(Date.parse(`${day}T${firstTime}Z`));
@@ -37,7 +67,7 @@ for (const pattern of ['daily', 'weekly', 'monthly', 'yearly', 'interval', 'hour
       results.push({ preview, firstWake: job.wakeAt, rule: job.recurrence });
       await popup.close();
     }
-    expect(results[0]).toEqual(results[1]);
+    for (const result of results.slice(1)) expect(result).toEqual(results[0]);
   });
 }
 
@@ -148,12 +178,19 @@ test('custom scheduling picks a city, changes days in one click and saves the se
   await expect(custom.getByLabel('Time', { exact: true })).toHaveValue('13:17');
   await repeat.uncheck();
   await expect(date).toHaveValue(dateInTokyo);
+  await repeat.check();
+  await custom.getByLabel('Time', { exact: true }).fill('14:37');
+  await custom.getByLabel('Pattern').selectOption('hourly');
+  await expect(custom.getByLabel('Minute past the hour')).toHaveValue('37');
+  await custom.getByLabel('Minute past the hour').fill('51');
+  await repeat.uncheck();
+  await expect(custom.getByLabel('Wake time', { exact: true })).toHaveValue('14:51');
   await popup.getByRole('main').screenshot({ path: testInfo.outputPath('custom-schedule.png') });
   await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
   await expect(popup.getByRole('status')).toContainText('Saved for');
   const jobs = (await app.state()).jobs;
   expect(jobs).toHaveLength(1);
-  expect(jobs[0].wakeAt).toBe(Date.parse(`${dateInTokyo}T13:17:00+09:00`));
+  expect(jobs[0].wakeAt).toBe(Date.parse(`${dateInTokyo}T14:51:00+09:00`));
   // A saved one-time reminder can also acquire a repeat in the dashboard.
   await popup.close();
   await app.page.reload();
@@ -394,6 +431,20 @@ test('a linked morning is reviewed before capture and its alarm follows later ch
   expect(await app.page.evaluate(async () => (await chrome.alarms.get('due'))?.scheduledTime)).toBe(
     state.jobs[0].wakeAt,
   );
+  await popup.close();
+  await app.page.getByRole('button', { name: 'Edit', exact: true }).click();
+  const editor = app.page.locator('.editor');
+  const time = editor.getByLabel('Time', { exact: true });
+  await expect(time).toHaveValue('10:00');
+  await editor.getByLabel('Recurring time').selectOption('custom');
+  await expect(time).toHaveValue('10:00');
+  await expect(editor.locator('.date-preview')).toContainText(/Following:.*10:00 AM/);
+  await editor.getByRole('button', { name: 'Save changes' }).click();
+  await expect(app.page.getByRole('status')).toContainText('Snooze updated');
+  const [edited] = (await app.state()).jobs;
+  expect(edited.wakeAt).toBe(state.jobs[0].wakeAt);
+  expect(edited.recurrence?.time).toBe('10:00');
+  expect(edited.recurrence?.timeSource).toBeUndefined();
 });
 
 test('a chosen start day supplies repeat patterns and preserves explicit edits', async ({

@@ -1,3 +1,4 @@
+import { DraftClock, showClockValue } from './draft-clock';
 import { preserveListFocus } from './list-focus';
 import { playWakeSound } from './wake-sound';
 import { beforeDraftAction, formChanged, trackDraft, hasDraft, installDraftGuard } from './drafts';
@@ -7,12 +8,7 @@ import { archivePort, recoveryPort, saveArchiveFile } from '../platform/archive-
 import { datasetGeneration, jobVersion, reviewedView } from '../core/view-command';
 import { readBrowserSession } from '../platform/browser';
 import { captureTarget, type CaptureBinding } from '../platform/capture-target';
-import {
-  importDisplayZone,
-  recurrenceKey,
-  recoverySessionMessage,
-  scheduleError,
-} from '../core/model';
+import { importDisplayZone, recurrenceKey, recoverySessionMessage } from '../core/model';
 import { sendCommand } from '../platform/command-port';
 import {
   ARCHIVE_FILE_LIMIT,
@@ -45,6 +41,7 @@ import {
   validateRecurrence,
   presetTime,
   repeatWakeAt,
+  scheduleError,
   resolveCustomSchedule,
   resolveTimezone,
 } from '../core/recurrence';
@@ -437,7 +434,7 @@ interface ScheduleChoice {
 
 function scheduleForm(
   initial?: Job,
-  template?: { rule?: Recurrence },
+  template?: { rule?: Recurrence; clock: DraftClock },
   onDate?: (today: Temporal.PlainDate, selected?: Temporal.PlainDate) => void,
   onValidity?: (valid: boolean) => void,
 ): {
@@ -467,16 +464,22 @@ function scheduleForm(
     initial?.wakeAt ?? presetTime('tomorrow', state.settings),
     zone.value,
   );
-  // A new capture has one chosen civil date. Only existing jobs and reusable
-  // templates can carry independent occurrence dates and series constraints.
-  const newCapture = !initial && !template;
-  const date = input('date', originalWhen.slice(0, 10));
+  // Only an existing job has a first deadline independent of its repeat rule.
+  const date = input(
+    'date',
+    template ? (rule?.startDate ?? rule?.anchorDate ?? '') : originalWhen.slice(0, 10),
+  );
   const dateField = label('Wake date', date);
   const dateCaption = dateField.firstChild!;
-  const clock = input('time', originalWhen.slice(11));
-  if (onDate) clock.value = state.settings.morning;
+  const clock = input('time', onDate ? state.settings.morning : originalWhen.slice(11));
+  const seriesClock =
+    template?.clock ?? new DraftClock(rule?.time ?? clock.value, rule?.timeSource);
+  clock.addEventListener('input', () => {
+    if (!initial || (!rule && !repeat.input.checked)) seriesClock.setTime(clock.value);
+  });
   date.required = clock.required = true;
-  const wallTime = () => `${date.value}T${clock.value}`;
+  const wallTime = () =>
+    `${date.value}T${initial ? clock.value : seriesClock.value(state.settings)}`;
   const repeat = checkbox('Repeat this snooze', Boolean(rule || template));
   const frequency = select(
     [
@@ -489,11 +492,8 @@ function scheduleForm(
     ],
     rule?.frequency ?? 'daily',
   );
-  const time = input('time', rule?.time ?? clock.value);
-  let exactTime = time.value;
-  time.addEventListener('input', () => {
-    exactTime = time.value;
-  });
+  const time = input('time', seriesClock.value(state.settings));
+  time.addEventListener('input', () => seriesClock.setTime(time.value));
   time.required = true;
   const timeSource = select(
     [
@@ -504,7 +504,18 @@ function scheduleForm(
     rule?.timeSource ?? 'custom',
   );
   const timeSourceField = label('Recurring time', timeSource);
-  const minute = input('number', String(Number((rule?.time ?? '00:00').split(':')[1])));
+  timeSource.addEventListener('input', () => {
+    if (timeSource.value === 'custom') seriesClock.setTime(time.value);
+    else seriesClock.source = timeSource.value as 'morning' | 'evening';
+  });
+  const minute = input('number', '');
+  minute.addEventListener('input', () => seriesClock.setMinute(minute.value));
+  frequency.addEventListener('input', () => {
+    if (frequency.value === 'hourly') seriesClock.freeze(state.settings);
+  });
+  repeat.input.addEventListener('input', () => {
+    if (!initial && !repeat.input.checked) seriesClock.freeze(state.settings);
+  });
   minute.required = true;
   minute.min = '0';
   minute.max = '59';
@@ -527,14 +538,11 @@ function scheduleForm(
   const interval = input('number', String(rule?.intervalDays ?? 2));
   interval.min = '1';
   interval.max = '3650';
-  const anchor = newCapture
-    ? date
-    : input(
-        'date',
-        rule?.anchorDate ?? Temporal.Now.plainDateISO(resolveTimezone(zone.value)).toString(),
-      );
-  const start = newCapture ? date : input('date', rule?.startDate ?? '');
-  const firstDate = newCapture ? undefined : label('Start on or after', start);
+  const start = initial ? input('date', rule?.startDate ?? rule?.anchorDate ?? '') : date;
+  // Some saved interval rules have both a phase anchor and an independent lower bound.
+  const separateAnchor = rule?.frequency === 'interval' && Boolean(rule.startDate);
+  const anchor = separateAnchor ? input('date', rule.anchorDate!) : start;
+  const firstDate = initial ? label('Start on or after', start) : template ? dateField : undefined;
   const until = input('date', rule?.until ?? '');
   const importedCutoff = rule?.untilInstant;
   const keepCutoff = checkbox('Keep imported exact cutoff', true);
@@ -550,7 +558,7 @@ function scheduleForm(
     monthlyDates = label('Days of month (comma-separated)', dates),
     yearly = label('Month', month),
     every = label('Days between occurrences', interval),
-    anchored = newCapture ? undefined : label('Starting date', anchor),
+    anchored = separateAnchor ? label('Starting date', anchor) : undefined,
     minuteField = label('Minute past the hour', minute),
     timeField = label('Time', time);
   const lastDate = label('Last date (optional)', until);
@@ -593,20 +601,17 @@ function scheduleForm(
     );
   const readRule = (): Recurrence | undefined => {
     if (!repeat.input.checked || trigger.value !== 'calendar') return undefined;
-    if (newCapture && !date.validity.valid) throw new Error(date.validationMessage);
+    if (!initial && !start.validity.valid) throw new Error(start.validationMessage);
     const invalid = fields.querySelector<HTMLInputElement>('input:enabled:invalid');
     if (invalid) throw new Error(invalid.validationMessage);
     const r: Recurrence = {
       frequency: frequency.value as Recurrence['frequency'],
-      time: time.value,
+      time: seriesClock.value(state.settings),
       timezone: zone.value.trim(),
     };
-    if (r.frequency !== 'hourly' && timeSource.value !== 'custom') {
-      r.timeSource = timeSource.value as 'morning' | 'evening';
-      r.time = state.settings[r.timeSource];
-    }
+    if (seriesClock.source && r.frequency !== 'hourly') r.timeSource = seriesClock.source;
     if (r.frequency === 'weekly') r.weekdays = days.flatMap((d, i) => (d.input.checked ? [i] : []));
-    if (r.frequency === 'hourly') r.time = `00:${String(Number(minute.value)).padStart(2, '0')}`;
+    if (r.frequency === 'hourly') r.time = `00:${seriesClock.minute}`;
     if (r.frequency === 'monthly') r.days = dates.value.split(',').map((d) => Number(d.trim()));
     if (r.frequency === 'yearly') r.day = Number(day.value);
     if (r.frequency === 'yearly') r.month = Number(month.value);
@@ -616,7 +621,7 @@ function scheduleForm(
     }
     if (rule?.missingMonthDay && r.frequency === 'monthly')
       r.missingMonthDay = rule.missingMonthDay;
-    if (start.value && (r.frequency !== 'interval' || rule?.startDate)) r.startDate = start.value;
+    if (start.value && (r.frequency !== 'interval' || separateAnchor)) r.startDate = start.value;
     if (until.value) r.until = until.value;
     if (importedCutoff !== undefined && keepCutoff.input.checked) r.untilInstant = importedCutoff;
     validateRecurrence(r);
@@ -682,17 +687,18 @@ function scheduleForm(
     const startup = trigger.value !== 'calendar';
     repeat.label.hidden = startup || Boolean(template);
     zoneField.hidden = startup;
-    const choosingStart = newCapture && repeat.input.checked;
-    dateCaption.textContent = choosingStart
-      ? frequency.value === 'interval'
-        ? 'Starting date'
-        : 'Start on or after'
-      : 'Wake date';
+    const choosingStart = !initial && repeat.input.checked;
+    const startLabel =
+      frequency.value === 'interval' && !separateAnchor ? 'Starting date' : 'Start on or after';
+    dateCaption.textContent = choosingStart ? startLabel : 'Wake date';
+    if (firstDate) firstDate.firstChild!.textContent = startLabel;
     calendar.hidden = startup || Boolean(template);
     clockField.hidden = choosingStart;
-    date.disabled = calendar.hidden;
+    date.disabled = calendar.hidden && !template;
     clock.disabled = calendar.hidden || choosingStart;
-    date.required = !choosingStart || frequency.value === 'interval';
+    date.required = !choosingStart;
+    if (repeat.input.checked) start.required = frequency.value === 'interval' && !separateAnchor;
+    if (separateAnchor) anchor.required = frequency.value === 'interval';
     daySet.hidden = frequency.value !== 'weekly';
     monthly.hidden = yearly.hidden = frequency.value !== 'yearly';
     monthlyDates.hidden = frequency.value !== 'monthly';
@@ -708,14 +714,16 @@ function scheduleForm(
     minuteField.hidden = frequency.value !== 'hourly';
     timeField.hidden = frequency.value === 'hourly';
     timeSourceField.hidden = frequency.value === 'hourly';
-    const followsDefault = frequency.value !== 'hourly' && timeSource.value !== 'custom';
-    time.disabled = fields.hidden || frequency.value === 'hourly' || followsDefault;
-    time.value = followsDefault
-      ? state.settings[timeSource.value as 'morning' | 'evening']
-      : exactTime;
+    const followsDefault = Boolean(seriesClock.source);
+    timeSource.value = seriesClock.source ?? 'custom';
+    const effectiveClock = seriesClock.value(state.settings);
+    if (!initial) showClockValue(clock, effectiveClock);
+    showClockValue(time, effectiveClock);
+    if (minute !== document.activeElement || frequency.value !== 'hourly') {
+      minute.value = seriesClock.minute === '' ? '' : String(Number(seriesClock.minute));
+    }
     every.hidden = frequency.value !== 'interval';
     if (anchored) anchored.hidden = every.hidden;
-    if (firstDate) firstDate.hidden = frequency.value === 'interval' && !rule?.startDate;
     for (const control of fields.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
       'input, select',
     )) {
@@ -772,7 +780,7 @@ function scheduleForm(
   };
   // A chosen civil date supplies the pattern until the user edits that pattern's fields.
   const editedPatterns = new Set<HTMLElement>();
-  for (const field of [daySet, dates, day, month, ...(newCapture ? [] : [anchor])])
+  for (const field of [daySet, dates, day, month])
     field.addEventListener('input', () => editedPatterns.add(field));
   const suggestPattern = (field: HTMLInputElement) => {
     // Date inputs express their civil date as midnight UTC, regardless of the selected wake zone.
@@ -788,9 +796,21 @@ function scheduleForm(
       if (!editedPatterns.has(day)) day.value = monthDay;
       if (!editedPatterns.has(month)) month.value = String(chosen.getUTCMonth() + 1);
     }
-    if (!newCapture && rule?.frequency !== 'interval' && !editedPatterns.has(anchor))
-      anchor.value = field.value;
   };
+  // An interval needs an anchor even for a previously unbounded draft. Offer
+  // the normal starting day on entry, while respecting a deliberately cleared date.
+  let startEdited = false;
+  start.addEventListener('input', () => {
+    startEdited = true;
+  });
+  frequency.addEventListener('input', () => {
+    if (frequency.value === 'interval' && anchor === start && !start.value && !startEdited) {
+      start.value =
+        (initial && date.value) ||
+        Temporal.Now.plainDateISO(resolveTimezone(zone.value)).toString();
+      suggestPattern(start);
+    }
+  });
   suggestPattern(initial ? date : start);
   date.addEventListener('input', () => suggestPattern(date));
   if (start !== date) start.addEventListener('input', () => suggestPattern(start));
@@ -802,21 +822,12 @@ function scheduleForm(
   const pickRelativeDate = (days: number) =>
     pickDate(Temporal.Now.plainDateISO(resolveTimezone(zone.value)).add({ days }));
   const clockField = label('Wake time', clock);
-  const calendar = group('schedule-calendar', group('schedule-pair', dateField, clockField));
+  const calendar = group(
+    'schedule-calendar',
+    group('schedule-pair', ...(template ? [] : [dateField, clockField])),
+  );
   if (!onDate) calendar.prepend(dateShortcuts(pickRelativeDate));
   const zoneField = label('Time zone', zone);
-  // Carry the chosen clock time into a newly enabled recurrence.
-  let recurrenceInitialized = Boolean(rule || template);
-  clock.addEventListener('input', () => {
-    recurrenceInitialized = false;
-  });
-  repeat.input.addEventListener('input', () => {
-    if (repeat.input.checked && !recurrenceInitialized && clock.value) {
-      exactTime = time.value = clock.value;
-      minute.value = String(Number(clock.value.slice(3)));
-      recurrenceInitialized = true;
-    }
-  });
   const behavior = template
     ? zoneField
     : group('schedule-pair', label('Wake trigger', trigger), zoneField);
@@ -1319,7 +1330,7 @@ async function renderPopup(): Promise<void> {
       };
       panel.replaceChildren(
         createShortcutEditor(
-          state.settings,
+          () => state.settings,
           async (patch) => {
             await send({ type: 'settings', patch, expectedShortcuts });
             drawChoices();
@@ -1327,9 +1338,13 @@ async function renderPopup(): Promise<void> {
           closeEditor,
           (message) => feedback(message, true),
           titles,
-          (rule) => {
-            const form = scheduleForm(undefined, { rule });
-            return { element: form.element, read: () => form.read().recurrence! };
+          (rule, clock) => {
+            const form = scheduleForm(undefined, { rule, clock });
+            return {
+              element: form.element,
+              read: () => form.read().recurrence!,
+              refresh: form.refresh,
+            };
           },
           customize,
         ),

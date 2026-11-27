@@ -69,13 +69,15 @@ test('repeat modes preserve the chosen clock, and the annual preview distinguish
   await exact.fill('17:25');
   const mode = popup.getByRole('combobox', { name: 'Recurring time' });
   await mode.selectOption('morning');
+  const morning = (await app.state()).settings.morning;
+  await expect(exact).toHaveValue(morning);
   await mode.selectOption('custom');
-  await expect(exact).toHaveValue('17:25');
+  await expect(exact).toHaveValue(morning);
   await popup.getByRole('combobox', { name: 'Pattern' }).selectOption('yearly');
   const years = (await popup.locator('#schedule-preview').innerText()).match(/\b\d{4}\b/g);
   expect(new Set(years).size).toBe(2);
   await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
-  await expect.poll(async () => (await app.state()).jobs[0]?.recurrence?.time).toBe('17:25');
+  await expect.poll(async () => (await app.state()).jobs[0]?.recurrence?.time).toBe(morning);
 });
 
 test('window wake restores maximization, and a completed page can be revisited from History', async ({

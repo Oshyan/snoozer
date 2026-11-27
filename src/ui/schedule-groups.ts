@@ -1,4 +1,5 @@
-import { recurrenceKey, scheduleError, type Job } from '../core/model';
+import { scheduleError } from '../core/recurrence';
+import { recurrenceKey, type Job } from '../core/model';
 
 /** Display groups only. Jobs, identities, windows and wake behavior stay intact.
  * Groups follow their first occurrence in the input; members retain input order.

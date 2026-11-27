@@ -1,6 +1,7 @@
 import { Temporal } from '@js-temporal/polyfill';
 import {
   recurrenceKey,
+  recordedError,
   type CustomSchedule,
   type Job,
   type LastSchedule,
@@ -309,6 +310,12 @@ export function eligibleDeadline(
       job.wakeAt - 1,
     ) === job.wakeAt
   );
+}
+
+export function scheduleError(job: Job): string | undefined {
+  if (job.status === 'paused' && !eligibleDeadline(job))
+    return 'The next wake falls outside this schedule’s date limits. Edit the next wake or its cutoff to activate it.';
+  return recordedError(job);
 }
 
 function nextHourly(local: Temporal.ZonedDateTime, minute: number): Temporal.ZonedDateTime {

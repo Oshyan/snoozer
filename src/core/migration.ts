@@ -13,7 +13,7 @@ import {
   eligibleUrl,
   importDisplayZone,
   recurrenceKey,
-  scheduleError,
+  recordedError,
 } from './model';
 import { checkNativeStateDepth, fitsArchive } from './archive';
 import { MAX_JOB_MEMBERS, record, validateJob, validateState } from './validation';
@@ -489,7 +489,7 @@ export function pauseRestoredState(next: State): State {
     if (
       job.status !== 'paused' ||
       !job.restoreJournals ||
-      scheduleError(job) ||
+      recordedError(job) ||
       job.occurrence ||
       job.capture ||
       job.startupSession

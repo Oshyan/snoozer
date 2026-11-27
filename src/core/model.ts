@@ -406,7 +406,10 @@ export function importDisplayZone(rule: Recurrence | undefined, clock: ImportClo
 
 // Older archives encoded a successful restore as a per-job error.
 export const legacyRestoreNotice = 'Restored from a complete backup. Review before activating.';
-export function scheduleError(job: Job): string | undefined {
+export const legacyCutoffNotice =
+  'This recurrence ends before its adjusted next wake. Edit the schedule to continue.';
+export function recordedError(job: Job): string | undefined {
+  if (job.error === legacyCutoffNotice) return undefined;
   return job.status === 'paused' && job.error === legacyRestoreNotice ? undefined : job.error;
 }
 

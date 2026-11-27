@@ -47,6 +47,15 @@ describe('display-only schedule grouping', () => {
     expect(grouped.flat()).toHaveLength(jobs.length);
   });
 
+  it('older saved cutoff warnings follow current eligibility for display and grouping', () => {
+    const old =
+      'This recurrence ends before its adjusted next wake. Edit the schedule to continue.';
+    const reminder = (id: string, untilInstant: number) =>
+      tab(id, { status: 'paused', recurrence: weekly({ untilInstant }), error: old });
+    expect(ids([reminder('a', 3000), reminder('b', 3000)])).toEqual([['a', 'b']]);
+    expect(ids([reminder('a', 1000), reminder('b', 1000)])).toEqual([['a'], ['b']]);
+  });
+
   it('matches day sets regardless of order without sorting saved arrays', () => {
     const jobs = [
       tab('a', { recurrence: weekly() }),

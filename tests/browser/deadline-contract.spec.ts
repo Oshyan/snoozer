@@ -93,3 +93,30 @@ test('switching a startup snooze to a date validates the displayed deadline imme
     .toBe(false);
   expect((await app.state()).jobs[0].wakeAt).toBeGreaterThan(Date.now());
 });
+
+test('a cutoff warning follows current eligibility while reactivation stays explicit', async ({
+  app,
+}) => {
+  const { rule, at } = weeklyMorning();
+  rule.untilInstant = at + 3600000;
+  const [job] = await app.importJobs([syntheticJob(1, { recurrence: rule })]);
+  const p = app.page;
+  await p.getByRole('button', { name: 'Activate', exact: true }).click();
+  await expect.poll(async () => (await app.state()).jobs[0]?.wakeAt).toBe(at);
+  const setMorning = async (value: string) => {
+    await p.getByRole('button', { name: 'Settings', exact: true }).click();
+    await p.getByLabel('Morning', { exact: true }).fill(value);
+    await p.getByRole('button', { name: 'Save settings' }).click();
+    await expect(p.getByRole('status')).toContainText('Settings saved');
+    await p.getByRole('button', { name: 'Scheduled', exact: true }).click();
+  };
+  await setMorning('11:00');
+  await expect(p.locator('.job .notice')).toContainText('outside this schedule');
+  await setMorning('09:00');
+  await expect(p.locator('.job .notice')).toHaveCount(0);
+  expect((await app.state()).jobs.find((x) => x.id === job.id)?.status).toBe('paused');
+  await p.getByRole('button', { name: 'Activate', exact: true }).click();
+  const after = (await app.state()).jobs[0];
+  expect(after.status).toBe('scheduled');
+  expect(after.wakeAt).toBe(at);
+});

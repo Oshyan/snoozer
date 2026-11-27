@@ -146,6 +146,25 @@ test('denied file access preserves source tabs and imported records for recovery
   expect(pending.members[0].url).toBe(url);
   expect((await app.tabs()).filter((t) => t.url === url)).toHaveLength(0);
   expect((await app.state()).history.some((h) => h.action === 'woke')).toBe(false);
+  await app.page.getByRole('button', { name: /^Recovery/ }).click();
+  await app.page.getByRole('button', { name: 'Review recovery' }).click();
+  const opened = await app.context.newPage();
+  await opened.goto(url);
+  await app.page.getByRole('button', { name: 'These tabs are already open', exact: true }).click();
+  await expect(app.page.getByRole('status')).toContainText('Recovery finished');
+  await setFileAccess(app, true);
+  await app.page.getByRole('button', { name: 'History', exact: true }).click();
+  await app.page.getByRole('button', { name: 'Snooze again' }).click();
+  await app.page.getByRole('button', { name: 'Create snooze' }).click();
+  await expect(app.page.getByRole('status')).toContainText('New snooze created');
+  const [fresh] = (await app.state()).jobs;
+  expect(fresh.members).toEqual(pending.members);
+  expect(fresh.error).toBeUndefined();
+  await expect(app.page.locator('.job .notice')).toHaveCount(0);
+  await opened.close();
+  await app.page.getByRole('button', { name: 'Wake now', exact: true }).click();
+  await app.waitForUrls([url]);
+  await expect.poll(async () => (await app.state()).jobs.length).toBe(0);
 });
 
 test('a mixed recurring window waits for file access before opening any member, then resumes once after permission reload', async ({

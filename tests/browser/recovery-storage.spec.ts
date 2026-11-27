@@ -49,6 +49,7 @@ test('a damaged dataset exports all eight large records through the Recovery dow
     try {
       const tx = db.transaction('records', 'readwrite');
       const records = tx.objectStore('records');
+      records.clear(); // Seed exactly the eight legacy recovery records exercised below.
       const item = { raw: '~'.repeat(size) };
       records.put(item, 'current');
       records.put(item, 'previous');
@@ -361,4 +362,111 @@ for (const point of ['failure recorded', 'notification created', 'delivery recor
     expect((await app.state()).jobs[0]).toEqual(interrupted);
     expect((await app.tabs()).some((t) => t.url === job.members[0].url)).toBe(false);
   });
+}
+
+for (const [revision, morning] of [
+  [10, '08:15'],
+  [11, '09:15'],
+] as const) {
+  test(
+    'a retained revision has one body and restores revision ' + revision + ' through the dashboard',
+    async ({ app }) => {
+      const page = app.page;
+      const state = await app.state();
+      state.revision = 10;
+      state.settings.morning = '08:15';
+      state.jobs = [syntheticJob(1, { status: 'paused' })];
+      // Start with the older physical layout, including its overlapping copies.
+      await page.evaluate(async (state) => {
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          const r = indexedDB.open('snoozer');
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+        const tx = db.transaction('records', 'readwrite'),
+          records = tx.objectStore('records');
+        const legacy = { at: Date.now() - 120000, state: { ...state, revision: 9 } };
+        records.clear();
+        records.put(state, 'current');
+        records.put(legacy, 'previous');
+        records.put([legacy], 'backups');
+        await new Promise<void>((resolve, reject) => {
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error);
+        });
+        db.close();
+      }, state);
+      await page.reload();
+      const settings = async (value: string) => {
+        await page.getByRole('button', { name: 'Settings', exact: true }).click();
+        await page.getByLabel('Morning', { exact: true }).fill(value);
+        await page.getByRole('button', { name: 'Save settings' }).click();
+      };
+      await page.getByRole('button', { name: 'Import & backups' }).click();
+      await page.getByRole('button', { name: 'Show local backups' }).click();
+      await expect(page.locator('.backup-row')).toHaveCount(1);
+      // Abort after the migration and retention writes were queued, before the
+      // authoritative state commits. Chrome must roll back the entire transaction.
+      await (
+        await app.worker()
+      ).evaluate(() => {
+        const put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function (value, key) {
+          if (key === 'current') {
+            IDBObjectStore.prototype.put = put;
+            this.transaction.abort();
+            throw new DOMException('Interrupted save', 'AbortError');
+          }
+          return put.call(this, value, key);
+        };
+      });
+      await settings('09:15');
+      await expect(page.getByRole('status')).toContainText('Interrupted save');
+      await app.stopWorker();
+      expect((await app.state()).revision).toBe(10);
+      await page.reload();
+      await settings('09:15');
+      await expect(page.getByRole('status')).toContainText('Settings saved');
+      await page.getByRole('button', { name: 'Import & backups' }).click();
+      await page.getByRole('button', { name: 'Show local backups' }).click();
+      const rows = page.locator('.backup-row');
+      await expect(rows).toHaveCount(2);
+      await expect(rows.filter({ hasText: 'revision 10' })).toHaveCount(1);
+      const physical = await page.evaluate(async () => {
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          const r = indexedDB.open('snoozer');
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+        const request = db.transaction('records').objectStore('records').getAllKeys();
+        const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        db.close();
+        return keys;
+      });
+      expect(physical).not.toContain('previous');
+      expect(physical).not.toContain('backups');
+      expect(physical.filter(Array.isArray)).toHaveLength(2);
+      await settings('10:15');
+      await expect(page.getByRole('status')).toContainText('Settings saved');
+      await app.stopWorker();
+      await page.getByRole('button', { name: 'Import & backups' }).click();
+      await page.getByRole('button', { name: 'Show local backups' }).click();
+      await expect(rows).toHaveCount(3);
+      await rows
+        .filter({ hasText: 'revision ' + revision })
+        .getByRole('button', { name: 'Review restore' })
+        .click();
+      await page
+        .getByLabel('I exported my current state and want to restore this snapshot.')
+        .check();
+      await page.getByRole('button', { name: 'Restore paused', exact: true }).click();
+      await expect(page.getByRole('status')).toContainText('Snapshot restored');
+      const restored = await app.state();
+      expect(restored.settings.morning).toBe(morning);
+      expect(restored.jobs).toMatchObject([{ id: state.jobs[0].id, status: 'paused' }]);
+    },
+  );
 }
