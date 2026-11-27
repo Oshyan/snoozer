@@ -14,6 +14,8 @@ Status: implemented development baseline; qualification results and limits are i
 
 Display grouping is an optional presentation preference shared by import previews and the scheduled list. Compatible individual tabs with exactly matching wake instants and repeat schedules can appear under one expandable count. Saved jobs, identities, import ledgers, recurrence, and restore destinations remain independent. Actual snoozed windows retain their own membership and separate-window behavior.
 
+For a new snooze, the mini-calendar, date shortcuts and typed date all edit one civil date. An interval repeat uses that date as its anchor. Other patterns use it as their earliest permitted date and can wake later to match the chosen weekdays or month days. Preview and submission use the same calculated schedule. An existing job can separately specify its next wake, its repeating cadence and a lower bound for the series.
+
 ## Implementation and performance
 
 Strict TypeScript compiled by esbuild to ESM; native DOM/CSS, no framework/router. Browser/storage I/O dominates. Rust/Wasm would add startup and bridge cost without a demonstrated workload benefit. Pure modules for recurrence, validation, migration, state machine. Native IndexedDB transactions store the authoritative versioned state, previous committed snapshot on every transaction, five spaced recovery snapshots, and corruption quarantine. A bounded recent history avoids unbounded growth. Local export is the independent recovery artifact.

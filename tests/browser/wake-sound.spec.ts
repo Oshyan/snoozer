@@ -44,3 +44,22 @@ test('independent wakes share one sound per clock minute across batches and a wo
   await expect.poll(historyCount, { timeout: 65_000 }).toBe(5);
   await expect.poll(() => sounds.map((t) => Math.floor(t / 60_000))).toEqual([minute, minute + 1]);
 });
+
+test('Settings can audition and stop the actual chime before enabling it', async ({ app }) => {
+  await app.page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const play = app.page.getByRole('button', { name: 'Play wake sound preview' });
+  const stop = app.page.getByRole('button', { name: 'Stop wake sound preview' });
+  const enabled = app.page.getByLabel('Play a wake sound once per minute when tabs open');
+  await expect(enabled).not.toBeChecked();
+  await play.focus();
+  await play.press('Space');
+  await expect(stop).toBeFocused();
+  await stop.press('Enter');
+  await expect(play).toBeFocused();
+  await enabled.check();
+  await play.click();
+  await expect(stop).toBeVisible();
+  await expect(play).toBeVisible();
+  await expect(enabled).toBeChecked();
+  expect((await app.state()).settings.sound).toBe(false);
+});

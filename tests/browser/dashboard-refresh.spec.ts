@@ -174,3 +174,48 @@ test('a live snapshot list can advance while its open restore confirmation stays
   await expect(p.getByRole('status')).toContainText(/changed|review/i);
   expect((await app.state()).history).toHaveLength(1);
 });
+
+test('list actions retain keyboard position through status changes, filtering and bulk updates', async ({
+  app,
+}) => {
+  const jobs = await app.importJobs(
+    [10, 11, 12].map((i) => syntheticJob(i, { wakeAt: Date.now() + i * 86_400_000 })),
+  );
+  await app.command({ type: 'activate', ids: jobs.map((j) => j.id) });
+  const p = app.page;
+  const row = p.locator('[data-job-id="' + jobs[1].id + '"]');
+  const pause = row.getByRole('button', { name: 'Pause', exact: true });
+  const activate = row.getByRole('button', { name: 'Activate', exact: true });
+  await pause.press('Enter');
+  await expect(activate).toBeFocused();
+  await activate.press('Space');
+  await expect(pause).toBeFocused();
+  await pause.press('Tab');
+  await expect(row.getByRole('button', { name: 'Delete', exact: true })).toBeFocused();
+  await p.getByLabel('Filter snoozes').selectOption('scheduled');
+  await pause.press('Enter');
+  await expect(row).toHaveCount(0);
+  const remaining = p.locator('article.job');
+  await expect(remaining.nth(1).getByRole('checkbox')).toBeFocused();
+  await p.getByLabel('Select visible').check();
+  await p
+    .locator('.bulk-actions')
+    .getByRole('button', { name: 'Pause', exact: true })
+    .press('Enter');
+  await expect(p.getByRole('status')).toContainText('Selected snoozes paused');
+  const bulkPause = p.locator('.bulk-actions').getByRole('button', { name: 'Pause', exact: true });
+  await expect(bulkPause).toBeHidden();
+  await expect(p.getByLabel('Search snoozes')).toBeFocused();
+  await p.getByLabel('Filter snoozes').selectOption('paused');
+  await p.getByLabel('Select visible').check();
+  await p
+    .locator('.bulk-actions')
+    .getByRole('button', { name: 'Activate', exact: true })
+    .press('Enter');
+  await expect(p.getByRole('status')).toContainText('Selected snoozes activated');
+  await p.getByLabel('Filter snoozes').selectOption('all');
+  await p.getByLabel('Select visible').check();
+  await bulkPause.press('Enter');
+  await expect(bulkPause).toBeHidden();
+  await expect(p.getByLabel('Select visible')).toBeFocused();
+});

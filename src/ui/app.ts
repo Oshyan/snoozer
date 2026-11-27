@@ -1,3 +1,5 @@
+import { preserveListFocus } from './list-focus';
+import { playWakeSound } from './wake-sound';
 import { beforeDraftAction, formChanged, trackDraft, hasDraft, installDraftGuard } from './drafts';
 import { readExportText } from '../core/archive';
 import { archiveHeader } from '../core/archive-stream';
@@ -197,10 +199,9 @@ function feedback(message: string, error = false): void {
   status.classList.toggle('error', error);
 }
 async function run(action: () => void | Promise<void>, b?: HTMLButtonElement): Promise<void> {
-  if (b?.inert) return;
+  if (b?.ariaBusy === 'true') return;
   if (b) {
-    b.inert = true;
-    b.setAttribute('aria-busy', 'true');
+    b.ariaBusy = 'true';
   }
   try {
     await action();
@@ -208,7 +209,6 @@ async function run(action: () => void | Promise<void>, b?: HTMLButtonElement): P
     feedback(error instanceof Error ? error.message : String(error), true);
   } finally {
     if (b) {
-      b.inert = false;
       b.removeAttribute('aria-busy');
     }
   }
@@ -351,18 +351,19 @@ async function refresh(force = false): Promise<void> {
   if (popup) return;
   const recoveryNav = root.querySelector('[data-recovery-nav]');
   if (recoveryNav) recoveryNav.textContent = recoveryNavTitle(state);
-  if (!force && refreshList) {
-    refreshList(state);
-    return;
-  }
-  // List controls stay mounted across updates. Other sections keep the form or
-  // reviewed editor that owns an unfinished interaction until the user leaves it.
-  if (!force && (hasDraft() || document.activeElement?.closest('form'))) return;
-  renderDashboard();
+  // Keep editors mounted during background refreshes. Capture the current focus
+  // after the asynchronous read, just before replacing any controls.
+  if (!force && !refreshList && (hasDraft() || document.activeElement?.closest('form'))) return;
+  preserveListFocus(root, () => {
+    if (!force && refreshList) refreshList(state);
+    else renderDashboard();
+  });
 }
 async function mutate(command: ReviewedCommand, message: string): Promise<void> {
   await send(command);
-  await refresh(true);
+  // A list action only needs fresh rows. Finish an open job editor through
+  // the full refresh so it cannot keep presenting the old reviewed record.
+  await refresh(Boolean(root.querySelector('[data-job-editor]')));
   if (command.type === 'wake') {
     const ids = new Set(command.ids);
     const waking = state.jobs.filter((job) => ids.has(job.id));
@@ -466,7 +467,12 @@ function scheduleForm(
     initial?.wakeAt ?? presetTime('tomorrow', state.settings),
     zone.value,
   );
+  // A new capture has one chosen civil date. Only existing jobs and reusable
+  // templates can carry independent occurrence dates and series constraints.
+  const newCapture = !initial && !template;
   const date = input('date', originalWhen.slice(0, 10));
+  const dateField = label('Wake date', date);
+  const dateCaption = dateField.firstChild!;
   const clock = input('time', originalWhen.slice(11));
   if (onDate) clock.value = state.settings.morning;
   date.required = clock.required = true;
@@ -521,12 +527,14 @@ function scheduleForm(
   const interval = input('number', String(rule?.intervalDays ?? 2));
   interval.min = '1';
   interval.max = '3650';
-  const anchor = input(
-    'date',
-    rule?.anchorDate ?? Temporal.Now.plainDateISO(resolveTimezone(zone.value)).toString(),
-  );
-  const start = input('date', rule?.startDate ?? (initial || template ? '' : date.value));
-  const firstDate = label('Start on or after', start);
+  const anchor = newCapture
+    ? date
+    : input(
+        'date',
+        rule?.anchorDate ?? Temporal.Now.plainDateISO(resolveTimezone(zone.value)).toString(),
+      );
+  const start = newCapture ? date : input('date', rule?.startDate ?? '');
+  const firstDate = newCapture ? undefined : label('Start on or after', start);
   const until = input('date', rule?.until ?? '');
   const importedCutoff = rule?.untilInstant;
   const keepCutoff = checkbox('Keep imported exact cutoff', true);
@@ -542,7 +550,7 @@ function scheduleForm(
     monthlyDates = label('Days of month (comma-separated)', dates),
     yearly = label('Month', month),
     every = label('Days between occurrences', interval),
-    anchored = label('Starting date', anchor),
+    anchored = newCapture ? undefined : label('Starting date', anchor),
     minuteField = label('Minute past the hour', minute),
     timeField = label('Time', time);
   const lastDate = label('Last date (optional)', until);
@@ -561,8 +569,8 @@ function scheduleForm(
       yearly,
       monthly,
       every,
-      anchored,
-      firstDate,
+      ...(anchored ? [anchored] : []),
+      ...(firstDate ? [firstDate] : []),
       lastDate,
     ),
     daySet,
@@ -585,6 +593,7 @@ function scheduleForm(
     );
   const readRule = (): Recurrence | undefined => {
     if (!repeat.input.checked || trigger.value !== 'calendar') return undefined;
+    if (newCapture && !date.validity.valid) throw new Error(date.validationMessage);
     const invalid = fields.querySelector<HTMLInputElement>('input:enabled:invalid');
     if (invalid) throw new Error(invalid.validationMessage);
     const r: Recurrence = {
@@ -673,8 +682,17 @@ function scheduleForm(
     const startup = trigger.value !== 'calendar';
     repeat.label.hidden = startup || Boolean(template);
     zoneField.hidden = startup;
-    calendar.hidden = startup || (!initial && repeat.input.checked);
-    date.disabled = clock.disabled = calendar.hidden;
+    const choosingStart = newCapture && repeat.input.checked;
+    dateCaption.textContent = choosingStart
+      ? frequency.value === 'interval'
+        ? 'Starting date'
+        : 'Start on or after'
+      : 'Wake date';
+    calendar.hidden = startup || Boolean(template);
+    clockField.hidden = choosingStart;
+    date.disabled = calendar.hidden;
+    clock.disabled = calendar.hidden || choosingStart;
+    date.required = !choosingStart || frequency.value === 'interval';
     daySet.hidden = frequency.value !== 'weekly';
     monthly.hidden = yearly.hidden = frequency.value !== 'yearly';
     monthlyDates.hidden = frequency.value !== 'monthly';
@@ -695,8 +713,9 @@ function scheduleForm(
     time.value = followsDefault
       ? state.settings[timeSource.value as 'morning' | 'evening']
       : exactTime;
-    every.hidden = anchored.hidden = frequency.value !== 'interval';
-    firstDate.hidden = frequency.value === 'interval' && !rule?.startDate;
+    every.hidden = frequency.value !== 'interval';
+    if (anchored) anchored.hidden = every.hidden;
+    if (firstDate) firstDate.hidden = frequency.value === 'interval' && !rule?.startDate;
     for (const control of fields.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
       'input, select',
     )) {
@@ -753,7 +772,7 @@ function scheduleForm(
   };
   // A chosen civil date supplies the pattern until the user edits that pattern's fields.
   const editedPatterns = new Set<HTMLElement>();
-  for (const field of [daySet, dates, day, month, anchor])
+  for (const field of [daySet, dates, day, month, ...(newCapture ? [] : [anchor])])
     field.addEventListener('input', () => editedPatterns.add(field));
   const suggestPattern = (field: HTMLInputElement) => {
     // Date inputs express their civil date as midnight UTC, regardless of the selected wake zone.
@@ -769,17 +788,12 @@ function scheduleForm(
       if (!editedPatterns.has(day)) day.value = monthDay;
       if (!editedPatterns.has(month)) month.value = String(chosen.getUTCMonth() + 1);
     }
-    if (rule?.frequency !== 'interval' && !editedPatterns.has(anchor)) anchor.value = field.value;
+    if (!newCapture && rule?.frequency !== 'interval' && !editedPatterns.has(anchor))
+      anchor.value = field.value;
   };
   suggestPattern(initial ? date : start);
-  date.addEventListener('input', () => {
-    if (onDate) start.value = date.value;
-    suggestPattern(date);
-  });
-  start.addEventListener('input', () => {
-    if (start.value && onDate) date.value = start.value;
-    suggestPattern(start);
-  });
+  date.addEventListener('input', () => suggestPattern(date));
+  if (start !== date) start.addEventListener('input', () => suggestPattern(start));
   const pickDate = (day: Temporal.PlainDate) => {
     if (onDate) trigger.value = 'calendar';
     date.value = day.toString();
@@ -787,10 +801,8 @@ function scheduleForm(
   };
   const pickRelativeDate = (days: number) =>
     pickDate(Temporal.Now.plainDateISO(resolveTimezone(zone.value)).add({ days }));
-  const calendar = group(
-    'schedule-calendar',
-    group('schedule-pair', label('Wake date', date), label('Wake time', clock)),
-  );
+  const clockField = label('Wake time', clock);
+  const calendar = group('schedule-calendar', group('schedule-pair', dateField, clockField));
   if (!onDate) calendar.prepend(dateShortcuts(pickRelativeDate));
   const zoneField = label('Time zone', zone);
   // Carry the chosen clock time into a newly enabled recurrence.
@@ -1731,6 +1743,16 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
         ),
       );
     } else if (job.status !== 'restoring') {
+      const togglePause = button(
+        job.status === 'paused' ? 'Activate' : 'Pause',
+        () =>
+          mutate(
+            { type: 'pause', ids: [job.id], paused: job.status !== 'paused' },
+            job.status === 'paused' ? 'Snooze activated.' : 'Snooze paused.',
+          ),
+        'small quiet',
+      );
+      togglePause.dataset.focusKey = 'toggle-pause';
       actions.append(
         button(
           'Wake now',
@@ -1742,15 +1764,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
           'small',
         ),
         button('Edit', () => editJob(job, content, snapshot), 'small quiet'),
-        button(
-          job.status === 'paused' ? 'Activate' : 'Pause',
-          () =>
-            mutate(
-              { type: 'pause', ids: [job.id], paused: job.status !== 'paused' },
-              job.status === 'paused' ? 'Snooze activated.' : 'Snooze paused.',
-            ),
-          'small quiet',
-        ),
+        togglePause,
         button(
           'Delete',
           () =>
@@ -3110,6 +3124,25 @@ function renderSettings(content: HTMLElement): void {
   );
   const notifications = checkbox('Notify me when snoozes wake or need recovery', s.notifications),
     sound = checkbox('Play a wake sound once per minute when tabs open', s.sound);
+  const preview = node('button', '▶ Play', 'small');
+  preview.type = 'button';
+  preview.ariaLabel = 'Play wake sound preview';
+  let stopPreview: (() => void) | undefined;
+  preview.addEventListener('click', () => {
+    if (stopPreview) {
+      stopPreview();
+      return;
+    }
+    void run(() => {
+      stopPreview = playWakeSound(() => {
+        stopPreview = undefined;
+        preview.textContent = '▶ Play';
+        preview.ariaLabel = 'Play wake sound preview';
+      });
+      preview.textContent = '■ Stop';
+      preview.ariaLabel = 'Stop wake sound preview';
+    });
+  });
   const retentionHint = node(
     'span',
     'Saving 0 clears Snoozer History and stops keeping new entries.',
@@ -3140,7 +3173,7 @@ function renderSettings(content: HTMLElement): void {
     label('Toolbar badge', badge),
     group('stack compact', label('Recent history limit', history), retentionHint),
     notifications.label,
-    sound.label,
+    group('row wide', sound.label, preview),
   );
   const save = node('button', 'Save settings', 'primary');
   save.type = 'submit';

@@ -1,4 +1,4 @@
-import { test, expect } from './harness';
+import { test, expect, syntheticJob } from './harness';
 
 for (const pattern of ['daily', 'weekly', 'monthly', 'yearly', 'interval', 'hourly'] as const) {
   test(`Repeat previews and saves the same ${pattern} schedule for prefilled and clicked Tomorrow`, async ({
@@ -450,4 +450,77 @@ test('a chosen start day supplies repeat patterns and preserves explicit edits',
     startDate: day,
     frequency: 'daily',
   });
+});
+
+test('typing, shortcuts and calendar cells all edit the active start date across repeat modes', async ({
+  app,
+}) => {
+  await app.command({ type: 'settings', patch: { timezone: 'UTC', morning: '09:00' } });
+  const popup = await app.context.newPage();
+  await popup.clock.setFixedTime(new Date('2035-06-14T12:00Z'));
+  const source = await app.context.newPage();
+  await source.goto('https://example.com/start-day');
+  await source.bringToFront();
+  await popup.goto('chrome-extension://' + app.id + '/popup.html');
+  const calendar = popup.getByRole('region', { name: 'Choose a wake date' });
+  await calendar.getByRole('button', { name: 'Tomorrow', exact: true }).click();
+  const repeat = popup.getByLabel('Repeat this snooze');
+  await repeat.check();
+  const pattern = popup.getByLabel('Pattern');
+  await pattern.selectOption('interval');
+  const start = popup.getByLabel('Starting date', { exact: true });
+  const preview = popup.locator('#schedule-preview');
+  const expectDay = async (day: number) => {
+    const iso = '2035-06-' + day;
+    await expect(start).toHaveValue(iso);
+    await expect(calendar.locator('[aria-pressed="true"]')).toHaveAttribute('data-date', iso);
+    await expect(preview).toContainText('Next: Jun ' + day + ', 9:00 AM');
+  };
+  await start.fill('2035-06-25');
+  await expectDay(25);
+  await calendar.getByRole('button', { name: 'In a week' }).click();
+  await expectDay(21);
+  await start.fill('2035-06-16');
+  await calendar.locator('[data-date="2035-06-24"]').click();
+  await expectDay(24);
+  await pattern.selectOption('daily');
+  await expect(popup.getByLabel('Start on or after')).toHaveValue('2035-06-24');
+  await repeat.uncheck();
+  await expect(popup.getByLabel('Wake date', { exact: true })).toHaveValue('2035-06-24');
+  await repeat.check();
+  await pattern.selectOption('interval');
+  await expectDay(24);
+  await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
+  await expect(popup.getByRole('status')).toContainText('Saved for');
+  const [saved] = (await app.state()).jobs;
+  expect(saved.recurrence).toMatchObject({
+    frequency: 'interval',
+    anchorDate: '2035-06-24',
+    intervalDays: 2,
+  });
+  expect(saved.wakeAt).toBe(Date.parse('2035-06-24T09:00Z'));
+});
+
+test('editing the next wake of an existing interval keeps its cadence and earliest permitted date', async ({
+  app,
+}) => {
+  const recurrence = {
+    frequency: 'interval' as const,
+    time: '09:00',
+    timezone: 'UTC',
+    intervalDays: 3,
+    anchorDate: '2035-06-01',
+    startDate: '2035-06-08',
+  };
+  await app.importJobs([syntheticJob(18, { wakeAt: Date.parse('2035-06-10T09:00Z'), recurrence })]);
+  const p = app.page;
+  await p.getByRole('button', { name: 'Edit', exact: true }).click();
+  await p.getByLabel('Wake date', { exact: true }).fill('2035-06-13');
+  await expect(p.getByLabel('Starting date', { exact: true })).toHaveValue(recurrence.anchorDate);
+  await expect(p.getByLabel('Start on or after')).toHaveValue(recurrence.startDate);
+  await p.getByRole('button', { name: 'Save changes' }).click();
+  await expect(p.getByRole('status')).toContainText('Snooze updated');
+  const [saved] = (await app.state()).jobs;
+  expect(saved.wakeAt).toBe(Date.parse('2035-06-13T09:00Z'));
+  expect(saved.recurrence).toEqual(recurrence);
 });
