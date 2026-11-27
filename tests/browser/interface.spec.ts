@@ -353,3 +353,39 @@ test('Settings reports only changes belonging to the current draft', async ({ ap
   await app.page.reload();
   await expect(appearance).toHaveValue('dark');
 });
+
+test('the editor and saved list agree with Chrome about pinned group members', async ({ app }) => {
+  const win = await app.createWindow(['https://example.com/group-member']);
+  const [tab] = (await app.tabs()).filter((t) => t.windowId === win.id);
+  await app.page.evaluate(
+    async ({ id, windowId }) => {
+      const groupId = await chrome.tabs.group({ tabIds: id!, createProperties: { windowId } });
+      await chrome.tabGroups.update(groupId, { title: 'Example group' });
+    },
+    { id: tab.id, windowId: tab.windowId },
+  );
+  await app.command({
+    type: 'capture',
+    request: {
+      scope: 'tab',
+      tabId: tab.id!,
+      windowId: win.id!,
+      wakeAt: Date.now() + 3600000,
+      requestId: crypto.randomUUID(),
+    },
+  });
+  const row = app.page.locator('article.job');
+  await expect(row).toContainText('Group: Example group');
+  await row.getByRole('button', { name: 'Edit', exact: true }).click();
+  await app.page.getByText('Edit 1 saved tab', { exact: true }).click();
+  await app.page.getByLabel('Pinned', { exact: true }).check();
+  await app.page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect(row.getByText('Pinned', { exact: true })).toBeVisible();
+  await expect(row).not.toContainText('Group:');
+  await row.getByRole('button', { name: 'Wake now', exact: true }).click();
+  await expect
+    .poll(async () =>
+      (await app.tabs()).filter((t) => t.url === tab.url).map((t) => [t.pinned, t.groupId]),
+    )
+    .toEqual([[true, -1]]);
+});

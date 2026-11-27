@@ -38,7 +38,7 @@ The biggest improvement for me over the other snoozers I’ve used is the little
 - Search by title or URL, and wake, pause, activate, or delete snoozes in batches.
 - Undo recent deletions, re-snooze from history, or restore a backup.
 - Snooze local files with Chrome’s file-access permission.
-- Choose light, dark, or system appearance, with optional wake notifications and sound.
+- Choose light, dark, or system appearance, with optional wake notifications and one chime per minute when tabs wake.
 - Keep snoozes in the Chrome profile with no account or telemetry.
 
 Backup files include tab titles and URLs, so keep them somewhere private. See the [privacy policy](PRIVACY.md).

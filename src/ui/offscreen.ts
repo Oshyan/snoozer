@@ -1,14 +1,6 @@
-let playing = false;
 chrome.runtime.onMessage.addListener((message: unknown) => {
-  if (
-    !message ||
-    typeof message !== 'object' ||
-    !('type' in message) ||
-    message.type !== 'sound' ||
-    playing
-  )
+  if (!message || typeof message !== 'object' || !('type' in message) || message.type !== 'sound')
     return;
-  playing = true;
   const audio = new AudioContext();
   const gain = audio.createGain();
   const oscillator = audio.createOscillator();
@@ -23,6 +15,5 @@ chrome.runtime.onMessage.addListener((message: unknown) => {
   oscillator.stop(audio.currentTime + 0.35);
   oscillator.onended = () => {
     void audio.close();
-    playing = false;
   };
 });

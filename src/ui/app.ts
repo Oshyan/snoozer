@@ -17,6 +17,7 @@ import {
   ARCHIVE_LIMIT_MESSAGE,
   IMPORT_FILE_LIMIT,
   canManageSchedule,
+  wakeGroup,
   eligibleUrl,
 } from '../core/model';
 import { Temporal } from '@js-temporal/polyfill';
@@ -1520,7 +1521,8 @@ function memberList(job: Job, key: string, openKeys: Set<string>): HTMLDetailsEl
     for (const member of job.members) {
       const li = node('li', `${member.pinned ? 'Pinned · ' : ''}${member.title || member.url}`);
       li.append(savedAddress(member.url));
-      if (member.group) li.append(node('span', `Group: ${member.group.title || 'Unnamed'}`));
+      const group = wakeGroup(member);
+      if (group) li.append(node('span', `Group: ${group.title || 'Unnamed'}`));
       list.append(li);
     }
     details.append(list);
@@ -1620,6 +1622,9 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     const ids = [...selected.keys()];
     const visible = displayedJobs.filter(canManageSchedule);
     selectAll.input.disabled = !visible.length;
+    for (const check of list.querySelectorAll<HTMLInputElement>('.job > input[type=checkbox]')) {
+      check.checked = selected.has(check.parentElement!.dataset.jobId!);
+    }
     for (const [check, jobs] of groupSelections) {
       const count = jobs.filter((job) => selected.has(job.id)).length;
       check.checked = count === jobs.length;
@@ -1704,7 +1709,8 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     }
     if (job.members.length === 1 && member) {
       if (member.pinned) meta.append(node('span', 'Pinned'));
-      if (member.group) meta.append(node('span', `Group: ${member.group.title || 'Unnamed'}`));
+      const group = wakeGroup(member);
+      if (group) meta.append(node('span', `Group: ${group.title || 'Unnamed'}`));
     }
     const body = group('job-body', heading, meta);
     if (job.members.length > 1)
@@ -1776,7 +1782,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
         if (check.checked) selected.set(job.id, selectedVersion(snapshot, job));
         else selected.delete(job.id);
       }
-      draw();
+      updateBulk();
     });
     const details = node('details', '', 'schedule-group-details');
     details.dataset.rowKey = key;
@@ -1931,7 +1937,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     for (const j of displayedJobs.filter(canManageSchedule))
       if (selectAll.input.checked) selected.set(j.id, selectedVersion(snapshot, j));
       else selected.delete(j.id);
-    draw();
+    updateBulk();
   });
   const trashNotice = node('div');
   content.append(trashNotice);
@@ -3103,7 +3109,7 @@ function renderSettings(content: HTMLElement): void {
     s.theme,
   );
   const notifications = checkbox('Notify me when snoozes wake or need recovery', s.notifications),
-    sound = checkbox('Play a short sound after restoration', s.sound);
+    sound = checkbox('Play a wake sound once per minute when tabs open', s.sound);
   const retentionHint = node(
     'span',
     'Saving 0 clears Snoozer History and stops keeping new entries.',

@@ -1,6 +1,11 @@
 # Known issues
 
-These behaviors were reproduced during the 0.1.38 review and deferred for 0.1.39.
+## Importing from Snoozz
+
+- **Private reminders.** Snoozer runs only in regular Chrome windows. Original Snoozz can export reminders marked private. Snoozer 0.1.47 imports them paused, but activating one or choosing **Wake now** opens the page in a regular window, where it can enter browsing history. To keep a page private, exclude its reminder from the file before importing.
+- **Every browser startup.** Snoozz Local can export a recurring startup reminder with a placeholder date that Snoozer 0.1.47 cannot read. The preview sets the record aside for review. Recreate the reminder using Snoozer’s **Every browser startup** trigger. One-time startup reminders from the same export import normally.
+
+## Previously documented limitations
 
 | When it happens                                                                            | Effect                                                                                                                  | Workaround                                                                                |
 | ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |

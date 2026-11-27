@@ -3,6 +3,7 @@ import {
   isFileUrl,
   matchesDestination,
   matchesSource,
+  wakeGroup,
   type Job,
   type Member,
 } from '../core/model';
@@ -349,10 +350,11 @@ export class ChromeBrowser implements Browser {
     }
     const groups = new Map<string, { meta: NonNullable<Member['group']>; ids: number[] }>();
     job.members.forEach((m, i) => {
-      if (m.group && !m.pinned) {
-        const entry = groups.get(m.group.id) ?? { meta: m.group, ids: [] };
+      const meta = wakeGroup(m);
+      if (meta) {
+        const entry = groups.get(meta.id) ?? { meta, ids: [] };
         entry.ids.push(ids[i]);
-        groups.set(m.group.id, entry);
+        groups.set(meta.id, entry);
       }
     });
     let activate = job.members.findIndex((member) => member.active);
@@ -394,12 +396,17 @@ export class ChromeBrowser implements Browser {
       await chrome.tabs.update(ids[activate], { active: true });
   }
   async sound() {
+    const { lastWakeSoundMinute } = await chrome.storage.local.get('lastWakeSoundMinute');
+    if (lastWakeSoundMinute === Math.floor(Date.now() / 60_000)) return;
     if (!(await chrome.offscreen.hasDocument()))
       await chrome.offscreen.createDocument({
         url: 'offscreen.html',
         reasons: [chrome.offscreen.Reason.AUDIO_PLAYBACK],
         justification: 'Play the enabled snooze wake sound.',
       });
+    // The engine serializes wake effects. Claim the minute before playback so
+    // worker interruption cannot replay it, even if the audio document expires.
+    await chrome.storage.local.set({ lastWakeSoundMinute: Math.floor(Date.now() / 60_000) });
     await chrome.runtime.sendMessage({ type: 'sound' });
   }
   async notify(title: string, message: string, notificationId?: string) {
@@ -407,7 +414,7 @@ export class ChromeBrowser implements Browser {
     if (notificationId) {
       if (Object.hasOwn(await chrome.notifications.getAll(), notificationId)) return;
       await chrome.notifications.create(notificationId, options);
-    } else await chrome.notifications.create(options);
+    } else await chrome.notifications.create({ ...options, silent: true });
   }
   async alarm(when?: number) {
     const watchdog = await chrome.alarms.get('watchdog');

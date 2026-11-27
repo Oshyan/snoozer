@@ -86,7 +86,13 @@ test('display grouping preserves independent jobs, schedules and wake destinatio
       fullPage: true,
     });
   }
-  await firstGroup.getByLabel('Select group of 2 tabs', { exact: true }).check();
+  const groupCheck = firstGroup.getByLabel('Select group of 2 tabs', { exact: true });
+  await groupCheck.focus();
+  await groupCheck.press('Space');
+  await expect(groupCheck).toBeFocused();
+  await groupCheck.press('Tab');
+  await expect(firstGroup.locator('summary')).toBeFocused();
+  await expect(firstGroup.getByLabel('Select Example article two', { exact: true })).toBeChecked();
   await expect(app.page.locator('.selection-count')).toHaveText('2 selected');
   await firstGroup.getByLabel('Select Example article one', { exact: true }).uncheck();
   await expect(app.page.locator('.selection-count')).toHaveText('1 selected');

@@ -33,6 +33,10 @@ export type Member = {
     collapsed: boolean;
   };
 };
+export function wakeGroup(member: Member): Member['group'] {
+  return member.pinned ? undefined : member.group;
+}
+
 // Legacy pages used the raw member ID after the colon. New journals keep
 // member IDs in their own namespace, including an imported ID named "anchor".
 export function restoreMemberToken(marker: string, occurrence: string, member: string): string {
