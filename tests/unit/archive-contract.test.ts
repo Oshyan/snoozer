@@ -49,7 +49,7 @@ it('preserves legacy source journals at the native field depth boundary through 
   state.jobs = jobs;
   const first = parseNativeRestore(JSON.stringify({ format: 'snoozer', version: 1, state }));
   const [job] = first.jobs.splice(0);
-  first.trash.push({ job, expiresAt: 10000 });
+  first.trash.push({ job, expiresAt: Date.now() + 60_000 });
   first.history.push({ job: structuredClone(job), action: 'deleted', at: 2000, id: 'sample' });
   const again = parseNativeRestore(JSON.stringify({ format: 'snoozer', version: 1, state: first }));
   expect(again.trash[0].job.provenance).toEqual(jobs[0].provenance);

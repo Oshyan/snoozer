@@ -1,5 +1,5 @@
 import { DraftClock, showClockValue } from './draft-clock';
-import { preserveListFocus } from './list-focus';
+import { preserveListFocus, returnFocusOnEditorClose } from './list-focus';
 import { playWakeSound } from './wake-sound';
 import { savedPage } from './saved-page';
 import { beforeDraftAction, formChanged, trackDraft, hasDraft, installDraftGuard } from './drafts';
@@ -16,6 +16,7 @@ import {
   ARCHIVE_LIMIT_MESSAGE,
   IMPORT_FILE_LIMIT,
   canManageSchedule,
+  canOpenRecoveryMember,
   needsRecovery,
   wakeGroup,
   eligibleUrl,
@@ -745,9 +746,6 @@ function scheduleForm(
           : 'Opens once after the next full browser restart.';
       } else {
         const next = choice.wakeAt;
-        selectedDay = Temporal.Instant.fromEpochMilliseconds(next)
-          .toZonedDateTimeISO(resolveTimezone(zone.value))
-          .toPlainDate();
         message = `Next: ${previewTime(next)}`;
         if (choice.recurrence) {
           const following = nextOccurrence(
@@ -1050,10 +1048,6 @@ async function renderPopup(): Promise<void> {
         : {};
     const ids = new Set(Array.isArray(data.ids) ? data.ids : []);
     const accepted = datasetGeneration(result.state);
-    const excluded =
-      typeof data.excluded === 'number' && data.excluded
-        ? ` ${data.excluded} ineligible tabs were left open.`
-        : '';
     const showOutcome = (snapshot: State) => {
       updateCaptureFeedback = undefined;
       if (datasetGeneration(snapshot) !== accepted) {
@@ -1063,15 +1057,13 @@ async function renderPopup(): Promise<void> {
       const jobs = snapshot.jobs.filter((job) => ids.has(job.id));
       if (jobs.some(needsRecovery)) {
         feedback(
-          'Saved, but some original tabs could not be closed safely. Open Recovery to review this capture.' +
-            excluded,
+          'Saved, but some original tabs could not be closed safely. Open Recovery to review this capture.',
           true,
         );
       } else if (jobs.some((job) => job.status === 'capturing')) {
         updateCaptureFeedback = showOutcome;
         feedback(
-          'Snooze recorded. Capture is pending. Check Recovery for the status of the original tabs.' +
-            excluded,
+          'Snooze recorded. Capture is pending. Check Recovery for the status of the original tabs.',
         );
       } else if (
         !ids.size ||
@@ -1084,12 +1076,11 @@ async function renderPopup(): Promise<void> {
         )
       ) {
         feedback(
-          'This capture was recorded. Check Scheduled tabs and History for its current status.' +
-            excluded,
+          'This capture was recorded. Check Scheduled tabs and History for its current status.',
         );
       } else {
         feedback(
-          `${repeated ? 'Last schedule applied. ' : ''}Saved for ${wakeOnStartup ? 'the next browser startup' : formatTime(wakeAt)}.${excluded}${jobs.some((job) => job.kind === 'window') ? ' To bring this window back early, choose Wake now in Scheduled tabs.' : ''}`,
+          `${repeated ? 'Last schedule applied. ' : ''}Saved for ${wakeOnStartup ? 'the next browser startup' : formatTime(wakeAt)}.${jobs.some((job) => job.kind === 'window') ? ' To bring this window back early, choose Wake now in Scheduled tabs.' : ''}`,
         );
       }
     };
@@ -1532,7 +1523,12 @@ function savedAddress(url: string): HTMLElement {
   return link;
 }
 
-function memberList(job: Job, key: string, openKeys: Set<string>): HTMLDetailsElement {
+function memberList(
+  job: Job,
+  key: string,
+  openKeys: Set<string>,
+  view?: State,
+): HTMLDetailsElement {
   const details = node('details', '', 'member-details');
   details.dataset.rowKey = key;
   details.open = openKeys.has(key);
@@ -1545,9 +1541,13 @@ function memberList(job: Job, key: string, openKeys: Set<string>): HTMLDetailsEl
   details.addEventListener('toggle', () => {
     if (!details.open || details.querySelector('ol')) return;
     const list = node('ol', '', 'members');
-    for (const member of job.members) {
+    for (const [index, member] of job.members.entries()) {
       const li = node('li', `${member.pinned ? 'Pinned · ' : ''}${member.title || member.url}`);
-      li.append(savedAddress(member.url));
+      li.append(
+        view && needsRecovery(job)
+          ? recoveryPage(job, index, view, member.url)
+          : savedAddress(member.url),
+      );
       const group = wakeGroup(member);
       if (group) li.append(node('span', `Group: ${group.title || 'Unnamed'}`));
       list.append(li);
@@ -1705,10 +1705,12 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     const title = node('h2', '', 'job-title');
     const member = job.members[0];
     if (job.members.length === 1 && member) {
-      const link = savedPage(member.url, job.title || member.title || member.url, true, (message) =>
-        feedback(message, true),
-      );
-      link.title = `${member.url}\nOpen a copy; keep the snooze scheduled.`;
+      const name = job.title || member.title || member.url;
+      const link = needsRecovery(job)
+        ? recoveryPage(job, 0, snapshot, name)
+        : savedPage(member.url, name, true, (message) => feedback(message, true));
+      if (!needsRecovery(job))
+        link.title = `${member.url}\nOpen a copy; keep the snooze scheduled.`;
       title.append(link);
     } else {
       title.textContent = job.title || 'Untitled snooze';
@@ -1740,7 +1742,9 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     }
     const body = group('job-body', heading, meta);
     if (job.members.length > 1)
-      body.append(memberList(job, JSON.stringify([snapshot.generation, 'job', job.id]), openKeys));
+      body.append(
+        memberList(job, JSON.stringify([snapshot.generation, 'job', job.id]), openKeys, snapshot),
+      );
     const error = scheduleError(job);
     if (error) body.append(node('p', error, 'notice'));
     const actions = group('row job-actions');
@@ -1992,10 +1996,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
           ...trash
             .slice()
             .reverse()
-            .map(({ job }): [string, string] => [
-              job.id,
-              job.title + ' · ' + formatTime(job.wakeAt),
-            ]),
+            .map(({ job }): [string, string] => [job.id, job.title + ' · ' + wakeLabel(job)]),
         ],
         chosenDeleted?.id ?? '',
       );
@@ -2056,6 +2057,7 @@ function openEditor(content: HTMLElement, title: string): HTMLFormElement {
       ),
     ),
   );
+  returnFocusOnEditorClose(root, form);
   content.prepend(form);
   heading.focus({ preventScroll: true });
   form.scrollIntoView({ behavior: 'auto', block: 'start' });
@@ -2173,6 +2175,41 @@ function editJob(job: Job, content: HTMLElement, view: State): void {
   title.focus();
 }
 
+function recoveryPage(
+  job: Job,
+  index: number,
+  view: State,
+  title: string,
+  session?: string,
+): HTMLElement {
+  const member = job.members[index];
+  if (!canOpenRecoveryMember(job, index) || !eligibleUrl(member.url)) return node('span', title);
+  const open = node('button', title, 'recovery-page quiet');
+  open.type = 'button';
+  open.title =
+    job.kind === 'window' &&
+    session &&
+    job.occurrence?.session === session &&
+    job.occurrence.windowId !== undefined
+      ? 'Open this page in the restored window'
+      : 'Open this saved page in a new tab';
+  const openPage = (event: MouseEvent) => {
+    if (event.type === 'auxclick' && event.button !== 1) return;
+    event.preventDefault();
+    void run(async () => {
+      await viewCommands(view).send({
+        type: 'open-recovery-page',
+        id: job.id,
+        memberId: member.id,
+        active: event.button !== 1 && !event.ctrlKey && !event.metaKey,
+      });
+    }, open);
+  };
+  open.addEventListener('click', openPage);
+  open.addEventListener('auxclick', openPage);
+  return open;
+}
+
 function recoveryMemberList(job: Job, view: State, session?: string): HTMLElement {
   const list = node('ol', '', 'members recovery-members');
   const firstUnclosed = job.capture?.sources.findIndex((source) => !source.closed);
@@ -2198,33 +2235,7 @@ function recoveryMemberList(job: Job, view: State, session?: string): HTMLElemen
         ? openingLabels[progress.phase]
         : 'Status unknown';
     const row = node('li');
-    let address: HTMLElement = node('span', member.url);
-    if ((source?.closed || (progress && progress.phase !== 'done')) && eligibleUrl(member.url)) {
-      const open = node('button', member.url, 'recovery-page quiet');
-      open.type = 'button';
-      open.title =
-        job.kind === 'window' &&
-        session &&
-        job.occurrence?.session === session &&
-        job.occurrence.windowId !== undefined
-          ? 'Open this page in the restored window'
-          : 'Open this saved page in a new tab';
-      const openPage = (event: MouseEvent) => {
-        if (event.type === 'auxclick' && event.button !== 1) return;
-        event.preventDefault();
-        void run(async () => {
-          await viewCommands(view).send({
-            type: 'open-recovery-page',
-            id: job.id,
-            memberId: member.id,
-            active: event.button !== 1 && !event.ctrlKey && !event.metaKey,
-          });
-        }, open);
-      };
-      open.addEventListener('click', openPage);
-      open.addEventListener('auxclick', openPage);
-      address = open;
-    }
+    const address = recoveryPage(job, i, view, member.url, session);
     row.append(node('b', member.title || member.url), node('strong', outcome), address);
     list.append(row);
   }
@@ -2445,6 +2456,7 @@ function renderHistoryResults(content: HTMLElement, results: HTMLElement, view: 
   const offset = historyPage * pageSize;
   for (const entry of view.history.slice(offset, offset + pageSize)) {
     const row = node('article', '', 'job');
+    row.dataset.historyId = entry.id;
     row.append(
       node('span', entry.action === 'woke' ? '✓' : '−', 'muted'),
       group(
@@ -3196,7 +3208,7 @@ function renderSettings(content: HTMLElement): void {
       ['today', 'Due today'],
       ['hidden', 'Hidden'],
     ],
-    s.badge ?? 'total',
+    s.badge,
   );
   const theme = select(
     [

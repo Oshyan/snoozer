@@ -1,6 +1,6 @@
 import { MAX_JOBS } from './model';
 import { eligibleUrl, popupPresets, shortcutIconNames, restoreMemberToken } from './model';
-import type { Job, State, Settings, LastSchedule } from './model';
+import type { Job, StoredState, StoredSettings, LastSchedule } from './model';
 import {
   validateCustomSchedule,
   validateRecurrence,
@@ -40,7 +40,7 @@ function uniqueIds(items: unknown[], name: string): void {
   const ids = items.map((x) => (record(x) ? x.id : undefined));
   if (new Set(ids).size !== ids.length) fail(`Duplicate ${name} IDs.`);
 }
-export function validateSettings(v: unknown): asserts v is Settings {
+export function validateSettings(v: unknown): asserts v is StoredSettings {
   if (!record(v)) fail('Invalid settings.');
   validateTime(v.morning);
   validateTime(v.evening);
@@ -91,7 +91,8 @@ export function validateSettings(v: unknown): asserts v is Settings {
     (v.nextWeekDay !== undefined && !integer(v.nextWeekDay, 0, 6)) ||
     (v.nextWeekSameDay !== undefined && !bool(v.nextWeekSameDay)) ||
     (v.nextMonthSameDay !== undefined && !bool(v.nextMonthSameDay)) ||
-    (v.badge !== undefined && !['hidden', 'today', 'total'].includes(String(v.badge)))
+    (v.badge !== undefined &&
+      (typeof v.badge !== 'string' || !['hidden', 'today', 'total'].includes(v.badge)))
   )
     fail('Invalid preset or badge settings.');
   if (
@@ -340,7 +341,7 @@ export function validateLastSchedule(v: unknown): asserts v is LastSchedule {
   )
     fail('Invalid last snooze schedule.');
 }
-export function validateState(v: unknown): asserts v is State {
+export function validateState(v: unknown): asserts v is StoredState {
   if (
     !record(v) ||
     v.schema !== 1 ||

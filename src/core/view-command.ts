@@ -2,11 +2,14 @@ import type { Command, Job, ReviewedView, State } from './model';
 
 // Missing generation denotes the original dataset, including stores created before this field.
 // null is reserved for a recovery screen that could not load a readable primary at all.
-export function datasetGeneration(state?: State): string | null {
+export function datasetGeneration(state?: Pick<State, 'generation'>): string | null {
   return state ? (state.generation ?? '') : null;
 }
 
-export function snapshotToken(entry: { at: number; state: State }): string {
+export function snapshotToken(entry: {
+  at: number;
+  state: Pick<State, 'generation' | 'revision'>;
+}): string {
   return JSON.stringify([entry.at, entry.state.revision, datasetGeneration(entry.state)]);
 }
 

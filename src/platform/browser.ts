@@ -179,24 +179,20 @@ export class ChromeBrowser implements Browser {
         return { windowId: target.id, tabId: await this.createTab(target.id, url) };
     }
     const created = await this.observeCreation(url, undefined, () =>
-      openPageWindow({
-        url,
-        type: 'normal',
-        focused: false,
-        ...(bounds
-          ? {
-              width: Math.max(300, bounds.width),
-              height: Math.max(200, bounds.height),
-              left: bounds.left,
-              top: bounds.top,
-            }
-          : {}),
-      }),
+      openPageWindow({ url, type: 'normal', focused: false }),
     );
     if (created?.id === undefined || created.tabs?.[0]?.id === undefined)
       throw new Error('The destination window is unavailable.');
-    // Chrome rejects a maximized initial state with an unfocused window on some platforms.
-    // Once Chrome acknowledges creation, layout is best effort and must never retry creation.
+    // Placement is optional. The user's available displays may have changed since capture.
+    if (bounds)
+      await chrome.windows
+        .update(created.id, {
+          width: Math.max(300, bounds.width),
+          height: Math.max(200, bounds.height),
+          left: bounds.left,
+          top: bounds.top,
+        })
+        .catch(() => {});
     if (bounds?.state === 'maximized')
       await chrome.windows.update(created.id, { state: 'maximized' }).catch(() => {});
     return { windowId: created.id, tabId: created.tabs[0].id };

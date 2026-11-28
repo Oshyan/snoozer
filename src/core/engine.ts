@@ -1,6 +1,8 @@
 import {
   MAX_JOBS,
   canManageSchedule,
+  canOpenRecoveryMember,
+  discardExpiredTrash,
   needsRecovery,
   eligibleUrl,
   matchesDestination,
@@ -90,18 +92,39 @@ export class Engine {
     const closes: Promise<void>[] = [];
     try {
       const result = await this.write(() => this.execute(command, received, closes));
-      if (!closes.length || !result.ok) return result;
-      // A window can start its next close as the preceding one settles.
-      // Only this caller waits. The writer is free between acknowledgements.
-      for (const close of closes) await close;
-      return await this.write(async () => {
-        const current = await this.store.load();
-        if (datasetGeneration(current) !== datasetGeneration(result.state))
-          throw new StaleViewError(
-            'The saved data was replaced while Chrome was closing tabs. Review the current schedules before trying again.',
-          );
-        return this.afterCommit(current, result.data);
-      });
+      if (!result.ok) return result;
+      let response = result;
+      if (closes.length) {
+        // New closes may be appended as each acknowledgement settles.
+        for (const close of closes) await close;
+        response = await this.write(async () => {
+          const current = await this.store.load();
+          if (datasetGeneration(current) !== datasetGeneration(result.state))
+            throw new StaleViewError(
+              'The saved data was replaced while Chrome was closing tabs. Review the current schedules before trying again.',
+            );
+          return this.afterCommit(current, result.data);
+        });
+      }
+      // Capture receipts carry the same partial outcome on initial delivery and replay.
+      if (
+        (command.type === 'capture' || command.type === 'repeat-last') &&
+        response.data &&
+        typeof response.data === 'object' &&
+        'excluded' in response.data
+      ) {
+        const count = response.data.excluded;
+        if (typeof count === 'number' && count > 0)
+          response.warning = [
+            response.warning,
+            count === 1
+              ? '1 ineligible tab was left open.'
+              : count + ' ineligible tabs were left open.',
+          ]
+            .filter(Boolean)
+            .join(' ');
+      }
+      return response;
     } catch (e) {
       return {
         ok: false,
@@ -278,6 +301,7 @@ export class Engine {
         };
       throw e;
     }
+    const trashExpired = discardExpiredTrash(s, this.now());
     if (c.type === 'wake') {
       if (await this.reviewWake(s, c, receivedAtCompletion)) return { ok: true, state: s };
     } else assertReviewedView(s, c);
@@ -497,7 +521,7 @@ export class Engine {
         break;
       }
       case 'reconcile': {
-        let changed = this.refreshDeadlines(s) || upgradeDeadlines;
+        let changed = this.refreshDeadlines(s) || upgradeDeadlines || trashExpired;
         if (c.browserStarted) {
           const session = await this.browser.session();
           if (s.browserStartup !== session) {
@@ -577,7 +601,7 @@ export class Engine {
         const present = new Set(s.jobs.map((j) => j.id));
         const recovered = new Set<State['trash'][number]>();
         for (const entry of s.trash) {
-          if (!requested.has(entry.job.id) || entry.expiresAt <= this.now()) continue;
+          if (!requested.has(entry.job.id)) continue;
           if (present.has(entry.job.id)) throw new Error('This job already exists.');
           present.add(entry.job.id);
           const restored = structuredClone(entry.job);
@@ -719,11 +743,7 @@ export class Engine {
         const job = s.jobs.find((item) => item.id === c.id);
         const occurrence = job?.occurrence;
         const index = job?.members.findIndex((member) => member.id === c.memberId) ?? -1;
-        const progress = occurrence?.progress[index];
-        const canOpen = job?.capture
-          ? job.capture.sources[index]?.closed
-          : progress && progress.phase !== 'done';
-        if (!c.reviewed || job?.status !== 'recovery' || !canOpen)
+        if (!c.reviewed || !job || !canOpenRecoveryMember(job, index))
           throw new StaleViewError('This page no longer needs recovery. Review the current tabs.');
         const member = job.members[index];
         const destination =
@@ -806,7 +826,7 @@ export class Engine {
     if (closes.length && !this.notices.length) return { ok: true, state: s, data };
     return this.afterCommit(s, data);
   }
-  private async afterCommit(s: State, data?: unknown): Promise<Response> {
+  private async afterCommit(s: State, data?: unknown): Promise<Extract<Response, { ok: true }>> {
     // The journal is authoritative. The watchdog and next activation retry alarm maintenance.
     const warnings: string[] = [];
     try {
@@ -910,7 +930,6 @@ export class Engine {
   }
   private prune(s: State) {
     s.history = s.history.slice(0, s.settings.historyLimit);
-    s.trash = s.trash.filter((t) => t.expiresAt > this.now());
     const keys = Object.keys(s.requests);
     if (keys.length <= 1000) return;
     // Keep receipts for a recent bulk wake together. A partial receipt set could

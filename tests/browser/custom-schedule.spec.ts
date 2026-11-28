@@ -575,3 +575,35 @@ test('editing the next wake of an existing interval keeps its cadence and earlie
   expect(saved.wakeAt).toBe(Date.parse('2035-06-13T09:00Z'));
   expect(saved.recurrence).toEqual(recurrence);
 });
+
+test('calendar selection stays on the chosen weekly start while preview and save use the matching day', async ({
+  app,
+}) => {
+  await app.command({ type: 'settings', patch: { timezone: 'UTC' } });
+  const popup = await app.context.newPage();
+  const source = await app.context.newPage();
+  await source.goto('https://example.com/weekly');
+  await source.bringToFront();
+  await popup.goto('chrome-extension://' + app.id + '/popup.html');
+  await popup.getByText('Custom date or recurring snooze', { exact: true }).click();
+  await popup.getByLabel('Wake date', { exact: true }).fill('2035-06-18');
+  await popup.getByLabel('Repeat this snooze').check();
+  await popup.getByLabel('Pattern').selectOption('weekly');
+  const week = popup.getByRole('group', { name: 'On these days' });
+  await week.getByLabel('Tue').check();
+  await week.getByLabel('Mon').uncheck();
+  const cal = popup.getByRole('region', { name: 'Choose a wake date' });
+  await expect(popup.getByLabel('Start on or after')).toHaveValue('2035-06-18');
+  await expect(popup.locator('#schedule-preview')).toContainText('Jun 19');
+  await expect(cal.locator('[aria-pressed=true]')).toHaveAttribute('data-date', '2035-06-18');
+  await cal.locator('[data-date="2035-06-25"]').click();
+  await expect(popup.getByLabel('Start on or after')).toHaveValue('2035-06-25');
+  await expect(cal.locator('[aria-pressed=true]')).toHaveAttribute('data-date', '2035-06-25');
+  await expect(cal.locator('[data-date="2035-06-25"]')).toBeFocused();
+  await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
+  await expect
+    .poll(async () => (await app.state()).jobs[0]?.recurrence?.startDate)
+    .toBe('2035-06-25');
+  const [job] = (await app.state()).jobs;
+  expect(new Date(job.wakeAt).toISOString().slice(0, 10)).toBe('2035-06-26');
+});

@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { expect, syntheticJob, test } from './harness';
 import { archiveParts } from '../../src/core/archive-stream';
 import { emptyState } from '../../src/core/model';
@@ -15,6 +16,11 @@ test('a streamed complete backup restores atomically through the dashboard file 
     }),
   ];
   archive.settings.morning = '10:15';
+  Reflect.deleteProperty(archive.settings, 'badge');
+  archive.trash = [
+    { job: syntheticJob(31), expiresAt: Date.now() - 1 },
+    { job: syntheticJob(32), expiresAt: Date.now() + 86400000 },
+  ];
   archive.quarantine = [
     { source: 'Example', reason: 'Preserved evidence', raw: 'Example 💤'.repeat(9000) },
   ];
@@ -51,4 +57,16 @@ test('a streamed complete backup restores atomically through the dashboard file 
   expect(
     (await app.state()).jobs.map(({ id, status, bounds }) => ({ id, status, bounds })),
   ).toEqual(archive.jobs.map(({ id, bounds }) => ({ id, status: 'paused', bounds })));
+  const path = await app.saveBackupFile('Export everything', 'Backup file saved');
+  const exported = JSON.parse(await readFile(path, 'utf8'));
+  expect(exported.state.trash.map((entry: { job: { id: string } }) => entry.job.id)).toEqual([
+    archive.trash[1].job.id,
+  ]);
+  await app.page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await expect(app.page.getByLabel('Toolbar badge')).toHaveValue('total');
+  const actualBadge = () => app.page.evaluate(() => chrome.action.getBadgeText({}));
+  await expect.poll(actualBadge).toBe('2');
+  await app.page.getByLabel('Toolbar badge').selectOption('hidden');
+  await app.page.getByRole('button', { name: 'Save settings' }).click();
+  await expect.poll(actualBadge).toBe('');
 });

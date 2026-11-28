@@ -103,6 +103,13 @@ export type Job = {
   pausedInSnoozz?: boolean;
   restoreJournals?: unknown[];
 };
+export function canOpenRecoveryMember(job: Job, index: number): boolean {
+  if (!needsRecovery(job) || index < 0 || !job.members[index]) return false;
+  if (job.capture) return Boolean(job.capture.sources[index]?.closed);
+  const progress = job.occurrence?.progress[index];
+  return Boolean(progress && progress.phase !== 'done');
+}
+
 // A queued wake has no Chrome effects. A fully delivered wake needs only its final journal write.
 export function recoverySessionMessage(job: Job, session: string | undefined): string | undefined {
   const capture = job.capture;
@@ -189,7 +196,7 @@ export type Settings = {
   nextWeekSameDay?: boolean;
   nextMonthSameDay?: boolean;
   somedayMaxDays?: number;
-  badge?: 'hidden' | 'today' | 'total';
+  badge: 'hidden' | 'today' | 'total';
 };
 export type LastSchedule = {
   preset?: string;
@@ -225,6 +232,21 @@ export type State = {
   // Keep the version understood by earlier archive readers while marking the expanded migration.
   deadlineBasisVersion?: 2;
 };
+export function discardExpiredTrash(state: State, now: number): boolean {
+  if (!state.trash.some((entry) => entry.expiresAt <= now)) return false;
+  state.trash = state.trash.filter((entry) => entry.expiresAt > now);
+  return true;
+}
+
+const defaultBadge = 'total';
+// Earlier archives and profiles can omit the badge preference. Resolve it when
+// saved data becomes active so every consumer sees the same setting.
+export type StoredSettings = Omit<Settings, 'badge'> & Partial<Pick<Settings, 'badge'>>;
+export type StoredState = Omit<State, 'settings'> & { settings: StoredSettings };
+export function activeState(saved: StoredState): State {
+  return { ...saved, settings: { ...saved.settings, badge: saved.settings.badge ?? defaultBadge } };
+}
+
 export const defaultSettings = (): Settings => ({
   popupShortcuts: [...defaultPopupShortcuts],
   customShortcuts: [],
@@ -247,7 +269,7 @@ export const defaultSettings = (): Settings => ({
   nextWeekSameDay: true,
   nextMonthSameDay: true,
   somedayMaxDays: 90,
-  badge: 'total',
+  badge: defaultBadge,
 });
 export const emptyState = (): State => ({
   schema: 1,

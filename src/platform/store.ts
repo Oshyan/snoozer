@@ -1,12 +1,18 @@
 import { datasetGeneration, snapshotToken, StaleViewError } from '../core/view-command';
-import { emptyState, type ReviewedView, type State } from '../core/model';
+import {
+  activeState,
+  emptyState,
+  type ReviewedView,
+  type State,
+  type StoredState,
+} from '../core/model';
 import { validateState } from '../core/validation';
 import { pauseRestoredState } from '../core/migration';
 export class DamagedStateError extends Error {}
 export interface Store {
   load(): Promise<State>;
   save(state: State, forceBackup?: boolean, reviewed?: ReviewedView): Promise<void>;
-  backups(): Promise<{ at: number; state: State }[]>;
+  backups(): Promise<Snapshot[]>;
   restore(index: number, token?: string, reviewed?: ReviewedView): Promise<State>;
   raw?(): Promise<unknown>;
 }
@@ -15,7 +21,7 @@ const request = <T>(r: IDBRequest<T>): Promise<T> =>
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
   });
-type Snapshot = { at: number; state: State };
+type Snapshot = { at: number; state: StoredState };
 // Retained records sort by commit order, including when the system clock moves backwards.
 // The last key field supplies the sampling time without loading any historical state.
 type RetainedKey = ['snapshot', number, number];
@@ -178,7 +184,7 @@ export class Database implements Store {
     if (raw === undefined) return emptyState();
     try {
       validateState(raw);
-      return raw;
+      return activeState(raw);
     } catch {
       await transaction(db, 'readwrite', async (records) => {
         await request(records.put({ at: Date.now(), raw }, 'corrupt-primary'));
@@ -200,7 +206,7 @@ export class Database implements Store {
         request(records.get('current')),
         request(records.getAllKeys()),
       ]);
-      let previous: State | undefined = raw;
+      let previous: StoredState | undefined = raw;
       if (raw !== undefined) {
         try {
           validateState(raw);

@@ -128,3 +128,66 @@ test('leaving an edit reads the newly committed section on the first visit', asy
   await expect(page.getByRole('heading', { name: 'Snooze history', exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: reading.title, exact: true })).toBeVisible();
 });
+
+test('the Undo picker distinguishes ordinary startup captures by their actual trigger', async ({
+  app,
+}) => {
+  await app.command({ type: 'settings', patch: { historyLimit: 0, timezone: 'UTC' } });
+  for (const [trigger, key] of [
+    ['startup', 'a'],
+    ['startup-recurring', 'b'],
+  ] as const) {
+    const p = await app.context.newPage();
+
+    const source = await app.context.newPage();
+    await source.goto('https://example.com/' + key);
+    await source.bringToFront();
+    await p.goto('chrome-extension://' + app.id + '/popup.html');
+    await p.getByText('Custom date or recurring snooze', { exact: true }).click();
+    await p.getByLabel('Wake trigger').selectOption(trigger);
+    await p.getByRole('button', { name: 'Snooze with this schedule' }).click();
+    await expect(p.getByRole('status')).toContainText('Saved for');
+    await p.close();
+  }
+  await expect(app.page.getByText('Next browser startup', { exact: true })).toBeVisible();
+  await expect(app.page.getByText('Every browser startup', { exact: true })).toBeVisible();
+  for (const job of (await app.state()).jobs) {
+    const row = app.page.locator('[data-job-id="' + job.id + '"]');
+    await row.getByRole('button', { name: 'Delete', exact: true }).click();
+    await expect(row).toHaveCount(0);
+  }
+  const picker = app.page.getByLabel('Recently deleted snooze');
+  await expect(picker.locator('option')).toHaveCount(3);
+  const options = await picker.locator('option').allTextContents();
+  expect(options).toHaveLength(3);
+  expect(options.find((text) => text.endsWith('Every browser startup'))).toBeTruthy();
+  await picker.selectOption({
+    label: options.find((text) => text.endsWith('Next browser startup'))!,
+  });
+  await app.page.getByRole('button', { name: 'Restore as paused', exact: true }).click();
+  await expect.poll(async () => (await app.state()).jobs).toHaveLength(1);
+  expect((await app.state()).jobs[0]).toMatchObject({
+    wakeOnStartup: true,
+    startupRecurring: false,
+    status: 'paused',
+  });
+});
+
+test('both editor exits return keyboard focus to the invoking action', async ({ app }) => {
+  const to = await app.captureWindow(['https://example.com/second']);
+  await app.page.reload();
+  const row = app.page.locator('[data-job-id="' + to.id + '"]');
+  const edit = row.getByRole('button', { name: 'Edit', exact: true });
+  for (const close of ['Cancel', 'Save changes']) {
+    await edit.focus();
+    await edit.press('Enter');
+    const form = app.page.locator('[data-job-editor]');
+    if (close === 'Save changes')
+      await form.getByRole('textbox', { name: 'Title', exact: true }).fill('Updated example');
+    await form.getByRole('button', { name: close, exact: true }).press('Enter');
+    await expect(form).toHaveCount(0);
+    await expect(edit).toBeFocused();
+    await app.page.keyboard.press('Tab');
+    await expect(row.getByRole('button', { name: 'Pause' })).toBeFocused();
+  }
+});

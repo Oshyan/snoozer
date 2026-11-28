@@ -24,7 +24,7 @@ const signal = async () => {
   let badge = '';
   if (r.ok && r.state) {
     const s = r.state,
-      mode = s.settings.badge ?? 'hidden';
+      mode = s.settings.badge;
     if (mode === 'total') badge = String(s.jobs.length || '');
     else if (mode === 'today') {
       const [today, tomorrow] = calendarDayBounds(Date.now(), s.settings.timezone);

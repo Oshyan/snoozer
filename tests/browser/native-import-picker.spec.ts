@@ -39,6 +39,11 @@ test('native Open filters by filename, previews external snoozes and validates c
     ]),
   );
   const backup = emptyState();
+  Reflect.deleteProperty(backup.settings, 'badge');
+  backup.trash = [
+    { job: syntheticJob(21), expiresAt: Date.now() - 1 },
+    { job: syntheticJob(22), expiresAt: Date.now() + 86400000 },
+  ];
   backup.jobs.push(syntheticJob(19, { title: 'Backup example' }));
   await writeFile(
     join(folder, 'complete.txt'),
@@ -121,4 +126,9 @@ test('native Open filters by filename, previews external snoozes and validates c
   expect((await app.state()).jobs.map((j) => [j.title, j.status])).toEqual([
     ['Backup example', 'paused'],
   ]);
+  const restored = await app.state();
+  expect(restored.trash.map((entry) => entry.job.id)).toEqual([backup.trash[1].job.id]);
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await expect(page.getByLabel('Toolbar badge')).toHaveValue('total');
+  await expect.poll(() => page.evaluate(() => chrome.action.getBadgeText({}))).toBe('1');
 });

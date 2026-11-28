@@ -205,7 +205,9 @@ describe('explicit full native backup restore', () => {
     state.imports = ['source-batch'];
     state.requests = { 'past-capture': [job.id] };
     state.history = [{ id: 'history', at: 10, action: 'woke', job: structuredClone(job) }];
-    state.trash = [{ job: { ...structuredClone(job), id: 'trash' }, expiresAt: 100 }];
+    state.trash = [
+      { job: { ...structuredClone(job), id: 'trash' }, expiresAt: Date.now() + 60_000 },
+    ];
     state.quarantine = [{ source: 'old', raw: { extra: 'retained' }, reason: 'review' }];
     const restored = parseNativeRestore(
       JSON.stringify({

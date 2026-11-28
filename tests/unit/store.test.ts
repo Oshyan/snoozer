@@ -49,6 +49,19 @@ beforeEach(() => {
   globalThis.indexedDB = new IDBFactory();
 });
 describe('IndexedDB persistence and explicit recovery', () => {
+  it('resolves a missing badge once when stored settings become active', async () => {
+    const db = new Database();
+    const legacy = emptyState();
+    Reflect.deleteProperty(legacy.settings, 'badge');
+    await db.load();
+    await rawWrite('current', legacy);
+    const loaded = await db.load();
+    expect(loaded.settings.badge).toBe(emptyState().settings.badge);
+    loaded.settings.badge = 'hidden';
+    await db.save(loaded);
+    expect((await db.load()).settings.badge).toBe('hidden');
+    expect((await db.restore(0)).settings.badge).toBe('total');
+  });
   it('commits complete snapshots and returns detached records', async () => {
     const db = new Database(),
       state = emptyState();

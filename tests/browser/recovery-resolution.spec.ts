@@ -166,3 +166,55 @@ for (const resolution of ['resume', 'retry', 'complete', 'delete', 'replace'] as
     },
   );
 }
+
+test('Recovery rows and open reviews share member eligibility and the restored window', async ({
+  app,
+}) => {
+  const web = 'https://example.com/present';
+  const p = join(app.profile, 'fixture.html');
+  await writeFile(p, '<!doctype html><title>Test local file</title>');
+  const local = pathToFileURL(p).href;
+  const job = await app.captureWindow([web, local]);
+  await (
+    await app.worker()
+  ).evaluate(() => {
+    let reads = 0;
+    const original = chrome.extension.isAllowedFileSchemeAccess.bind(chrome.extension);
+    chrome.extension.isAllowedFileSchemeAccess = (async () => {
+      if (++reads === 2) return false;
+      return original();
+    }) as typeof original;
+  });
+  await app.page
+    .locator('[data-job-id="' + job.id + '"]')
+    .getByRole('button', { name: 'Wake now' })
+    .click();
+  await expect(app.page.getByRole('button', { name: 'Recovery (1)' })).toBeVisible();
+  const state = await app.state();
+  const o = state.jobs[0].occurrence!;
+  expect(o.progress.map((p) => p.phase)).toEqual(['done', 'navigating']);
+  const control = {
+    type: 'open-recovery-page' as const,
+    id: job.id,
+    memberId: job.members[0].id,
+    active: true,
+  };
+  expect(await app.raw({ ...control, reviewed: reviewedView(state, control) })).toMatchObject({
+    ok: false,
+  });
+  await app.page.getByRole('button', { name: 'Recovery (1)', exact: true }).click();
+  await app.page.locator('.job .member-details summary').click();
+  const details = app.page.locator('.job .member-details');
+  await expect(details.getByText(web, { exact: true })).toBeVisible();
+  await expect(details.locator('a')).toHaveCount(0);
+  await expect(details.getByRole('button', { name: web })).toHaveCount(0);
+  await details.getByRole('button', { name: local }).click();
+  await expect
+    .poll(async () => (await app.tabs()).filter((t) => t.url === local).map((t) => t.windowId))
+    .toEqual([o.windowId]);
+  expect((await app.tabs()).filter((t) => t.url === web)).toHaveLength(1);
+  await app.page.getByRole('button', { name: 'Review recovery' }).click();
+  await expect(
+    app.page.locator('.recovery-members').getByRole('button', { name: web }),
+  ).toHaveCount(0);
+});

@@ -486,3 +486,71 @@ for (const scope of ['selected', 'window'] as const) {
     },
   );
 }
+
+test('mixed window feedback and all-ineligible control through normal chooser or quick shortcut', async ({
+  app,
+}) => {
+  const worker = await app.worker();
+  const notifications = () =>
+    worker.evaluate(
+      () => (globalThis as typeof globalThis & { exampleNotices: string[] }).exampleNotices,
+    );
+  await worker.evaluate(() => {
+    const original = chrome.notifications.create.bind(chrome.notifications);
+    const notices: string[] = [];
+    Object.assign(globalThis, { exampleNotices: notices });
+    chrome.notifications.create = ((...args: Parameters<typeof original>) => {
+      const options = args.at(-1) as chrome.notifications.NotificationOptions;
+      if (options.message) notices.push(options.message);
+      return original(...args);
+    }) as typeof original;
+  });
+  await app.command({ type: 'settings', patch: { notifications: true } });
+  for (const flow of ['quick', 'menu', 'chooser', 'unsupported']) {
+    const url = 'https://example.com/' + flow;
+    const win = await app.createWindow(
+      flow === 'unsupported' ? ['about:blank'] : [url, 'about:blank'],
+    );
+    const tabs = (await app.tabs()).filter((t) => t.windowId === win.id);
+    const target = tabs[0];
+    if (flow === 'chooser') {
+      const view = await chooser(app, target);
+      await view.getByRole('combobox', { name: 'Tabs to snooze' }).selectOption('window');
+      await view.locator('[data-preset="tomorrow"]').click();
+      await expect(view.getByRole('status')).toContainText('1 ineligible tab was left open');
+    } else
+      await worker.evaluate(
+        ({ tab, menu }) => {
+          const listeners = globalThis as typeof globalThis & Listeners;
+          if (menu) listeners.invokeMenu({ menuItemId: 'tomorrow-window' }, tab);
+          else listeners.invokeShortcut('snooze-window-tomorrow', tab);
+        },
+        { tab: target, menu: flow === 'menu' },
+      );
+    if (flow === 'unsupported') {
+      await expect
+        .poll(notifications)
+        .toContain('No eligible pages. Internal, private, and unsupported pages remain open.');
+    } else {
+      await expect
+        .poll(async () =>
+          (await app.state()).jobs.some(
+            (j) => j.status === 'scheduled' && j.members[0].url === url,
+          ),
+        )
+        .toBe(true);
+      expect((await app.tabs()).filter((t) => t.windowId === win.id).map((t) => t.url)).toEqual([
+        'about:blank',
+      ]);
+      if (flow !== 'chooser')
+        await expect
+          .poll(
+            async () =>
+              (await notifications()).filter(
+                (message) => message === '1 ineligible tab was left open.',
+              ).length,
+          )
+          .toBe(flow === 'quick' ? 1 : 2);
+    }
+  }
+});

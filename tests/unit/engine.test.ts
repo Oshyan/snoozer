@@ -1662,3 +1662,39 @@ it('uses the series minute when an hourly nominal date would extend a cutoff', a
     else process.env.TZ = previousZone;
   }
 });
+
+it('expires deleted entries for reads, ordinary writes and idle reconciliation', async () => {
+  for (const persist of ['settings', 'reconcile'] as const) {
+    const { store, browser } = setup();
+    let clock = now;
+    const engine = new Engine(store, browser, () => clock);
+    await engine.dispatch({ type: 'settings', patch: { historyLimit: 0 } });
+    await engine.dispatch({
+      type: 'schedule-link',
+      url: 'https://example.com/expired',
+      wakeAt: clock + 3600000,
+      requestId: 'example-expiry',
+    });
+    const id = store.state.jobs[0].id;
+    await engine.dispatch({ type: 'delete', ids: [id] });
+    clock = store.state.trash[0].expiresAt - 1;
+    expect(await engine.dispatch({ type: 'export' })).toMatchObject({
+      ok: true,
+      data: { state: { trash: [{ job: { id } }] } },
+    });
+    clock++;
+    expect(await engine.dispatch({ type: 'export' })).toMatchObject({
+      ok: true,
+      data: { state: { trash: [] } },
+    });
+    expect(
+      await engine.dispatch(
+        persist === 'settings'
+          ? { type: 'settings', patch: { theme: 'light' } }
+          : { type: 'reconcile' },
+      ),
+    ).toMatchObject({ ok: true });
+    expect(store.state.trash).toEqual([]);
+    expect(await engine.dispatch({ type: 'undo', ids: [id] })).toMatchObject({ ok: false });
+  }
+});

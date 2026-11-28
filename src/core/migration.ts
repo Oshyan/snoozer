@@ -1,4 +1,5 @@
 import type {
+  StoredState,
   ImportPreview,
   ImportPlan,
   ImportConflict,
@@ -8,6 +9,8 @@ import type {
   State,
 } from './model';
 import {
+  activeState,
+  discardExpiredTrash,
   ARCHIVE_LIMIT_MESSAGE,
   IMPORT_FILE_LIMIT,
   eligibleUrl,
@@ -225,7 +228,7 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
       // A partial export still gets the usual individual-record review below.
       try {
         validateState(root.state);
-        inferred = inferredDeadlineBases(root.state);
+        inferred = inferredDeadlineBases(activeState(root.state));
       } catch {}
     }
     // Preserve everything outside active jobs even when it is not applied to
@@ -474,7 +477,8 @@ export function prepareNativeState(state: unknown): State {
 }
 
 // The caller owns this detached state from JSON or an IndexedDB read.
-export function pauseRestoredState(next: State): State {
+export function pauseRestoredState(saved: StoredState): State {
+  const next = activeState(saved);
   // An archive or snapshot may contain the same IDs and revisions as the current installation.
   next.generation = crypto.randomUUID();
 
@@ -509,6 +513,7 @@ export function pauseRestoredState(next: State): State {
     delete job.error;
   };
   next.jobs.forEach(pause);
+  discardExpiredTrash(next, Date.now());
   next.trash.forEach((entry) => pause(entry.job));
   next.requests = {};
   delete next.captureExclusions;
