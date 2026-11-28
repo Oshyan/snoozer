@@ -851,3 +851,77 @@ it('observes an already-delivered navigating sibling after a different member lo
   expect(browser.items.get(first.tabId!)?.url).toBe('https://example.com/user-changed');
   expect(store.state.jobs[0].occurrence!.progress[1].phase).toBe('done');
 });
+
+it.each([false, true])(
+  'records manual Recovery delivery across a worker restart (lost acknowledgement: %s)',
+  async (interrupted) => {
+    const { store, browser, engine } = setup(
+      job({
+        status: 'recovery',
+        occurrence: {
+          id: 'once',
+          scheduledAt: now,
+          consume: true,
+          session: 'first',
+          phase: 'queued',
+          anchor: 'chrome-extension://example/marker.html#once%3Aanchor',
+          progress: [
+            {
+              memberId: 'member',
+              phase: 'pending',
+              marker: 'chrome-extension://example/marker.html#once%3Amember',
+            },
+          ],
+        },
+      }),
+    );
+    let manuallyOpened = 0;
+    browser.openReviewedPage = async () => {
+      manuallyOpened++;
+      return undefined;
+    };
+    const save = store.save.bind(store);
+    store.save = async (state) => {
+      if (interrupted && state.jobs[0]?.occurrence?.progress[0].phase === 'manual-opened')
+        throw new Error('Stopped before recording acknowledgement');
+      await save(state);
+    };
+    const open: Command = {
+      type: 'open-recovery-page',
+      id: 'job',
+      memberId: 'member',
+      active: true,
+    };
+    const opened = await engine.dispatch({
+      ...open,
+      reviewed: reviewedView(await store.load(), open),
+    });
+    expect(opened.ok, JSON.stringify(opened)).toBe(!interrupted);
+    store.save = save;
+    const restarted = new Engine(store, browser, () => now);
+    expect(
+      (await restarted.dispatch({ ...open, reviewed: reviewedView(await store.load(), open) })).ok,
+    ).toBe(false);
+    const finish: Command = { type: 'recover', id: 'job', action: 'resume' };
+    await restarted.dispatch({ ...finish, reviewed: reviewedView(await store.load(), finish) });
+    if (interrupted) {
+      expect(store.state.jobs[0]).toMatchObject({
+        status: 'recovery',
+        error: expect.stringContaining('Check your open tabs'),
+      });
+      const complete: Command = { ...finish, action: 'complete' };
+      expect(
+        (
+          await restarted.dispatch({
+            ...complete,
+            reviewed: reviewedView(await store.load(), complete),
+          })
+        ).ok,
+      ).toBe(true);
+    }
+    expect(store.state.jobs).toHaveLength(0);
+    expect(store.state.history.map((h) => h.id)).toEqual(['once']);
+    expect(manuallyOpened).toBe(1);
+    expect(browser.counter).toBe(0);
+  },
+);

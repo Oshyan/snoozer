@@ -1,48 +1,73 @@
-// Rows may be replaced while their editor is open. Remember the action and
-// record identity, with the nearest row as a fallback if the record goes away.
+const controlSelector = 'a[href], button, input, select, textarea, summary';
+const rowSelector = '[data-job-id], [data-history-id], [data-group-key]';
+
+function available(control: HTMLElement) {
+  return !control.matches(':disabled') && control.checkVisibility({ visibilityProperty: true });
+}
+
+export function focusFirstControl(area?: Element | null) {
+  if (!area) return;
+  const controls = area.matches(controlSelector)
+    ? [area as HTMLElement]
+    : Array.from(area.querySelectorAll<HTMLElement>(controlSelector));
+  controls.find(available)?.focus();
+}
+
+function rowKey(row: HTMLElement) {
+  return row.dataset.jobId ?? row.dataset.historyId ?? row.dataset.groupKey;
+}
+
+function controlKey(el: HTMLElement) {
+  if (el.dataset.focusKey) return el.dataset.focusKey;
+  if (el instanceof HTMLAnchorElement) return el.href;
+  if (el instanceof HTMLInputElement) return el.type;
+  if (el.tagName === 'SUMMARY') return 'summary';
+  return el.textContent;
+}
+
+// Capture a logical position while the old DOM still exists. Use semantic control
+// identity first, then the nearest visible row when the action removed its subject.
 function listFocusTarget(root: HTMLElement) {
   const active = document.activeElement;
-  if (
-    !(active instanceof HTMLElement) ||
-    !active.matches(
-      '.job-actions button, .job > input, .job[data-history-id] > button, .selection-toolbar button, .selection-toolbar input',
-    )
-  )
-    return;
-  const rows = () =>
-    Array.from(root.querySelectorAll<HTMLElement>('.job[data-job-id], .job[data-history-id]'));
-  const row = active.closest<HTMLElement>('.job');
+  if (!(active instanceof HTMLElement) || !active.matches(controlSelector)) return;
+  const row = active.closest<HTMLElement>(rowSelector);
+  const region = [
+    '.selection-toolbar',
+    '.header',
+    'nav',
+    '.history-pages',
+    '.trash-actions',
+    '.settings-grid',
+  ].find((selector) => active.closest(selector));
+  if (!row && !region) return;
+  const rows = () => Array.from(root.querySelectorAll<HTMLElement>(rowSelector)).filter(available);
   const index = row ? rows().indexOf(row) : -1;
-  const key = (el: HTMLElement) => el.dataset.focusKey ?? el.textContent;
-  const action = active instanceof HTMLButtonElement ? key(active) : undefined;
   const section = location.hash;
+  const key = controlKey(active);
+  const peers = (scope: Element) =>
+    Array.from(scope.querySelectorAll<HTMLElement>(controlSelector)).filter(
+      (el) =>
+        el.tagName === active.tagName &&
+        controlKey(el) === key &&
+        (!row || el.closest(rowSelector) === scope) &&
+        available(el),
+    );
+  const ordinal = peers(row ?? active.closest(region!)!).indexOf(active);
   return () => {
-    if (document.activeElement !== document.body) return;
-    if (active.isConnected) return active.focus();
+    if (document.activeElement !== document.body || location.hash !== section) return;
+    if (active.isConnected && available(active)) return active.focus();
     const current = rows();
-    const sameRow =
-      row &&
-      current.find(
-        (item) =>
-          item.dataset.jobId === row.dataset.jobId &&
-          item.dataset.historyId === row.dataset.historyId,
-      );
-    const scope = row ? sameRow : root.querySelector('.bulk-actions:not(.inactive)');
-    const sameAction =
-      action && scope
-        ? Array.from(scope.querySelectorAll('button')).find((b) => key(b) === action)
-        : undefined;
-    // A deliberate change of section already has its own navigation destination.
-    const navigation = root.querySelector<HTMLElement>('[aria-current="page"]');
-    if (section !== location.hash) return;
-    const nearest = sameRow || current[Math.min(index, current.length - 1)];
-    const target =
-      sameAction ??
-      nearest?.querySelector<HTMLElement>('input, button') ??
+    const same = row && current.find((item) => rowKey(item) === rowKey(row));
+    const scope = same ?? (region ? root.querySelector(region) : undefined);
+    const match = scope && peers(scope)[Math.max(ordinal, 0)];
+    if (match) return match.focus();
+    const nearest = same ?? (row && current[Math.min(index, current.length - 1)]);
+    if (nearest) return focusFirstControl(nearest);
+    const fallback =
       root.querySelector<HTMLElement>('.selection-toolbar input:enabled') ??
       root.querySelector<HTMLElement>('input[type=search]') ??
-      navigation;
-    target?.focus();
+      root.querySelector<HTMLElement>('[aria-current="page"]');
+    fallback?.focus();
   };
 }
 

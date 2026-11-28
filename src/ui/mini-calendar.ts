@@ -37,7 +37,11 @@ export function miniCalendar(today: Day, pick: (date: Day) => void) {
     b.ariaLabel = label;
     b.title = label + (offset < 0 ? ' (Page Up in calendar)' : ' (Page Down in calendar)');
     b.textContent = glyph;
-    b.onclick = () => browse(offset);
+    b.onclick = () => {
+      const hadFocus = document.activeElement === b;
+      browse(offset);
+      if (hadFocus && b.disabled) focusDay();
+    };
     return b;
   }
   const previous = arrow('Previous month', '‹', -1);
@@ -112,6 +116,8 @@ export function miniCalendar(today: Day, pick: (date: Day) => void) {
       next = day.add({ months: event.key === 'PageUp' ? -1 : 1 });
     else return;
     event.preventDefault();
+    preview = undefined;
+    previewToday = undefined;
     cursor = Temporal.PlainDate.compare(next, today) < 0 ? today : next;
     draw();
     focusDay();

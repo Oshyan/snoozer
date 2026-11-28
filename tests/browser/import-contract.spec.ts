@@ -425,3 +425,51 @@ test('both file pickers advertise JSON and TXT; malformed files invalidate the p
   await expect(commit).toHaveCount(0);
   expect((await app.state()).jobs).toHaveLength(0);
 });
+
+test('native additive preview, activation and local snapshot preserve the reviewed distinction', async ({
+  app,
+}) => {
+  const backup = emptyState();
+  const page = app.page;
+  for (const [index, status] of (['scheduled', 'paused'] as const).entries())
+    backup.jobs.push(syntheticJob(index, { wakeAt: Date.now() + 30 * 86400000, status }));
+  const data = page.getByRole('button', { name: 'Import & backups', exact: true });
+  const scheduled = page.getByRole('button', { name: 'Scheduled', exact: true });
+  await data.click();
+  await page
+    .getByLabel('Export contents')
+    .fill(JSON.stringify({ format: 'snoozer', version: 1, state: backup }));
+  await page.getByRole('button', { name: 'Preview import' }).click();
+  const preview = page.locator('.import-schedule-preview');
+  await expect(preview).toContainText('Example 0 · In backup: scheduled');
+  await expect(preview).toContainText('Example 1 · In backup: paused');
+  await page.getByRole('button', { name: 'Import paused' }).click();
+  await scheduled.click();
+  const filter = page.getByLabel('Filter snoozes');
+  await filter.selectOption('backup-scheduled');
+  await expect(page.locator('article.job')).toHaveCount(1);
+  await page.getByRole('button', { name: 'Activate', exact: true }).click();
+  await expect(page.locator('article.job')).toHaveCount(0);
+  await filter.selectOption('all');
+  await expect(page.locator('article.job')).toHaveCount(2);
+  await app.command({ type: 'settings', patch: { sound: true } });
+  await data.click();
+  await page.getByRole('button', { name: 'Show local backups' }).click();
+  await page
+    .locator('.backup-row')
+    .filter({ hasText: '2 jobs' })
+    .first()
+    .getByRole('button', { name: 'Review restore' })
+    .click();
+  await page.getByLabel('I exported my current state and want to restore this snapshot.').check();
+  await page.getByRole('button', { name: 'Restore paused', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('Snapshot restored');
+  await scheduled.click();
+  await expect(page.locator('article.job').filter({ hasText: 'Example 0' })).toContainText(
+    'In backup: scheduled',
+  );
+  await expect(page.locator('article.job').filter({ hasText: 'Example 1' })).toContainText(
+    'In backup: paused',
+  );
+  expect((await app.state()).jobs.map((j) => j.status)).toEqual(['paused', 'paused']);
+});

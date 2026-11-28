@@ -44,7 +44,10 @@ test('native Open filters by filename, previews external snoozes and validates c
     { job: syntheticJob(21), expiresAt: Date.now() - 1 },
     { job: syntheticJob(22), expiresAt: Date.now() + 86400000 },
   ];
-  backup.jobs.push(syntheticJob(19, { title: 'Backup example' }));
+  backup.jobs.push(
+    syntheticJob(19, { title: 'Backup example', status: 'scheduled' }),
+    syntheticJob(20, { title: 'Paused example', status: 'paused' }),
+  );
   await writeFile(
     join(folder, 'complete.txt'),
     JSON.stringify({ format: 'snoozer', version: 1, state: backup }),
@@ -125,10 +128,20 @@ test('native Open filters by filename, previews external snoozes and validates c
   await expect(page.getByRole('status')).toContainText('Backup restored');
   expect((await app.state()).jobs.map((j) => [j.title, j.status])).toEqual([
     ['Backup example', 'paused'],
+    ['Paused example', 'paused'],
   ]);
+  await page.getByRole('button', { name: 'Scheduled', exact: true }).click();
+  await expect(page.locator('article').filter({ hasText: 'Backup example' })).toContainText(
+    'In backup: scheduled',
+  );
+  await expect(page.locator('article').filter({ hasText: 'Paused example' })).toContainText(
+    'In backup: paused',
+  );
+  await page.getByLabel('Filter snoozes').selectOption('backup-scheduled');
+  await expect(page.locator('article.job')).toHaveCount(1);
   const restored = await app.state();
   expect(restored.trash.map((entry) => entry.job.id)).toEqual([backup.trash[1].job.id]);
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await expect(page.getByLabel('Toolbar badge')).toHaveValue('total');
-  await expect.poll(() => page.evaluate(() => chrome.action.getBadgeText({}))).toBe('1');
+  await expect.poll(() => page.evaluate(() => chrome.action.getBadgeText({}))).toBe('2');
 });

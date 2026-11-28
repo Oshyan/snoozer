@@ -1151,6 +1151,9 @@ body[data-view='popup'] {
   .custom-schedule .recurrence-controls {
     column-gap: var(--space-xs);
   }
+  .popup-schedule-fields {
+    reading-flow: flex-visual;
+  }
   .popup-schedule-fields > .check:not(:has(:checked)) {
     order: -1;
     flex-basis: 100%;

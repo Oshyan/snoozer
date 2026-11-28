@@ -47,7 +47,15 @@ export function restoreMemberToken(marker: string, occurrence: string, member: s
 export type Progress = {
   memberId: string;
   preparingSince?: number;
-  phase: 'pending' | 'creating' | 'created' | 'navigating' | 'loading' | 'done';
+  phase:
+    | 'pending'
+    | 'creating'
+    | 'created'
+    | 'navigating'
+    | 'loading'
+    | 'done'
+    | 'manual-opening'
+    | 'manual-opened';
   tabId?: number;
   marker: string;
 };
@@ -62,6 +70,7 @@ export type Occurrence = {
   phase: 'queued' | 'opening' | 'restoring' | 'finalizing';
   windowId?: number;
   anchorId?: number;
+  anchorMember?: number;
   layoutApplied?: boolean;
   anchor: string;
   progress: Progress[];
@@ -102,25 +111,32 @@ export type Job = {
   // Dashboard projection of the original export. Never used for scheduling.
   pausedInSnoozz?: boolean;
   restoreJournals?: unknown[];
+  statusBeforeRestore?: Job['status'];
 };
 export function canOpenRecoveryMember(job: Job, index: number): boolean {
   if (!needsRecovery(job) || index < 0 || !job.members[index]) return false;
   if (job.capture) return Boolean(job.capture.sources[index]?.closed);
   const progress = job.occurrence?.progress[index];
-  return Boolean(progress && progress.phase !== 'done');
+  return Boolean(progress && !memberDelivered(progress) && progress.phase !== 'manual-opening');
 }
 
-// A queued wake has no Chrome effects. A fully delivered wake needs only its final journal write.
+export function memberDelivered(p: Progress): boolean {
+  return p.phase === 'done' || p.phase === 'manual-opened';
+}
+
+// A queued wake has no automatic browser effects. A fully delivered wake needs only its final journal write.
 export function recoverySessionMessage(job: Job, session: string | undefined): string | undefined {
   const capture = job.capture;
   if (capture && capture.session !== session && capture.sources.some((source) => !source.closed))
     return 'Chrome or Snoozer restarted. Check the original tabs, then leave them as they are and pause this snooze.';
   const wake = job.occurrence;
+  if (wake?.progress.some((p) => p.phase === 'manual-opening'))
+    return 'Snoozer stopped while opening a page you chose. Check your open tabs. You can open the remaining pages individually and confirm the wake, or start over.';
   if (
     wake &&
     wake.phase !== 'queued' &&
     wake.session !== session &&
-    wake.progress.some((member) => member.phase !== 'done')
+    wake.progress.some((member) => !memberDelivered(member))
   )
     return 'Chrome or Snoozer restarted. Check the listed pages. You can open any missing pages yourself and confirm they are open, or reopen the entire saved set.';
 }

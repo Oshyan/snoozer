@@ -505,7 +505,10 @@ it('repeated full restore keeps source metadata and journal depth stable', async
     { status: 'paused' },
     { status: 'capturing', capture: current.jobs[0].capture },
   ]);
-  expect({ ...parseNativeRestore(file(next)), generation: next.generation }).toEqual(next);
+  expect(next.jobs[0].statusBeforeRestore).toBe('capturing');
+  const again = parseNativeRestore(file(next));
+  expect(again.jobs[0].statusBeforeRestore).toBe('paused');
+  expect(again.jobs[0].restoreJournals).toEqual(next.jobs[0].restoreJournals);
 });
 
 it('rejects unrelated JSON before offering an import', async () => {

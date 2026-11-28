@@ -2,6 +2,7 @@ import {
   MAX_JOBS,
   canManageSchedule,
   canOpenRecoveryMember,
+  memberDelivered,
   discardExpiredTrash,
   needsRecovery,
   eligibleUrl,
@@ -580,6 +581,7 @@ export class Engine {
           this.mutable(j);
           if ((c.type === 'activate' || !c.paused) && !eligibleDeadline(j))
             throw new Error('Edit the next wake or its cutoff before activating this schedule.');
+          delete j.statusBeforeRestore;
           j.status = c.type === 'pause' && c.paused ? 'paused' : 'scheduled';
           if (j.wakeOnStartup) j.startupSession = session ??= await this.browser.session();
           j.revision++;
@@ -605,6 +607,7 @@ export class Engine {
           if (present.has(entry.job.id)) throw new Error('This job already exists.');
           present.add(entry.job.id);
           const restored = structuredClone(entry.job);
+          delete restored.statusBeforeRestore;
           restored.status = 'paused';
           restored.revision++;
           s.jobs.push(restored);
@@ -752,7 +755,45 @@ export class Engine {
           occurrence.session === (await this.browser.session())
             ? occurrence.windowId
             : undefined;
-        const warning = await this.browser.openReviewedPage(member.url, c.active, destination);
+        // A capture review opens a copy of a closed source, not a delivery of a wake.
+        if (!occurrence)
+          return {
+            ok: true,
+            warning: await this.browser.openReviewedPage(member.url, c.active, destination),
+          };
+        await this.requireDestinationAccess([member]);
+        const progress = occurrence.progress[index];
+        const previous = progress.phase;
+        progress.phase = 'manual-opening';
+        job.revision++;
+        await this.save(s);
+        let warning: string | undefined;
+        try {
+          warning = await this.browser.openReviewedPage(member.url, c.active, destination);
+        } catch (error) {
+          progress.phase = previous;
+          job.revision++;
+          await this.save(s);
+          throw error;
+        }
+        // Only retire a placeholder whose journal proves navigation never started.
+        const isAnchor =
+          index === (occurrence.anchorMember ?? 0) && occurrence.anchor.startsWith('about:blank#');
+        if (
+          previous === 'created' ||
+          previous === 'creating' ||
+          (isAnchor && previous === 'pending' && occurrence.phase !== 'queued')
+        ) {
+          (s.cleanup ??= []).push({
+            marker: isAnchor ? occurrence.anchor : progress.marker,
+            session: occurrence.session,
+            windowId: occurrence.windowId,
+            tabId: isAnchor ? occurrence.anchorId : progress.tabId,
+          });
+        }
+        progress.phase = 'manual-opened';
+        job.revision++;
+        await this.save(s);
         return { ok: true, warning };
       }
       case 'recover': {
@@ -1249,17 +1290,21 @@ export class Engine {
   }
   private async openDestination(s: State, j: Job) {
     const occurrence = j.occurrence!;
+    const pending = j.members.filter((_, i) => !memberDelivered(occurrence.progress[i]));
+    if (!pending.length) return this.finalize(s, j);
     try {
-      await this.requireDestinationAccess(j.members);
+      await this.requireDestinationAccess(pending);
     } catch (error) {
       await this.recovery(
         s,
         j,
         errorText(error) +
-          ' Then return to Recovery and choose Finish opening the tabs. This wake has not opened any tabs.',
+          ' Then return to Recovery and choose Finish opening the tabs. Automatic restoration has not opened any tabs.',
       );
       return;
     }
+    const first = occurrence.progress.findIndex((p) => !memberDelivered(p));
+    if (first > 0) occurrence.anchorMember = first;
     occurrence.phase = 'opening';
     await this.save(s);
     let anchor;
@@ -1349,6 +1394,7 @@ export class Engine {
   private async resume(s: State, j: Job, explicitResume = false) {
     const o = j.occurrence;
     if (!o) return;
+    if (o.progress.every((p) => p.phase === 'manual-opened')) return this.finalize(s, j);
     // Queued proves creation never started. Opening still requires an anchor lookup.
     if (o.phase === 'queued') {
       o.session = await this.browser.session();
@@ -1363,7 +1409,8 @@ export class Engine {
       else await this.finalize(s, j);
       return;
     }
-    const first = o.progress[0];
+    const anchorIndex = o.anchorMember ?? 0;
+    const first = o.progress[anchorIndex];
     const sharedAnchor = o.anchor.startsWith('about:blank#');
     // A delivered tab may have been closed. Its ID is never a prerequisite for its siblings.
     if (
@@ -1425,7 +1472,7 @@ export class Engine {
       }
     }
     const markerAt = (p: Progress, index: number) =>
-      sharedAnchor && index === 0 ? o.anchor : p.marker;
+      sharedAnchor && index === anchorIndex ? o.anchor : p.marker;
     const observe = (p: Progress, index: number, justRequested: boolean) =>
       this.browser
         .confirmNavigation(
@@ -1449,7 +1496,7 @@ export class Engine {
         if (p.phase === 'loading') observations.set(p, observe(p, index, false));
     for (const [index, p] of o.progress.entries()) {
       if (failure !== undefined) break;
-      if (p.phase === 'done' || observations.has(p)) continue;
+      if (memberDelivered(p) || observations.has(p)) continue;
       const member = j.members[index];
       const expectedMarker = markerAt(p, index);
       let tab: chrome.tabs.Tab | undefined;
@@ -1516,19 +1563,19 @@ export class Engine {
       await this.recovery(s, j, failure);
       return;
     }
-    const pending = o.progress.some((p) => p.phase !== 'done');
+    const pending = o.progress.some((p) => !memberDelivered(p));
     if (!pending) {
       o.phase = 'finalizing';
       await this.save(s);
     }
     // Apply the window layout when it opens. Late network activity must never
     // reapply a layout once its completion has been saved.
-    if (!o.layoutApplied && o.progress.every((p) => p.phase === 'loading' || p.phase === 'done')) {
+    if (!o.layoutApplied && o.progress.every((p) => p.phase === 'loading' || memberDelivered(p))) {
       try {
-        await this.browser.finish(
-          j,
-          o.progress.map((p) => p.tabId!),
-        );
+        // Manually opened pages may be outside the automatic destination.
+        const members = j.members.filter((_, i) => o.progress[i].phase !== 'manual-opened');
+        const ids = o.progress.filter((p) => p.phase !== 'manual-opened').map((p) => p.tabId!);
+        if (ids.length) await this.browser.finish({ ...j, members }, ids);
       } catch (e) {
         j.error = 'Pages opened, but some window details could not be restored: ' + errorText(e);
       }
@@ -1605,7 +1652,7 @@ export class Engine {
     // journal proves navigation never began, including an explicit retry.
     if (
       !o.anchor.startsWith('about:blank#') ||
-      ['pending', 'created'].includes(o.progress[0].phase)
+      ['pending', 'created'].includes(o.progress[o.anchorMember ?? 0].phase)
     )
       (s.cleanup ??= []).push({
         marker: o.anchor,

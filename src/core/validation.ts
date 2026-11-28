@@ -116,6 +116,15 @@ export function validateSettings(v: unknown): asserts v is StoredSettings {
   )
     fail('Invalid settings values.');
 }
+export function isJobStatus(value: unknown): value is Job['status'] {
+  return (
+    value === 'scheduled' ||
+    value === 'paused' ||
+    value === 'capturing' ||
+    value === 'restoring' ||
+    value === 'recovery'
+  );
+}
 export function validateJob(v: unknown): asserts v is Job {
   if (
     !record(v) ||
@@ -126,7 +135,8 @@ export function validateJob(v: unknown): asserts v is Job {
     !timestamp(v.wakeAt) ||
     !timestamp(v.createdAt) ||
     !timestamp(v.updatedAt) ||
-    !['capturing', 'scheduled', 'paused', 'restoring', 'recovery'].includes(String(v.status))
+    !isJobStatus(v.status) ||
+    (v.statusBeforeRestore !== undefined && !isJobStatus(v.statusBeforeRestore))
   )
     fail('Invalid snooze record.');
   if (
@@ -260,9 +270,16 @@ export function validateJob(v: unknown): asserts v is Job {
         o.anchorId !== undefined ||
         o.windowId !== undefined ||
         o.layoutApplied !== undefined ||
-        o.progress.some((p) => !record(p) || p.phase !== 'pending' || p.tabId !== undefined))
+        o.progress.some(
+          (p) =>
+            !record(p) ||
+            !['pending', 'manual-opening', 'manual-opened'].includes(String(p.phase)) ||
+            p.tabId !== undefined,
+        ))
     )
       fail('A queued wake cannot have browser effects.');
+    if (o.anchorMember !== undefined && !integer(o.anchorMember, 0, v.members.length - 1))
+      fail('Invalid anchor member.');
     const ids = new Set(v.members.map((m) => (m as { id: string }).id));
     const seen = new Set<string>();
     for (const [index, p] of o.progress.entries()) {
@@ -273,9 +290,16 @@ export function validateJob(v: unknown): asserts v is Job {
         !ids.has(p.memberId) ||
         p.memberId !== (v.members[index] as { id: string }).id ||
         seen.has(p.memberId) ||
-        !['pending', 'creating', 'created', 'navigating', 'loading', 'done'].includes(
-          String(p.phase),
-        ) ||
+        ![
+          'pending',
+          'creating',
+          'created',
+          'navigating',
+          'loading',
+          'done',
+          'manual-opening',
+          'manual-opened',
+        ].includes(String(p.phase)) ||
         !marker(p.marker) ||
         (p.tabId !== undefined && !integer(p.tabId))
       )

@@ -19,7 +19,7 @@ import {
   recordedError,
 } from './model';
 import { checkNativeStateDepth, fitsArchive } from './archive';
-import { MAX_JOB_MEMBERS, record, validateJob, validateState } from './validation';
+import { MAX_JOB_MEMBERS, isJobStatus, record, validateJob, validateState } from './validation';
 import {
   inferredDeadlineBases,
   resolveTimezone,
@@ -317,6 +317,7 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
           raw.deadlineBasis ?? (typeof raw.id === 'string' ? inferred?.get(raw.id) : undefined);
         job = {
           ...structuredClone(raw),
+          statusBeforeRestore: isJobStatus(raw.status) ? raw.status : undefined,
           id: jobId,
           status: 'paused',
           revision: 0,
@@ -506,6 +507,7 @@ export function pauseRestoredState(saved: StoredState): State {
         journal,
       ];
     }
+    job.statusBeforeRestore = job.status;
     job.status = 'paused';
     delete job.capture;
     delete job.occurrence;

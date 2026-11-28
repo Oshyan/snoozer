@@ -277,3 +277,32 @@ test('a permission reload after partial delivery offers actions that work in the
       .sort(),
   ).toEqual([web, local].sort());
 });
+
+test('Finish uses each Recovery member once, including equal URLs across file permission reload', async ({
+  app,
+}) => {
+  const local = await localPage(app.profile);
+  const web = 'https://example.com/repeated';
+  const job = await app.captureWindow([web, local, web], true);
+  await setFileAccess(app, false);
+  await app.page
+    .locator('[data-job-id="' + job.id + '"]')
+    .getByRole('button', { name: 'Wake now' })
+    .click();
+  await app.page.getByRole('button', { name: 'Review recovery' }).click();
+  const review = app.page.locator('.recovery-members');
+  await review.getByRole('button', { name: web, exact: true }).first().click();
+  await expect(review.getByText('Opened from Recovery')).toHaveCount(1);
+  await expect(review.getByRole('button', { name: web, exact: true })).toHaveCount(1);
+  await setFileAccess(app, true);
+  await app.page.getByRole('button', { name: 'Review recovery' }).click();
+  await app.page.getByRole('button', { name: 'Finish opening the tabs' }).click();
+  await app.waitForUrls([web, local, web]);
+  await app.stopWorker();
+  await app.command({ type: 'reconcile' });
+  expect((await app.tabs()).filter((t) => t.url === web)).toHaveLength(2);
+  expect((await app.tabs()).filter((t) => t.url === local)).toHaveLength(1);
+  const state = await app.state();
+  expect(state.history.map((h) => h.job.id)).toEqual([job.id]);
+  expect(state.jobs[0].status).toBe('scheduled');
+});
