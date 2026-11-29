@@ -2,7 +2,14 @@ import { DraftClock, showClockValue } from './draft-clock';
 import { focusFirstControl, preserveListFocus, returnFocusOnEditorClose } from './list-focus';
 import { playWakeSound } from './wake-sound';
 import { savedPage } from './saved-page';
-import { beforeDraftAction, formChanged, trackDraft, hasDraft, installDraftGuard } from './drafts';
+import {
+  bindPageOpen,
+  beforeDraftAction,
+  formChanged,
+  trackDraft,
+  hasDraft,
+  installDraftGuard,
+} from './drafts';
 import { readExportText } from '../core/archive';
 import { archiveHeader } from '../core/archive-stream';
 import { archivePort, recoveryPort, saveArchiveFile } from '../platform/archive-port';
@@ -2277,20 +2284,16 @@ function recoveryPage(
     job.occurrence.windowId !== undefined
       ? 'Open this page in the restored window'
       : 'Open this saved page in a new tab';
-  const openPage = (event: MouseEvent) => {
-    if (event.type === 'auxclick' && event.button !== 1) return;
-    event.preventDefault();
+  bindPageOpen(open, (active) => {
     void run(async () => {
       await viewCommands(view).send({
         type: 'open-recovery-page',
         id: job.id,
         memberId: member.id,
-        active: event.button !== 1 && !event.ctrlKey && !event.metaKey,
+        active,
       });
     }, open);
-  };
-  open.addEventListener('click', openPage);
-  open.addEventListener('auxclick', openPage);
+  });
   return open;
 }
 

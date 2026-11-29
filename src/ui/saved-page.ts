@@ -1,3 +1,4 @@
+import { bindPageOpen } from './drafts';
 import { eligibleUrl, isFileUrl } from '../core/model';
 import { openPageTab } from '../platform/page-access';
 
@@ -28,17 +29,12 @@ export function savedPage(
   open.type = 'button';
   open.className = 'saved-page quiet';
   open.textContent = title;
-  const activate = async (event: MouseEvent) => {
-    if (event.type === 'auxclick' && event.button !== 1) return;
-    event.preventDefault();
-    const background = event.button === 1 || event.ctrlKey || event.metaKey;
+  bindPageOpen(open, async (active) => {
     try {
-      await openPageTab({ url, active: !background });
+      await openPageTab({ url, active });
     } catch (error) {
       showError(error instanceof Error ? error.message : String(error));
     }
-  };
-  open.addEventListener('click', activate);
-  open.addEventListener('auxclick', activate);
+  });
   return open;
 }

@@ -159,6 +159,12 @@ export function beforeDraftAction(
   dialog.showModal();
 }
 
+// Page buttons opt into link gestures. Ordinary buttons only accept primary activation.
+const pageOpenActions = new WeakMap<HTMLElement, (active: boolean) => void>();
+export function bindPageOpen(button: HTMLButtonElement, open: (active: boolean) => void) {
+  pageOpenActions.set(button, open);
+}
+
 export function installDraftGuard() {
   // Back/forward cache can keep a discarded document's heap and form controls alive.
   window.addEventListener('pagehide', () => dirty.clear());
@@ -196,27 +202,32 @@ export function installDraftGuard() {
           type === 'submit' && target instanceof HTMLFormElement
             ? target
             : target.closest<HTMLElement>(controls);
-        if (
-          !control ||
-          control.matches('nav [aria-current="page"]') ||
-          !conflicts(ownerOf(control)).length
-        )
+        if (!control || control.matches('nav [aria-current="page"], :disabled')) return;
+        const open = pageOpenActions.get(control);
+        const link = control instanceof HTMLAnchorElement;
+        if (type === 'auxclick' && ((event as MouseEvent).button !== 1 || (!open && !link))) return;
+        if (open && event instanceof MouseEvent) {
+          event.preventDefault();
+          const active = event.button !== 1 && !event.ctrlKey && !event.metaKey;
+          beforeDraftAction(control, () => open(active));
           return;
-        if (type === 'auxclick' && (event as MouseEvent).button !== 1) return;
+        }
+        if (!conflicts(ownerOf(control)).length) return;
         event.preventDefault();
         event.stopImmediatePropagation();
         beforeDraftAction(control, () => {
           if (event instanceof SubmitEvent && control instanceof HTMLFormElement) {
             control.requestSubmit(event.submitter);
-          } else if (event instanceof MouseEvent && control instanceof HTMLAnchorElement) {
-            // Preserve Recovery's destination checks and the user's background-tab gesture.
-            if (type === 'auxclick') {
-              if (control.dispatchEvent(new MouseEvent(type, event)))
-                void openPageTab({ url: control.href, active: false });
-            } else control.dispatchEvent(new MouseEvent('click', event));
-          } else {
+          } else if (event instanceof MouseEvent) {
+            if (
+              link &&
+              (type === 'auxclick' || ((event.metaKey || event.ctrlKey) && !event.shiftKey))
+            ) {
+              void openPageTab({ url: control.href, active: false });
+              return;
+            }
             control.focus();
-            control.click();
+            control.dispatchEvent(new MouseEvent(type, event));
           }
         });
       },
