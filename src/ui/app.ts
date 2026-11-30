@@ -379,31 +379,16 @@ async function refresh(force = false): Promise<void> {
     else renderDashboard();
   });
 }
-async function mutate(command: ReviewedCommand, message: string): Promise<void> {
-  await send(command);
+async function applyListAction(command: ReviewedCommand) {
+  const response = await send(command);
   // A list action only needs fresh rows. Finish an open job editor through
   // the full refresh so it cannot keep presenting the old reviewed record.
   await refresh(Boolean(root.querySelector('[data-job-editor]')));
-  if (command.type === 'wake') {
-    const ids = new Set(command.ids);
-    const waking = state.jobs.filter((job) => ids.has(job.id));
-    if (waking.some(needsRecovery)) {
-      feedback('Some tabs need recovery. Their saved records remain available in Recovery.', true);
-      return;
-    }
-    if (waking.some((job) => job.status === 'restoring')) {
-      feedback('Wake started. Chrome is still opening the saved tabs.');
-      return;
-    }
-  }
-  if (
-    command.type === 'wake' &&
-    command.consume &&
-    command.ids.length === 1 &&
-    !state.jobs.some((j) => j.id === command.ids[0])
-  ) {
-    feedback('Opened the final occurrence. This repeat schedule has ended.');
-  } else feedback(message);
+  return response;
+}
+async function mutate(command: ReviewedCommand, message: string): Promise<void> {
+  await applyListAction(command);
+  feedback(message);
   if (command.type === 'undo' && command.ids.length) {
     const restored = new Set(command.ids);
     const view = datasetGeneration(state);
@@ -428,7 +413,39 @@ function viewCommands(view: State | undefined) {
   const bound = (c: Command): ReviewedCommand => ({ ...c, reviewed: reviewedView(view, c) });
   return {
     send: (c: Command) => send(bound(c)),
-    mutate: (c: Command, message: string) => mutate(bound(c), message),
+    wake: async (c: Extract<Command, { type: 'wake' }>) => {
+      const selected = new Set(c.ids);
+      const series =
+        view?.jobs.filter((j) => selected.has(j.id) && (j.recurrence || j.startupRecurring)) ?? [];
+      const response = await applyListAction(bound(c));
+      if (!response.state) throw new Error('Open Scheduled tabs to check the result.');
+      const remaining = response.state.jobs.filter((j) => selected.has(j.id));
+      if (remaining.some(needsRecovery))
+        return feedback(
+          'Some tabs need recovery. Their saved records remain available in Recovery.',
+          true,
+        );
+      if (remaining.some((j) => j.status === 'restoring'))
+        return feedback('Wake started. Chrome is still opening the saved tabs.');
+      const paused = remaining.filter((j) => j.status === 'paused').length;
+      const ended = series.length - remaining.length;
+      if (selected.size === 1) {
+        if (ended) return feedback('Opened the final occurrence. This repeat schedule has ended.');
+        if (paused) return feedback('Opened now. This repeat schedule is still paused.');
+        if (remaining.length)
+          return feedback('Opened now. Next wake: ' + wakeLabel(remaining[0]) + '.');
+        return feedback('Snooze opened.');
+      }
+      const details = [
+        ended && `${ended} ended`,
+        paused && `${paused} paused`,
+        remaining.length > paused && `${remaining.length - paused} scheduled`,
+      ]
+        .filter(Boolean)
+        .join(', ');
+      feedback('Selected snoozes opened.' + (details ? ' Repeat schedules: ' + details + '.' : ''));
+    },
+    mutate: (c: Exclude<Command, { type: 'wake' }>, message: string) => mutate(bound(c), message),
   };
 }
 
@@ -1723,7 +1740,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
       : jobs.map((job) => [job]);
   };
   const updateBulk = (): void => {
-    const { mutate } = viewCommands(snapshot);
+    const { mutate, wake } = viewCommands(snapshot);
     const ids = [...selected.keys()];
     const visible = displayedJobs.filter(canManageSchedule);
     selectAll.input.disabled = !visible.length;
@@ -1742,11 +1759,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     actions.classList.toggle('inactive', !selected.size);
     bulk.replaceChildren(node('small', `${selected.size} selected`, 'selection-count'), actions);
     actions.append(
-      button(
-        'Wake now',
-        () => mutate({ type: 'wake', ids }, 'Selected snoozes opened; recurring schedules remain.'),
-        'small',
-      ),
+      button('Wake now', () => wake({ type: 'wake', ids }), 'small'),
       button(
         'Activate',
         () => mutate({ type: 'activate', ids }, 'Selected snoozes activated.'),
@@ -1769,7 +1782,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     );
   };
   const jobRow = (job: Job, snapshot: State, openKeys: Set<string>): HTMLElement => {
-    const { mutate } = viewCommands(snapshot);
+    const { mutate, wake } = viewCommands(snapshot);
     const row = node('article', '', 'job');
     row.dataset.jobId = job.id;
     const check = input('checkbox');
@@ -1807,10 +1820,10 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     if (backupStatusLabel(job)) heading.append(node('span', backupStatusLabel(job), 'tag'));
     if (job.status === 'paused' && job.pausedInSnoozz)
       heading.append(node('span', 'Paused in Snoozz', 'tag'));
-    const wake = node('span', wakeLabel(job), 'wake-time');
+    const wakeTime = node('span', wakeLabel(job), 'wake-time');
     if ((job.recurrence?.timezone ?? state.settings.timezone) === 'local')
-      wake.title = 'Follows this device’s local time zone';
-    const meta = group('job-meta', wake);
+      wakeTime.title = 'Follows this device’s local time zone';
+    const meta = group('job-meta', wakeTime);
     if (job.recurrence) {
       meta.append(node('span', recurrenceLabel(job.recurrence, false), 'repeat-label'));
     }
@@ -1851,15 +1864,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
       );
       togglePause.dataset.focusKey = 'toggle-pause';
       actions.append(
-        button(
-          'Wake now',
-          () =>
-            mutate(
-              { type: 'wake', ids: [job.id] },
-              job.recurrence ? 'Opened now. The recurring schedule remains.' : 'Snooze opened.',
-            ),
-          'small',
-        ),
+        button('Wake now', () => wake({ type: 'wake', ids: [job.id] }), 'small'),
         button('Edit', () => editJob(job, content, snapshot), 'small quiet'),
         togglePause,
         button(
@@ -2120,6 +2125,13 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
       });
       trashNotice.append(group('row', label('Recently deleted snooze', picker), restore), preview);
     }
+    if (trash.length === 1) {
+      const { job } = trash[0];
+      trashNotice.append(
+        group('row', node('strong', job.title), node('small', wakeLabel(job))),
+        memberList(job, job.id, expandedTrash),
+      );
+    }
     trashNotice.hidden = !trash.length;
     if (trash.length)
       trashNotice.append(
@@ -2130,7 +2142,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
             `${trash.length} recently deleted ${trash.length === 1 ? 'snooze' : 'snoozes'}. Activate restored snoozes in Scheduled tabs to resume wake-ups.`,
           ),
           button(
-            'Restore all as paused',
+            trash.length === 1 ? 'Restore as paused' : 'Restore all as paused',
             () => mutate({ type: 'undo', ids: trash.map((t) => t.job.id) }, undoMessage),
             'small',
           ),
@@ -2168,7 +2180,7 @@ function openEditor(content: HTMLElement, title: string): HTMLFormElement {
 }
 
 function editJob(job: Job, content: HTMLElement, view: State): void {
-  const { send, mutate } = viewCommands(view);
+  const { send, wake } = viewCommands(view);
   const form = openEditor(content, 'Edit snooze');
   const title = input('text', job.title);
   const originalTitle = title.value;
@@ -2217,10 +2229,12 @@ function editJob(job: Job, content: HTMLElement, view: State): void {
       ...(job.recurrence
         ? [
             independentButton('Open and consume next occurrence', async () => {
-              await mutate(
-                { type: 'wake', ids: [job.id], consume: true, expectedWakeAt: job.wakeAt },
-                'Opened and advanced to the following occurrence.',
-              );
+              await wake({
+                type: 'wake',
+                ids: [job.id],
+                consume: true,
+                expectedWakeAt: job.wakeAt,
+              });
             }),
           ]
         : []),

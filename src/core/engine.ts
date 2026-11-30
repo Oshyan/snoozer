@@ -7,7 +7,6 @@ import {
   discardExpiredTrash,
   needsRecovery,
   eligibleUrl,
-  matchesDestination,
   matchesSource,
   restoreMemberToken,
   recoverySessionMessage,
@@ -148,11 +147,11 @@ export class Engine {
     const recoverySession = s.jobs.some(hasRecoveryDeliveries)
       ? await this.browser.session()
       : undefined;
-    this.browser.watchPending?.(
+    await this.browser.watchPending?.(
       s.jobs.flatMap((j) => {
         if (j.status === 'restoring')
           return (j.occurrence?.progress ?? [])
-            .filter((p) => p.phase === 'loading' || p.preparingSince !== undefined)
+            .filter((p) => awaitingDelivery(p) || p.preparingSince !== undefined)
             .map((p) => p.tabId!);
         if (j.status !== 'recovery') return [];
         if (j.capture)
@@ -1363,34 +1362,38 @@ export class Engine {
       ? occurrence.anchor
       : occurrence.progress[index].marker;
   }
+  // Every automatic delivery is verified against this same journaled request.
+  // Callers decide whether to send a staged request or simply record evidence.
+  private delivery(job: Job, index: number, justRequested = false) {
+    const occurrence = job.occurrence!;
+    return this.browser.confirmNavigation(
+      occurrence.progress[index].tabId!,
+      occurrence.windowId!,
+      this.memberMarker(occurrence, index),
+      job.members[index].url,
+      justRequested,
+    );
+  }
   private async recordLateDeliveries(s: State) {
     const recovering = s.jobs.filter(hasRecoveryDeliveries);
     if (!recovering.length) return;
     const session = await this.browser.session();
     const current = recovering.filter((j) => j.occurrence!.session === session);
     if (!current.length) return;
-    // A recovery decision can stay open while other members land. One Chrome
-    // snapshot records their exact committed addresses without retrying any effect.
-    const tabs = new Map((await this.browser.tabs()).map((tab) => [tab.id, tab]));
     let changed = false;
     for (const job of current) {
       const occurrence = job.occurrence!;
-      let delivered = false;
-      for (const [index, progress] of occurrence.progress.entries()) {
-        if (!awaitingDelivery(progress)) continue;
-        const tab = tabs.get(progress.tabId);
-        if (
-          tab &&
-          !tab.incognito &&
-          tab.windowId === occurrence.windowId &&
-          (matchesDestination(tab.url, job.members[index].url) ||
-            this.browser.witnessedDelivery?.(progress.tabId!, this.memberMarker(occurrence, index)))
-        ) {
+      const confirmed = await Promise.all(
+        occurrence.progress.map(async (progress, index) => {
+          if (!awaitingDelivery(progress)) return false;
+          // An unavailable or diverted member stays in Recovery; its siblings may still arrive.
+          if ((await this.delivery(job, index).catch(() => undefined)) !== 'delivered')
+            return false;
           progress.phase = 'done';
-          delivered = true;
-        }
-      }
-      if (delivered) {
+          return true;
+        }),
+      );
+      if (confirmed.includes(true)) {
         // The member evidence used by an open Recovery decision has changed.
         job.revision++;
         changed = true;
@@ -1479,21 +1482,18 @@ export class Engine {
       }
     }
     const observe = (p: Progress, index: number, justRequested: boolean) =>
-      this.browser
-        .confirmNavigation(
-          p.tabId!,
-          o.windowId!,
-          this.memberMarker(o, index),
-          j.members[index].url,
-          justRequested,
-        )
-        .then(
-          (committed) => ({ p, committed }),
-          (error) => {
-            failure ??= errorText(error);
-            return { p, committed: false };
-          },
-        );
+      this.delivery(j, index, justRequested).then(
+        (state) => {
+          if (state === 'staged')
+            failure ??=
+              'Chrome has no confirmed or pending destination. Check the tab before resuming.';
+          return { p, committed: state === 'delivered' };
+        },
+        (error) => {
+          failure ??= errorText(error);
+          return { p, committed: false };
+        },
+      );
     const observations = new Map<Progress, ReturnType<typeof observe>>();
     // Watch earlier accepted requests while dispatching the rest of the window.
     if (!explicitResume)
@@ -1504,36 +1504,30 @@ export class Engine {
       if (memberDelivered(p) || observations.has(p)) continue;
       const member = j.members[index];
       const expectedMarker = this.memberMarker(o, index);
-      let tab: chrome.tabs.Tab | undefined;
-      try {
-        tab = p.tabId === undefined ? undefined : await this.browser.tab(p.tabId);
-      } catch (error) {
-        failure = errorText(error);
-        break;
-      }
-      if (!tab || tab.windowId !== o.windowId) {
-        failure = 'A destination tab was closed or moved before restoration finished.';
-        break;
-      }
-      const alreadyRequested =
-        (p.phase === 'navigating' || p.phase === 'loading') &&
-        (matchesDestination(tab.url, member.url) ||
-          matchesDestination(tab.pendingUrl, member.url) ||
-          this.browser.witnessedDelivery?.(p.tabId!, expectedMarker));
-      if (!alreadyRequested && (tab.pendingUrl || tab.url) !== expectedMarker) {
-        failure = 'A destination tab changed before restoration finished. It was left untouched.';
-        break;
+      let dispatched: void | false;
+      const evidence = await this.delivery(j, index).catch((error) => {
+        failure ??= errorText(error);
+      });
+      if (!evidence) break;
+      if (evidence !== 'staged') {
+        // Before the first attempt, only the original placeholder authorizes an open.
+        if (!awaitingDelivery(p)) {
+          failure = 'The destination tab changed before Snoozer could open the saved page.';
+          break;
+        }
+        observations.set(p, Promise.resolve({ p, committed: evidence === 'delivered' }));
+        if (p.phase !== 'loading') {
+          p.phase = 'loading';
+          await this.save(s);
+        }
+        continue;
       }
       if (failure !== undefined) break;
-      if (!alreadyRequested) {
-        p.phase = 'navigating';
-        await this.save(s);
-        if (failure !== undefined) break;
-      }
-      let dispatched: void | false = undefined;
+      p.phase = 'navigating';
+      await this.save(s);
+      if (failure !== undefined) break;
       try {
-        if (!alreadyRequested)
-          dispatched = await this.browser.navigate(p.tabId!, member, expectedMarker, o.windowId!);
+        dispatched = await this.browser.navigate(p.tabId!, member, expectedMarker, o.windowId!);
       } catch (e) {
         failure = errorText(e);
         break;
@@ -1550,7 +1544,7 @@ export class Engine {
       delete p.preparingSince;
       // Chrome accepted the request for this exact tab. Reconciliation of this
       // phase only observes it, including after a service worker restart.
-      observations.set(p, observe(p, index, !alreadyRequested));
+      observations.set(p, observe(p, index, true));
       p.phase = 'loading';
       await this.save(s);
     }

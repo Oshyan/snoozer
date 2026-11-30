@@ -193,3 +193,40 @@ test('both editor exits return keyboard focus to the invoking action', async ({ 
     await expect(row.getByRole('button', { name: 'Pause' })).toBeFocused();
   }
 });
+
+test('Wake now reports the saved series outcome for a due last date and an early bulk wake', async ({
+  app,
+}) => {
+  const due = Date.now() + 5000;
+  const until = new Date(due).toISOString().slice(0, 10);
+  const rule = { frequency: 'daily' as const, time: '00:00', timezone: 'UTC', until };
+  const save = async (name: string, wakeAt: number) => {
+    const job = await app.captureWindow(['https://example.com/' + name], true);
+    await app.command({ type: 'edit', id: job.id, patch: { recurrence: rule, wakeAt } });
+    return app.page.locator('[data-job-id="' + job.id + '"]');
+  };
+  const last = await save('last', due);
+  await last.getByRole('button', { name: 'Pause', exact: true }).click();
+  const explicit = await save('explicit', due + 60000);
+  await explicit.getByRole('button', { name: 'Edit', exact: true }).click();
+  await app.page.getByRole('button', { name: 'Open and consume next occurrence' }).click();
+  await expect(app.page.getByRole('status')).toContainText('final occurrence');
+  const early = await save('early', due + 60000);
+  await app.page.getByLabel('Select visible', { exact: true }).check();
+  await app.page
+    .locator('.bulk-actions')
+    .getByRole('button', { name: 'Wake now', exact: true })
+    .click();
+  await expect(app.page.getByRole('status')).toContainText('1 paused, 1 scheduled');
+  await expect(early.getByRole('button', { name: 'Pause', exact: true })).toBeVisible();
+  await expect(last.getByRole('button', { name: 'Activate', exact: true })).toBeVisible();
+  await new Promise((done) => setTimeout(done, Math.max(0, due - Date.now() + 50)));
+  await last.getByRole('button', { name: 'Activate', exact: true }).click();
+  await last.getByRole('button', { name: 'Wake now', exact: true }).click();
+  await expect(app.page.getByRole('status')).toContainText('final occurrence');
+  const state = await app.state();
+  expect(state.jobs.map((j) => j.members[0].url)).toEqual(['https://example.com/early']);
+  expect(
+    state.history.filter((h) => h.job.members[0].url === 'https://example.com/last'),
+  ).toHaveLength(2);
+});

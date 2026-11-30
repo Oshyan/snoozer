@@ -48,14 +48,14 @@ export async function navigateStagedTab(
   windowId: number,
   marker: string,
   url: string,
-  observe?: () => void,
+  observe?: () => Promise<void>,
 ) {
   await requirePageAccess([url]);
+  await observe?.();
   // The marker can move or finish loading while Chrome answers the permission check.
   const tab = await readTab(id);
   if (!tab || tab.windowId !== windowId || tab.incognito || (tab.pendingUrl || tab.url) !== marker)
     throw new Error('The destination tab changed or moved. It was left untouched.');
   if (!matchesSource(tab, windowId, marker) || tab.status !== 'complete') return false as const;
-  observe?.();
   await chrome.tabs.update(id, { url });
 }

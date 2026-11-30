@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { Engine } from '../../src/core/engine';
 import {
-  eligibleUrl,
+  matchesDestination,
   emptyState,
   type ImportPreview,
   type State,
@@ -9,7 +9,7 @@ import {
   type Member,
 } from '../../src/core/model';
 import type { Store } from '../../src/platform/store';
-import type { Browser } from '../../src/platform/browser';
+import type { Browser, NavigationState } from '../../src/platform/browser';
 class Memory implements Store {
   state = emptyState();
   writes = 0;
@@ -119,16 +119,28 @@ class FakeBrowser implements Browser {
     this.afterCreate?.();
     return n;
   }
-  async navigate(n: number, m: Member) {
+  async navigate(n: number, m: Member, marker: string, windowId: number) {
+    const tab = this.items.get(n);
+    if (!tab || tab.windowId !== windowId || tab.url !== marker)
+      throw new Error('The staged tab changed.');
     this.opens++;
     Object.assign(this.items.get(n)!, { url: m.url, pinned: m.pinned });
   }
   async find(url: string) {
     return (await this.tabs()).filter((t) => t.url === url);
   }
-  async confirmNavigation(id: number) {
-    if (!eligibleUrl(this.items.get(id)?.url ?? '')) throw new Error('Navigation did not commit');
-    return true;
+  async confirmNavigation(
+    id: number,
+    windowId: number,
+    marker: string,
+    destination: string,
+  ): Promise<NavigationState> {
+    const tab = this.items.get(id);
+    if (!tab || tab.windowId !== windowId || tab.incognito)
+      throw new Error('Destination unavailable');
+    if (matchesDestination(tab.url, destination)) return 'delivered';
+    if (tab.url === marker) return tab.pendingUrl === destination ? 'pending' : 'staged';
+    throw new Error('Navigation did not commit');
   }
   async finish() {}
   async notify() {
@@ -227,8 +239,11 @@ describe('durable engine invariants', () => {
 
   it('twenty pending sites leave capacity for newly due jobs and idle checks do not write state', async () => {
     const { store, browser, engine } = setup(Array.from({ length: 21 }, (_, i) => job(i)));
-    browser.confirmNavigation = async (id) =>
-      browser.items.get(id)?.url === 'https://example.com/20';
+    const inspect = browser.confirmNavigation.bind(browser);
+    browser.confirmNavigation = async (...args) => {
+      const result = await inspect(...args);
+      return result === 'delivered' && args[3] !== 'https://example.com/20' ? 'pending' : result;
+    };
     await engine.dispatch({ type: 'reconcile' });
     expect(store.state.jobs.filter((j) => j.status === 'restoring')).toHaveLength(20);
     await engine.dispatch({ type: 'reconcile' });
@@ -483,8 +498,8 @@ describe('durable engine invariants', () => {
   it('recovery after navigation commit failure recognizes same-session output', async () => {
     const { store, browser, engine } = setup([job()]);
     const navigate = browser.navigate.bind(browser);
-    browser.navigate = async (n, m) => {
-      await navigate(n, m);
+    browser.navigate = async (...args) => {
+      await navigate(...args);
       store.fail = store.writes + 1;
     };
     await engine.dispatch({ type: 'reconcile' });
@@ -497,8 +512,8 @@ describe('durable engine invariants', () => {
   it('cross-session uncertainty preserves opened records instead of replaying', async () => {
     const { store, browser, engine } = setup([job()]);
     const navigate = browser.navigate.bind(browser);
-    browser.navigate = async (n, m) => {
-      await navigate(n, m);
+    browser.navigate = async (...args) => {
+      await navigate(...args);
       store.fail = store.writes + 1;
     };
     await engine.dispatch({ type: 'reconcile' });

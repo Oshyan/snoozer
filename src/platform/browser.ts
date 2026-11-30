@@ -13,6 +13,7 @@ export async function readBrowserSession(): Promise<string | undefined> {
 }
 
 export type Destination = { windowId: number; tabId: number };
+export type NavigationState = 'delivered' | 'pending' | 'staged';
 export interface Browser {
   session(): Promise<string>;
   fileAccessAllowed(): Promise<boolean>;
@@ -40,9 +41,8 @@ export interface Browser {
     marker: string,
     destination: string,
     justRequested: boolean,
-  ): Promise<boolean>;
-  witnessedDelivery?(id: number, marker: string): boolean;
-  watchPending?(ids: number[]): void;
+  ): Promise<NavigationState>;
+  watchPending?(ids: number[]): Promise<void>;
   find(url: string): Promise<chrome.tabs.Tab[]>;
   finish(job: Job, ids: number[]): Promise<void>;
   sound?(): Promise<void>;
@@ -60,22 +60,19 @@ export class ChromeBrowser implements Browser {
       if (this.pending.has(id)) navigationChanged?.();
     });
   }
-  witnessedDelivery(id: number, marker: string) {
-    return this.navigations.get(id, marker)?.delivered === true;
-  }
   private readonly changed = (id: number, change: { url?: string; status?: string }) => {
     if ((change.url || change.status === 'complete') && this.pending.has(id))
       this.navigationChanged?.();
   };
   private readonly removed = (id: number) => {
-    this.navigations.forget(id);
+    void this.navigations.forget(id);
     if (this.pending.has(id)) this.navigationChanged?.();
   };
-  watchPending(ids: number[]) {
+  async watchPending(ids: number[]) {
     if (!this.navigationChanged) return;
     const previous = this.pending;
     this.pending = new Set(ids);
-    this.navigations.retain(this.pending);
+    await this.navigations.retain(this.pending);
     if (!ids.length && previous.size) {
       chrome.tabs.onUpdated.removeListener(this.changed);
       chrome.tabs.onRemoved.removeListener(this.removed);
@@ -254,33 +251,29 @@ export class ChromeBrowser implements Browser {
     marker: string,
     destination: string,
     justRequested: boolean,
-  ) {
+  ): Promise<NavigationState> {
+    await this.navigations.ready;
     const committed = (tab: chrome.tabs.Tab) => {
       if (tab.windowId !== windowId || tab.incognito)
         throw new Error('The destination tab moved to another window.');
-      return matchesDestination(tab.url, destination) || this.witnessedDelivery(id, marker);
+      return (
+        matchesDestination(tab.url, destination) ||
+        this.navigations.get(id, marker)?.delivered === true
+      );
     };
-    // A brief wait lets fast pages finish in this dispatch. The same evidence
-    // determines delivery on both sides of this scheduling boundary.
-    if (justRequested && (await this.waitForTab(id, committed, 200))) return true;
+    if (justRequested && (await this.waitForTab(id, committed, 200))) return 'delivered';
     const tab = await this.tab(id);
     if (!tab) throw new Error('The destination tab was closed.');
-    if (committed(tab)) return true;
+    if (committed(tab)) return 'delivered';
     if (tab.url === marker && matchesDestination(tab.pendingUrl, destination)) {
-      this.navigations.watch(id, marker, destination, true);
-      return false;
+      await this.navigations.watch(id, marker, destination, true);
+      return 'pending';
     }
-    if (tab.url && tab.url !== marker) {
-      // Chrome can update tabs.Tab before delivering the commit event.
-      if (tab.status === 'loading' && this.navigations.get(id, marker)?.following) return false;
-      this.navigations.forget(id);
-      throw new Error(
-        'Chrome opened a different address. Check whether the tab shows the page you wanted.',
-      );
-    }
-    this.navigations.forget(id);
+    if ((tab.pendingUrl || tab.url) === marker) return 'staged';
+    // The tabs snapshot can update before Chrome delivers the commit event.
+    if (tab.status === 'loading' && this.navigations.get(id, marker)?.following) return 'pending';
     throw new Error(
-      'Chrome has no confirmed or pending destination. Check the tab before resuming.',
+      'Chrome opened a different address. Check whether the tab shows the page you wanted.',
     );
   }
   async navigate(id: number, member: Member, marker: string, windowId: number) {

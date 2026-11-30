@@ -168,7 +168,7 @@ for (const scenario of [
         if (deleteSchedule) {
           expect(state.jobs).toHaveLength(0);
           expect(state.history.map((entry) => entry.action)).toEqual(['deleted']);
-          await app.page.getByRole('button', { name: 'Restore all as paused' }).click();
+          await app.page.getByRole('button', { name: 'Restore as paused' }).click();
           await expect.poll(async () => (await app.state()).jobs[0]?.status).toBe('paused');
           const recovered = (await app.state()).jobs[0];
           expect(recovered.recurrence).toEqual(job.recurrence);
@@ -263,3 +263,98 @@ for (const redirectType of ['server', 'client'])
       }
     },
   );
+
+for (const inRecovery of [false, true]) {
+  for (const diverted of [false, true]) {
+    test(`a cold worker verifies the ${diverted ? 'replacement' : 'original'} redirect during ${inRecovery ? 'Recovery' : 'restoration'}`, async ({
+      app,
+    }) => {
+      const release = Promise.withResolvers<void>();
+      const requests: string[] = [];
+      let waking = false;
+      const server = createServer(async (req, res) => {
+        if (waking) requests.push(req.url!);
+        if (waking && (req.url === '/report' || req.url === '/notes')) {
+          await release.promise;
+          if (req.url === '/report') {
+            res.writeHead(302, { Location: '/login' }).end();
+            return;
+          }
+        }
+        if (req.url === '/elsewhere') {
+          // Both chains land on the very same sign-in page.
+          res.writeHead(302, { Location: '/login' }).end();
+          return;
+        }
+        res
+          .writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' })
+          .end('<title>Reading</title>');
+      });
+      await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+      try {
+        const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+        const job = await app.captureWindow([base + '/report', base + '/notes'], true);
+        const control = await app.createWindow([base + '/unrelated']);
+        waking = true;
+        await app.command({ type: 'wake', ids: [job.id], consume: true });
+        const occurrence = (await app.state()).jobs[0].occurrence!;
+        const [report, notes] = occurrence.progress.map((p) => p.tabId!);
+        const move = (windowId: number) =>
+          app.page.evaluate(({ id, windowId }) => chrome.tabs.move(id, { windowId, index: -1 }), {
+            id: notes,
+            windowId,
+          });
+        if (inRecovery) {
+          await move(control.id!);
+          await app.command({ type: 'reconcile' });
+          await expect.poll(async () => (await app.state()).jobs[0].status).toBe('recovery');
+        }
+        await app.suspendWorker();
+        // Chrome dispatches the next navigation while the worker is stopped.
+        // Do not restart it by querying Snoozer before the landing.
+        if (diverted)
+          await app.page.evaluate(({ id, url }) => chrome.tabs.update(id, { url }), {
+            id: report,
+            url: base + '/elsewhere',
+          });
+        release.resolve();
+        await app.waitForUrls([base + '/login', base + '/notes']);
+        if (inRecovery) {
+          await move(occurrence.windowId!);
+          await app.command({ type: 'reconcile' });
+        }
+        if (inRecovery || diverted) {
+          await app.page.goto('chrome-extension://' + app.id + '/dashboard.html#recovery');
+          await app.page.getByRole('button', { name: 'Review recovery' }).click();
+          await expect(app.page.locator('.recovery-members strong')).toHaveText([
+            diverted ? 'Page not confirmed. Check your open tabs.' : 'Opened',
+            'Opened',
+          ]);
+          expect((await app.state()).history).toHaveLength(0);
+          if (!diverted)
+            await app.page
+              .getByRole('button', { name: 'Finish opening the tabs', exact: true })
+              .click();
+        }
+        if (!diverted) {
+          await expect
+            .poll(async () => (await app.state()).history.map((h) => h.id))
+            .toEqual([occurrence.id]);
+          const [series] = (await app.state()).jobs;
+          expect(series.status).toBe('scheduled');
+          expect(series.wakeAt).toBeGreaterThan(job.wakeAt);
+        }
+        expect(requests.filter((url) => url === '/report')).toHaveLength(1);
+        expect(requests.filter((url) => url === '/notes')).toHaveLength(1);
+        expect(requests.filter((url) => url === '/login')).toHaveLength(1);
+        expect(requests.includes('/elsewhere')).toBe(diverted);
+        const pages = (await app.tabs()).filter((t) => t.windowId === occurrence.windowId);
+        expect(pages.map((t) => t.id).sort()).toEqual([report, notes].sort());
+      } finally {
+        release.resolve();
+        server.closeAllConnections();
+        await new Promise<void>((done) => server.close(() => done()));
+      }
+    });
+  }
+}

@@ -47,7 +47,7 @@ test('filtered Undo reveals and focuses the restored schedule on request', async
   await row.getByRole('button', { name: 'Activate' }).click();
   await p.getByLabel('Filter snoozes').selectOption('scheduled');
   await row.getByRole('button', { name: 'Delete' }).click();
-  await p.getByRole('button', { name: 'Restore all as paused' }).click();
+  await p.getByRole('button', { name: 'Restore as paused' }).click();
   await expect(p.getByLabel('Filter snoozes')).toHaveValue('scheduled');
   const show = p.getByRole('button', { name: 'Show restored snooze', exact: true });
   await expect(show).toBeFocused();

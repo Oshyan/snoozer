@@ -2,9 +2,15 @@ import { describe, it, expect } from 'vitest';
 import { reviewedView } from '../../src/core/view-command';
 import type { Command } from '../../src/core/model';
 import { Engine } from '../../src/core/engine';
-import { eligibleUrl, emptyState, type State, type Job, type Member } from '../../src/core/model';
+import {
+  matchesDestination,
+  emptyState,
+  type State,
+  type Job,
+  type Member,
+} from '../../src/core/model';
 import type { Store } from '../../src/platform/store';
-import type { Browser } from '../../src/platform/browser';
+import type { Browser, NavigationState } from '../../src/platform/browser';
 class Memory implements Store {
   state = emptyState();
   writes = 0;
@@ -90,16 +96,28 @@ class BrowserFixture implements Browser {
     this.births.set(url, { windowId, tabId });
     return tabId;
   }
-  async navigate(n: number, m: Member) {
+  async navigate(n: number, m: Member, marker: string, windowId: number) {
+    const tab = this.items.get(n);
+    if (!tab || tab.windowId !== windowId || tab.url !== marker)
+      throw new Error('The staged tab changed.');
     this.opened++;
     Object.assign(this.items.get(n)!, { url: m.url, pinned: m.pinned });
   }
   async find(url: string) {
     return (await this.tabs()).filter((t) => t.url === url);
   }
-  async confirmNavigation(id: number) {
-    if (!eligibleUrl(this.items.get(id)?.url ?? '')) throw new Error('Navigation did not commit');
-    return true;
+  async confirmNavigation(
+    id: number,
+    windowId: number,
+    marker: string,
+    destination: string,
+  ): Promise<NavigationState> {
+    const tab = this.items.get(id);
+    if (!tab || tab.windowId !== windowId || tab.incognito)
+      throw new Error('Destination unavailable');
+    if (matchesDestination(tab.url, destination)) return 'delivered';
+    if (tab.url === marker) return tab.pendingUrl === destination ? 'pending' : 'staged';
+    throw new Error('Navigation did not commit');
   }
   async finish() {}
   async notify() {}
@@ -252,8 +270,8 @@ describe('late browser effects and checkpoint interruptions', () => {
   it('navigation performed despite rejection is observed without navigation replay', async () => {
     const { store, browser, engine } = setup(job());
     const navigate = browser.navigate.bind(browser);
-    browser.navigate = async (id, member) => {
-      await navigate(id, member);
+    browser.navigate = async (...args) => {
+      await navigate(...args);
       throw new Error('navigation acknowledgement lost');
     };
     await engine.dispatch({ type: 'reconcile' });
@@ -418,7 +436,11 @@ it('persists an explicit advance while an earlier wake is still loading', async 
     }),
   );
   let committed = false;
-  browser.confirmNavigation = async () => committed;
+  const inspect = browser.confirmNavigation.bind(browser);
+  browser.confirmNavigation = async (...args) => {
+    const result = await inspect(...args);
+    return result === 'delivered' && !committed ? 'pending' : result;
+  };
   const ordinary = { type: 'wake' as const, ids: ['job'], requestId: 'extra' };
   expect((await engine.dispatch(ordinary)).ok).toBe(true);
   expect(store.state.jobs[0].occurrence?.consume).toBe(false);
@@ -826,9 +848,9 @@ it('observes an already-delivered navigating sibling after a different member lo
   const { engine, store, browser } = setup(j);
   const originalNavigate = browser.navigate.bind(browser);
   Object.assign(browser, {
-    navigate: async (id: number, m: Member) => {
+    navigate: async (id: number, m: Member, marker: string, windowId: number) => {
       if (m.id === j.members[0].id) return false;
-      return originalNavigate(id, m);
+      return originalNavigate(id, m, marker, windowId);
     },
   });
   const save = store.save.bind(store);
@@ -843,6 +865,7 @@ it('observes an already-delivered navigating sibling after a different member lo
   expect(second.phase).toBe('navigating');
   expect(browser.items.get(second.tabId!)?.url).toBe(j.members[1].url);
   store.save = save;
+  browser.navigate = originalNavigate;
   browser.items.get(first.tabId!)!.url = 'https://example.com/user-changed';
   const restarted = new Engine(store, browser, () => now);
   expect((await restarted.dispatch({ type: 'reconcile' })).ok).toBe(true);

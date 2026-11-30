@@ -292,7 +292,8 @@ test('restoring a deleted reminder states its paused status and activation start
     .filter({ has: app.page.getByRole('link', { name: 'Undo me', exact: true }) })
     .getByRole('button', { name: 'Delete' })
     .click();
-  await app.page.getByRole('button', { name: 'Restore all as paused' }).click();
+  await expect(app.page.getByText('Undo me', { exact: true })).toBeVisible();
+  await app.page.getByRole('button', { name: 'Restore as paused', exact: true }).click();
   await expect(app.page.getByRole('status')).toContainText('Choose Activate');
   await expect
     .poll(
@@ -427,6 +428,13 @@ test('captured windows keep recognizable names from the chooser through History 
     }
     await page.getByRole('button', { name: 'Restore as paused', exact: true }).click();
     await expect(page.getByRole('heading', { name: titles[1], exact: true })).toBeVisible();
+    const onlyDeleted = page.locator('.trash-actions');
+    await expect(onlyDeleted.getByText(titles[0], { exact: true })).toBeVisible();
+    await onlyDeleted.locator('summary').click();
+    await expect(onlyDeleted.locator('ol')).toContainText(base + titles[0].split(' · ')[0]);
+    await onlyDeleted.getByRole('button', { name: 'Restore as paused', exact: true }).click();
+    await expect(page.getByRole('heading', { name: titles[0], exact: true })).toBeVisible();
+    expect((await app.state()).jobs.map((j) => j.status)).toEqual(['paused', 'paused']);
     await page.getByRole('button', { name: 'History', exact: true }).click();
     for (const title of titles)
       await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();

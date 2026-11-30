@@ -219,15 +219,19 @@ export class ExtensionHarness {
     return (await this.state()).jobs.filter((job) => !before.has(job.id));
   }
 
+  async suspendWorker(): Promise<void> {
+    const cdp = await this.context.newCDPSession(this.page);
+    await cdp.send('ServiceWorker.enable');
+    await cdp.send('ServiceWorker.stopAllWorkers');
+    await cdp.detach();
+  }
+
   async stopWorker(): Promise<void> {
     const worker = await this.worker();
     await worker.evaluate(() => {
       (globalThis as unknown as Record<string, unknown>).__terminationProbe = 'present';
     });
-    const cdp = await this.context.newCDPSession(this.page);
-    await cdp.send('ServiceWorker.enable');
-    await cdp.send('ServiceWorker.stopAllWorkers');
-    await cdp.detach();
+    await this.suspendWorker();
     // A real extension message restarts the worker; no production debug interface is involved.
     await this.command({ type: 'state' });
     const restarted = await this.worker();
