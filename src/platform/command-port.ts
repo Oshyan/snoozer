@@ -1,3 +1,4 @@
+import { snoozeTitle } from '../core/model';
 import { record } from '../core/validation';
 import type { Command, ImportPreview, Job, Response, State } from '../core/model';
 
@@ -10,6 +11,7 @@ const partLength = 1024 * 1024;
 // Archive evidence stays in the worker. Only Export everything requests the full payload.
 function displayJob(job: Job): Job {
   const { provenance, restoreJournals, pausedInSnoozz, ...display } = job;
+  display.title = snoozeTitle(job);
   if (
     record(provenance) &&
     provenance.source === 'snoozz' &&

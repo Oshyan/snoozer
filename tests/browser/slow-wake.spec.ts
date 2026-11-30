@@ -9,6 +9,8 @@ for (const scenario of [
   'close delivered tab',
   'replace pending navigation',
   'late redirect',
+  'late redirect across worker restart',
+  'replace then delete',
 ] as const) {
   test('slow window wake during ' + scenario, async ({ app }) => {
     const release = Promise.withResolvers<void>();
@@ -20,16 +22,29 @@ for (const scenario of [
       if (delay && req.url === '/') {
         firstSlowRequestAt ||= Date.now();
         await release.promise;
-        if (scenario === 'late redirect') {
-          res.writeHead(302, { Location: '/login' }).end();
+        if (scenario.startsWith('late redirect')) {
+          res.writeHead(302, { Location: '/authorize' }).end();
           return;
         }
+      }
+      if (req.url === '/authorize') {
+        res
+          .writeHead(302, {
+            Location: 'http://localhost:' + (server.address() as AddressInfo).port + '/login',
+          })
+          .end();
+        return;
+      }
+      if (req.url === '/different' && scenario === 'replace then delete') {
+        res.writeHead(302, { Location: '/unrelated' }).end();
+        return;
       }
       res.writeHead(200, { 'Content-Type': 'text/html' }).end('<title>Example reading</title>');
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     try {
       const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+      const login = base.replace('127.0.0.1', 'localhost') + '/login';
       const slow = base + '/',
         fast = base + '/fast';
       const urls = scenario === 'close delivered tab' ? [fast, slow] : [slow, fast];
@@ -88,19 +103,21 @@ for (const scenario of [
         await app.command({ type: 'reconcile' });
         expect((await app.state()).jobs[0].occurrence).toEqual(occurrence);
         expect(await closed()).toEqual(before);
+      } else if (scenario === 'late redirect across worker restart') {
+        await app.stopWorker();
       } else if (scenario === 'close delivered tab') {
         await app.page.evaluate((id) => chrome.tabs.remove(id), occurrence.progress[0].tabId!);
-      } else if (scenario === 'replace pending navigation') {
+      } else if (scenario.startsWith('replace')) {
         await app.page.evaluate(async ({ id, url }) => chrome.tabs.update(id, { url }), {
           id: slowId,
           url: base + '/different',
         });
         await expect
           .poll(async () => (await restored()).map((t) => t.url))
-          .toContain(base + '/different');
+          .toContain(base + (scenario === 'replace then delete' ? '/unrelated' : '/different'));
       }
       release.resolve();
-      if (scenario === 'replace pending navigation' || scenario === 'late redirect') {
+      if (scenario.startsWith('replace')) {
         await expect.poll(async () => (await app.state()).jobs[0].status).toBe('recovery');
         expect((await app.state()).history).toHaveLength(0);
         expect((await app.state()).jobs[0].wakeAt).toBe(due);
@@ -112,7 +129,7 @@ for (const scenario of [
           'Page not confirmed. Check your open tabs.',
           'Opened',
         ]);
-        const deleteSchedule = scenario === 'late redirect';
+        const deleteSchedule = scenario === 'replace then delete';
         if (deleteSchedule) {
           for (const width of [1160, 390]) {
             await app.page.setViewportSize({ width, height: 850 });
@@ -186,16 +203,21 @@ for (const scenario of [
         destination,
       ]);
       expect((await restored()).map((t) => t.id)).toEqual(
-        scenario === 'worker restart' ? occurrence.progress.map((p) => p.tabId) : [slowId],
+        scenario !== 'close delivered tab' ? occurrence.progress.map((p) => p.tabId) : [slowId],
       );
       expect((await restored()).map((t) => t.url)).toEqual(
-        scenario === 'worker restart' ? urls : [slow],
+        scenario === 'close delivered tab'
+          ? [slow]
+          : scenario.startsWith('late redirect')
+            ? [login, fast]
+            : urls,
       );
       expect((await app.tabs()).find((t) => t.id === control.tabs![0].id)?.url).toBe(slow);
       expect(requests.filter((p) => p === '/')).toHaveLength(1);
       expect(requests.filter((p) => p === '/fast')).toHaveLength(1);
       expect(await visits(fast)).toBe(fastVisits + 1);
-      expect(await visits(slow)).toBe(slowVisits + 1);
+      if (scenario.startsWith('late redirect')) expect(await visits(login)).toBe(1);
+      else expect(await visits(slow)).toBe(slowVisits + 1);
       const history = await observer.evaluate(() =>
         chrome.history.search({ text: '', maxResults: 1000 }),
       );
@@ -211,23 +233,33 @@ for (const scenario of [
   });
 }
 
-test('an immediate server redirect completes the original wake', async ({ app }) => {
-  let redirect = false;
-  const server = createServer((req, res) => {
-    if (redirect && req.url === '/article') res.writeHead(302, { Location: '/edition' }).end();
-    else res.writeHead(200, { 'Content-Type': 'text/html' }).end('<title>Example edition</title>');
-  });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  try {
-    const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
-    const job = await app.captureWindow([base + '/article']);
-    redirect = true;
-    await app.command({ type: 'wake', ids: [job.id] });
-    await app.waitForUrls([base + '/edition']);
-    expect((await app.state()).history.map((h) => h.job.id)).toEqual([job.id]);
-    expect((await app.state()).jobs).toHaveLength(0);
-  } finally {
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
-});
+for (const redirectType of ['server', 'client'])
+  test(
+    'an immediate ' + redirectType + ' redirect completes the original wake',
+    async ({ app }) => {
+      let redirect = false;
+      const server = createServer((req, res) => {
+        if (redirect && req.url === '/article') {
+          if (redirectType === 'server') res.writeHead(302, { Location: '/edition' }).end();
+          else
+            res
+              .writeHead(200, { 'Content-Type': 'text/html' })
+              .end('<script>location.replace("/edition")</script>');
+        } else
+          res.writeHead(200, { 'Content-Type': 'text/html' }).end('<title>Example edition</title>');
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+        const job = await app.captureWindow([base + '/article']);
+        redirect = true;
+        await app.command({ type: 'wake', ids: [job.id] });
+        await app.waitForUrls([base + '/edition']);
+        expect((await app.state()).history.map((h) => h.job.id)).toEqual([job.id]);
+        expect((await app.state()).jobs).toHaveLength(0);
+      } finally {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  );

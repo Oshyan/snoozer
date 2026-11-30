@@ -2073,6 +2073,12 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
         );
     groupSchedules.input.checked = Boolean(snapshot.settings.groupMatchingSchedules);
     draw();
+    const expandedTrash = new Set(
+      Array.from(
+        trashNotice.querySelectorAll<HTMLDetailsElement>('details[open]'),
+        (el) => el.dataset.rowKey!,
+      ),
+    );
     trashNotice.replaceChildren();
     const { mutate } = viewCommands(snapshot);
     const trash = snapshot.trash.filter((t) => t.expiresAt > Date.now());
@@ -2100,13 +2106,19 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
         () => mutate({ type: 'undo', ids: [picker.value] }, undoMessage),
         'small',
       );
-      restore.disabled = !picker.value;
+      const preview = node('div');
+      const showSelection = () => {
+        const job = trash.find((row) => row.job.id === picker.value)?.job;
+        restore.disabled = !job;
+        preview.replaceChildren(...(job ? [memberList(job, job.id, expandedTrash)] : []));
+      };
+      showSelection();
       picker.addEventListener('change', () => {
         const job = trash.find((item) => item.job.id === picker.value)?.job;
         chosenDeleted = job && { id: job.id, version: selectedVersion(current, job) };
-        restore.disabled = !picker.value;
+        showSelection();
       });
-      trashNotice.append(group('row', label('Recently deleted snooze', picker), restore));
+      trashNotice.append(group('row', label('Recently deleted snooze', picker), restore), preview);
     }
     trashNotice.hidden = !trash.length;
     if (trash.length)

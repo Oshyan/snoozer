@@ -1,4 +1,5 @@
-import { eligibleUrl, matchesDestination, wakeGroup, type Job, type Member } from '../core/model';
+import { WakeNavigations } from './wake-navigation';
+import { matchesDestination, wakeGroup, type Job, type Member } from '../core/model';
 import {
   openPageTab,
   openPageWindow,
@@ -40,6 +41,7 @@ export interface Browser {
     destination: string,
     justRequested: boolean,
   ): Promise<boolean>;
+  witnessedDelivery?(id: number, marker: string): boolean;
   watchPending?(ids: number[]): void;
   find(url: string): Promise<chrome.tabs.Tab[]>;
   finish(job: Job, ids: number[]): Promise<void>;
@@ -52,18 +54,28 @@ export interface Browser {
 }
 export class ChromeBrowser implements Browser {
   private pending = new Set<number>();
-  constructor(private readonly navigationChanged?: () => void) {}
+  private readonly navigations: WakeNavigations;
+  constructor(private readonly navigationChanged?: () => void) {
+    this.navigations = new WakeNavigations((id) => {
+      if (this.pending.has(id)) navigationChanged?.();
+    });
+  }
+  witnessedDelivery(id: number, marker: string) {
+    return this.navigations.get(id, marker)?.delivered === true;
+  }
   private readonly changed = (id: number, change: { url?: string; status?: string }) => {
     if ((change.url || change.status === 'complete') && this.pending.has(id))
       this.navigationChanged?.();
   };
   private readonly removed = (id: number) => {
+    this.navigations.forget(id);
     if (this.pending.has(id)) this.navigationChanged?.();
   };
   watchPending(ids: number[]) {
     if (!this.navigationChanged) return;
     const previous = this.pending;
     this.pending = new Set(ids);
+    this.navigations.retain(this.pending);
     if (!ids.length && previous.size) {
       chrome.tabs.onUpdated.removeListener(this.changed);
       chrome.tabs.onRemoved.removeListener(this.removed);
@@ -243,24 +255,30 @@ export class ChromeBrowser implements Browser {
     destination: string,
     justRequested: boolean,
   ) {
-    const committed = (tab: chrome.tabs.Tab, immediate: boolean) => {
-      if (tab.windowId !== windowId)
+    const committed = (tab: chrome.tabs.Tab) => {
+      if (tab.windowId !== windowId || tab.incognito)
         throw new Error('The destination tab moved to another window.');
-      if (matchesDestination(tab.url, destination)) return true;
-      if (tab.url && eligibleUrl(tab.url)) {
-        if (immediate) return true; // An immediate redirect during the original request.
-        throw new Error(
-          'Chrome opened a different address. Check whether the tab shows the page you wanted.',
-        );
-      }
-      return false;
+      return matchesDestination(tab.url, destination) || this.witnessedDelivery(id, marker);
     };
-    if (justRequested && (await this.waitForTab(id, (tab) => committed(tab, true), 200)))
-      return true;
+    // A brief wait lets fast pages finish in this dispatch. The same evidence
+    // determines delivery on both sides of this scheduling boundary.
+    if (justRequested && (await this.waitForTab(id, committed, 200))) return true;
     const tab = await this.tab(id);
     if (!tab) throw new Error('The destination tab was closed.');
-    if (committed(tab, false)) return true;
-    if (tab.url === marker && matchesDestination(tab.pendingUrl, destination)) return false;
+    if (committed(tab)) return true;
+    if (tab.url === marker && matchesDestination(tab.pendingUrl, destination)) {
+      this.navigations.watch(id, marker, destination, true);
+      return false;
+    }
+    if (tab.url && tab.url !== marker) {
+      // Chrome can update tabs.Tab before delivering the commit event.
+      if (tab.status === 'loading' && this.navigations.get(id, marker)?.following) return false;
+      this.navigations.forget(id);
+      throw new Error(
+        'Chrome opened a different address. Check whether the tab shows the page you wanted.',
+      );
+    }
+    this.navigations.forget(id);
     throw new Error(
       'Chrome has no confirmed or pending destination. Check the tab before resuming.',
     );
@@ -279,7 +297,9 @@ export class ChromeBrowser implements Browser {
       },
       150,
     );
-    return navigateStagedTab(id, windowId, marker, member.url);
+    return navigateStagedTab(id, windowId, marker, member.url, () =>
+      this.navigations.watch(id, marker, member.url),
+    );
   }
   async find(url: string) {
     return (await this.tabs()).filter((t) => t.url === url || t.pendingUrl === url);

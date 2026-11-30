@@ -10,6 +10,7 @@ import type {
 } from './model';
 import {
   activeState,
+  snoozeTitle,
   discardExpiredTrash,
   ARCHIVE_LIMIT_MESSAGE,
   IMPORT_FILE_LIMIT,
@@ -581,7 +582,7 @@ export function importOverlap(incoming: Job[], existing: Job[]) {
       conflicts.push({
         incomingId: job.id,
         existingId: existingIds[0],
-        title: job.title || job.members[0]?.title || 'Imported snooze',
+        title: snoozeTitle(job) || job.members[0]?.title || 'Imported snooze',
       });
   }
   return { matches, conflicts };

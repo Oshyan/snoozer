@@ -1,5 +1,6 @@
 import {
   MAX_JOBS,
+  windowTitle,
   canManageSchedule,
   canOpenRecoveryMember,
   memberDelivered,
@@ -1118,7 +1119,7 @@ export class Engine {
         id: id(),
         revision: 0,
         kind: bundle ? 'window' : 'tab',
-        title: bundle ? `${part.length} snoozed tabs` : part[0].title,
+        title: bundle ? windowTitle(part) : part[0].title,
         members: part,
         wakeAt: r.wakeAt,
         createdAt: this.now(),
@@ -1357,6 +1358,11 @@ export class Engine {
     )
       return original;
   }
+  private memberMarker(occurrence: NonNullable<Job['occurrence']>, index: number) {
+    return occurrence.anchor.startsWith('about:blank#') && index === (occurrence.anchorMember ?? 0)
+      ? occurrence.anchor
+      : occurrence.progress[index].marker;
+  }
   private async recordLateDeliveries(s: State) {
     const recovering = s.jobs.filter(hasRecoveryDeliveries);
     if (!recovering.length) return;
@@ -1377,7 +1383,8 @@ export class Engine {
           tab &&
           !tab.incognito &&
           tab.windowId === occurrence.windowId &&
-          matchesDestination(tab.url, job.members[index].url)
+          (matchesDestination(tab.url, job.members[index].url) ||
+            this.browser.witnessedDelivery?.(progress.tabId!, this.memberMarker(occurrence, index)))
         ) {
           progress.phase = 'done';
           delivered = true;
@@ -1471,14 +1478,12 @@ export class Engine {
         await this.browser.forgetBirth?.(p.marker);
       }
     }
-    const markerAt = (p: Progress, index: number) =>
-      sharedAnchor && index === anchorIndex ? o.anchor : p.marker;
     const observe = (p: Progress, index: number, justRequested: boolean) =>
       this.browser
         .confirmNavigation(
           p.tabId!,
           o.windowId!,
-          markerAt(p, index),
+          this.memberMarker(o, index),
           j.members[index].url,
           justRequested,
         )
@@ -1498,7 +1503,7 @@ export class Engine {
       if (failure !== undefined) break;
       if (memberDelivered(p) || observations.has(p)) continue;
       const member = j.members[index];
-      const expectedMarker = markerAt(p, index);
+      const expectedMarker = this.memberMarker(o, index);
       let tab: chrome.tabs.Tab | undefined;
       try {
         tab = p.tabId === undefined ? undefined : await this.browser.tab(p.tabId);
@@ -1512,7 +1517,9 @@ export class Engine {
       }
       const alreadyRequested =
         (p.phase === 'navigating' || p.phase === 'loading') &&
-        (matchesDestination(tab.url, member.url) || matchesDestination(tab.pendingUrl, member.url));
+        (matchesDestination(tab.url, member.url) ||
+          matchesDestination(tab.pendingUrl, member.url) ||
+          this.browser.witnessedDelivery?.(p.tabId!, expectedMarker));
       if (!alreadyRequested && (tab.pendingUrl || tab.url) !== expectedMarker) {
         failure = 'A destination tab changed before restoration finished. It was left untouched.';
         break;

@@ -1,3 +1,5 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { readFile, writeFile } from 'node:fs/promises';
 import { emptyState } from '../../src/core/model';
 import { reboundDeadline } from '../../src/core/recurrence';
@@ -380,3 +382,56 @@ for (const surface of ['Scheduled', 'History'] as const) {
     expect(final.trash.map((item) => item.job.id)).toEqual([first.id]);
   });
 }
+
+test('captured windows keep recognizable names from the chooser through History and selective Trash restore', async ({
+  app,
+}) => {
+  const page = app.page;
+  const popupUrl = 'chrome-extension://' + app.id + '/popup.html';
+  const server = createServer((req, res) => {
+    const title =
+      req.url === '/Fieldwork' ? 'Fieldwork' : req.url === '/Sketches' ? 'Sketches' : 'Index';
+    res.writeHead(200, { 'Content-Type': 'text/html' }).end('<title>' + title + '</title>');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/';
+  try {
+    const titles = [];
+    for (const name of ['Fieldwork', 'Sketches']) {
+      const urls = ['Index', name].map((label) => base + label);
+      const win = await app.createWindow([...urls, popupUrl]);
+      const target = (await app.tabs()).find((t) => t.windowId === win.id && t.url === urls[1])!;
+      await page.evaluate((id) => chrome.tabs.update(id, { active: true }), target.id!);
+      const popup = app.context.pages().find((p) => p.url() === popupUrl && !p.isClosed())!;
+      await popup.reload();
+      await popup.getByRole('combobox', { name: 'Tabs to snooze' }).selectOption('window');
+      await popup.locator('[data-preset="tomorrow"]').click();
+      await expect(popup.getByRole('status')).toContainText('Saved for');
+      await popup.close();
+      const title = name + ' · Index';
+      titles.push(title);
+      await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+    }
+    await page.getByLabel('Select visible').check();
+    await page
+      .locator('.bulk-actions')
+      .getByRole('button', { name: 'Delete', exact: true })
+      .click();
+    const picker = page.getByLabel('Recently deleted snooze');
+    for (const title of titles) {
+      const option = picker.getByRole('option', { name: new RegExp(title) });
+      await picker.selectOption((await option.getAttribute('value')) as string);
+      const details = page.locator('.trash-actions details');
+      await details.locator('summary').click();
+      await expect(details.locator('ol')).toContainText(base + title.split(' · ')[0]);
+    }
+    await page.getByRole('button', { name: 'Restore as paused', exact: true }).click();
+    await expect(page.getByRole('heading', { name: titles[1], exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'History', exact: true }).click();
+    for (const title of titles)
+      await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

@@ -36,9 +36,18 @@ it('keeps original evidence in exports while projecting jobs, trash and history 
   const job = {
     id: 'example',
     revision: 0,
-    title: 'Example',
-    kind: 'tab' as const,
-    members: [],
+    title: '2 snoozed tabs',
+    kind: 'window' as const,
+    members: [
+      { id: 'one', title: '', url: 'https://example.com/notes', pinned: false, active: false },
+      {
+        id: 'two',
+        title: 'Reading list',
+        url: 'https://example.com/list',
+        pinned: false,
+        active: true,
+      },
+    ],
     status: 'paused' as const,
     wakeAt: 1,
     createdAt: 1,
@@ -73,10 +82,14 @@ it('keeps original evidence in exports while projecting jobs, trash and history 
   const view = (await exchange({ type: 'state' })).state;
   for (const row of [view.jobs[0], view.trash[0].job, view.history[0].job]) {
     expect(row.id).toBe(job.id);
+    expect(row.title).toBe('Reading list · example.com/notes');
     expect(row).not.toHaveProperty('provenance');
     expect(row).not.toHaveProperty('restoreJournals');
   }
   expect(view.quarantine[0].raw).toBeNull();
   expect((await exchange({ type: 'export' })).data.state).toEqual(state);
+  expect(job.title).toBe('2 snoozed tabs');
+  job.title = 'My reading window';
+  expect((await exchange({ type: 'state' })).state.jobs[0].title).toBe(job.title);
   expect(state.jobs[0].provenance).toEqual({ original: 'synthetic saved metadata' });
 });

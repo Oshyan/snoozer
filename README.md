@@ -53,7 +53,7 @@ Opening a saved URL directly works well for an uninterrupted wake. Now say you a
 
 Snoozer gives each new tab a unique temporary address, records the tab ID Chrome assigns it, and opens the saved page in that same tab. If the worker stops between those steps, Snoozer can pick up where it left off. For a repeating window, it also saves which tabs have opened and advances the schedule once the occurrence is complete.
 
-The tradeoff is an extra navigation per tab. One slow site can keep its wake pending while the other pages are already usable. If Chrome restarts mid-restore, or a pending tab lands elsewhere and Snoozer can’t tell why, **Recovery** lets you review what opened before deciding whether to retry.
+The tradeoff is an extra navigation per tab. One slow site can keep its wake pending while the other pages are already usable. A sign-in redirect counts as a successful wake when Chrome confirms it came from the saved page’s navigation. If Chrome restarts mid-restore, or a pending tab lands elsewhere and Snoozer can’t tell why, **Recovery** lets you review what opened before deciding whether to retry.
 
 ## Install from source
 

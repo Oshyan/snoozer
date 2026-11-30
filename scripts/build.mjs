@@ -38,6 +38,7 @@ await writeFile(
       permissions: [
         'storage',
         'tabs',
+        'webNavigation',
         'alarms',
         'notifications',
         'contextMenus',

@@ -34,15 +34,12 @@ for (const paused of [false, true]) {
     async ({ app }) => {
       const url = 'https://example.com/library/article';
       const other = 'https://example.com/library/index';
-      const login = 'https://example.com/account/sign-in';
+      const replacement = 'https://example.com/other-page';
       const job = await app.captureWindow([url, other], true);
       const release = Promise.withResolvers<void>();
-      let redirect = true;
       await app.context.route(url, async (route) => {
-        if (redirect) {
-          await release.promise;
-          await route.fulfill({ status: 302, headers: { location: login } });
-        } else await route.fulfill({ contentType: 'text/html', body: '<title>Article</title>' });
+        await release.promise;
+        await route.fulfill({ contentType: 'text/html', body: '<title>Article</title>' });
       });
       if (paused) {
         await app.command({ type: 'pause', ids: [job.id], paused: true });
@@ -54,6 +51,12 @@ for (const paused of [false, true]) {
         await expect
           .poll(async () => (await app.state()).jobs[0].occurrence?.progress.map((p) => p.phase))
           .toEqual(['loading', 'done']);
+        const restoringTab = (await app.state()).jobs[0].occurrence!.progress[0].tabId!;
+        await app.page.evaluate(({ id, url }) => chrome.tabs.update(id, { url }), {
+          id: restoringTab,
+          url: replacement,
+        });
+        await app.waitForUrls([replacement]);
       } finally {
         release.resolve();
       }
@@ -73,11 +76,10 @@ for (const paused of [false, true]) {
       );
       const missing = editor.getByRole('button', { name: url, exact: true });
       await expect(missing).toBeVisible();
-      const signin = app.context.pages().find((p) => p.url() === login)!;
-      redirect = false;
+      const diverted = app.context.pages().find((p) => p.url() === replacement)!;
       if (paused) {
         const destination = (await app.state()).jobs[0].occurrence!.windowId;
-        await signin.close();
+        await diverted.close();
         await expect(
           editor.getByRole('button', { name: 'Finish opening the tabs' }),
         ).toHaveAccessibleDescription(/open the missing page/);
@@ -90,7 +92,7 @@ for (const paused of [false, true]) {
           .map((t) => t.windowId);
         expect(windows).toEqual([destination, destination]);
       } else {
-        await signin.goto(url);
+        await diverted.goto(url);
         await expect
           .poll(async () => (await app.state()).jobs[0].occurrence!.progress.map((p) => p.phase))
           .toEqual(['done', 'done']);

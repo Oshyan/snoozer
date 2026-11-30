@@ -10,6 +10,8 @@ Save tabs or windows you choose and reopen them at a one-time or recurring wake 
 
 **tabs**. Read the titles and addresses of the tabs you select, including the members of a selected window. During an interrupted wake, inspect open tabs for Snoozer’s own restore markers so the extension can identify work already completed.
 
+**webNavigation**. Confirm that Chrome committed the saved page or followed its redirect in the specific tab Snoozer is waking. This lets sign-in redirects complete while keeping an unrelated navigation available for review.
+
 **alarms**. Schedule the next wake and periodically check for due or interrupted snoozes when the background worker resumes.
 
 **notifications**. When notifications are enabled, announce completed wakes and link directly to Recovery the first time an interrupted snooze needs attention. A failed shortcut or context-menu capture can also display an error notification.

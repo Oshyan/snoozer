@@ -6,6 +6,8 @@ Snoozer saves the information it needs to reopen tabs and windows when you ask. 
 
 When you open the popup, Snoozer reads tab information to show which page or selection you are scheduling. When you snooze a tab, link, or window, it saves the page address and title, the wake time, and any repeat rule and time zone. For windows and tab bundles it can also save tab order, pins, the active tab, group names and colors, and window size and position. If you enable Chrome’s file URL access, a saved address can include a local file path.
 
+During a wake, Snoozer observes top-level navigation in the tabs it is restoring to recognize redirects, including sign-in pages. These observations are temporary and stay on your device.
+
 Snoozer checks open tabs during recovery so it can recognize pages it has already reopened. It keeps temporary browser identifiers, local recovery records, settings, and a history of completed wakes according to your settings. It does not read page bodies, form entries, passwords, or Chrome’s browsing-history database.
 
 ## Where the information goes

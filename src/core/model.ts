@@ -33,6 +33,37 @@ export type Member = {
     collapsed: boolean;
   };
 };
+// Prefer the page that was active at capture, followed by a different page
+// in tab-strip order. Keep even very long document titles usable in a picker.
+export function windowTitle(members: readonly Member[]): string {
+  const labels = new Set<string>();
+  const add = (member: Member) => {
+    let title = member.title.trim();
+    if (!title || title === member.url) {
+      const url = new URL(member.url);
+      title =
+        url.protocol === 'file:'
+          ? url.pathname.split('/').pop() || member.url
+          : url.hostname + (url.pathname === '/' ? '' : url.pathname);
+    }
+    labels.add(title.length > 55 ? title.slice(0, 54).trimEnd() + '…' : title);
+  };
+  const active = members.find((member) => member.active);
+  if (active) add(active);
+  for (const member of members) {
+    if (labels.size === 2) break;
+    add(member);
+  }
+  const more = members.length - labels.size;
+  return [...labels].join(' · ') + (more ? ` (+${more} more)` : '');
+}
+
+export function snoozeTitle(job: Job): string {
+  return job.kind === 'window' && (!job.title || job.title === `${job.members.length} snoozed tabs`)
+    ? windowTitle(job.members)
+    : job.title;
+}
+
 export function wakeGroup(member: Member): Member['group'] {
   return member.pinned ? undefined : member.group;
 }
