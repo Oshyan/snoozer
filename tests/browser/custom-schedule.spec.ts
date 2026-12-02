@@ -58,7 +58,7 @@ for (const pattern of ['daily', 'weekly', 'monthly', 'yearly', 'interval', 'hour
         await popup.getByRole('button', { name: 'Save shortcuts', exact: true }).click();
         await popup.getByRole('button', { name: /^Reading reminder/ }).click();
       } else {
-        await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
+        await popup.getByRole('button', { name: 'Snooze', exact: true }).click();
       }
       await expect(popup.getByRole('status')).toContainText('Saved for');
       const job = (await app.state()).jobs.find((j) => j.members[0].url === source.url())!;
@@ -83,7 +83,7 @@ test('a custom wake warns immediately, keeps the chosen time, and expires while 
   await calendar.getByRole('button', { name: 'Today', exact: true }).click();
   const date = popup.getByLabel('Wake date', { exact: true });
   const time = popup.getByLabel('Wake time', { exact: true });
-  const submit = popup.getByRole('button', { name: 'Snooze with this schedule' });
+  const submit = popup.getByRole('button', { name: 'Snooze', exact: true });
   const warning = popup.locator('.schedule-confirmation .date-preview.error');
   await expect(time).toHaveValue('09:00');
   await expect(date).toHaveValue('2030-06-10');
@@ -186,7 +186,7 @@ test('custom scheduling picks a city, changes days in one click and saves the se
   await repeat.uncheck();
   await expect(custom.getByLabel('Wake time', { exact: true })).toHaveValue('14:51');
   await popup.getByRole('main').screenshot({ path: testInfo.outputPath('custom-schedule.png') });
-  await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
+  await popup.getByRole('button', { name: 'Snooze', exact: true }).click();
   await expect(popup.getByRole('status')).toContainText('Saved for');
   const jobs = (await app.state()).jobs;
   expect(jobs).toHaveLength(1);
@@ -293,7 +293,7 @@ test('shortcuts preview their actual month and calendar picks edit a draft until
   await date.fill(iso);
   await expect(calendar.locator('[aria-pressed="true"]')).toHaveAttribute('data-date', iso);
   const disclosure = popup.locator('.custom-schedule summary');
-  const confirm = popup.getByRole('button', { name: 'Snooze with this schedule' });
+  const confirm = popup.getByRole('button', { name: 'Snooze', exact: true });
   await disclosure.click();
   await expect(confirm).toBeHidden();
   await tomorrow.hover();
@@ -301,7 +301,7 @@ test('shortcuts preview their actual month and calendar picks edit a draft until
   await disclosure.click();
   await expect(date).toHaveValue(iso);
   await popup.setViewportSize({ width: 420, height: 350 });
-  await popup.evaluate(() => window.scrollTo(0, 0));
+  await disclosure.scrollIntoViewIfNeeded();
   await expect(confirm).toBeInViewport({ ratio: 1 });
   await confirm.click();
   await expect(popup.getByRole('status')).toContainText('Saved for');
@@ -412,7 +412,7 @@ test('a linked morning is reviewed before capture and its alarm follows later ch
     .selectOption('morning');
   const clock = popup.getByLabel('Time', { exact: true });
   await expect(clock).toHaveValue('08:00');
-  const submit = popup.getByRole('button', { name: 'Snooze with this schedule' });
+  const submit = popup.getByRole('button', { name: 'Snooze', exact: true });
   await app.command({ type: 'settings', patch: { morning: '09:00' } });
   await submit.click();
   await expect(popup.getByRole('status')).toContainText('updated wake time');
@@ -493,7 +493,7 @@ test('a chosen start day supplies repeat patterns and preserves explicit edits',
   await expect(weekdays.getByLabel('Sat')).toBeChecked();
   await pattern.selectOption('daily');
   await start.fill(day);
-  await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
+  await popup.getByRole('button', { name: 'Snooze', exact: true }).click();
   await expect
     .poll(async () => (await app.state()).jobs[0]?.wakeAt)
     .toBe(Date.parse(day + 'T09:00Z'));
@@ -541,7 +541,7 @@ test('typing, shortcuts and calendar cells all edit the active start date across
   await repeat.check();
   await pattern.selectOption('interval');
   await expectDay(24);
-  await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
+  await popup.getByRole('button', { name: 'Snooze', exact: true }).click();
   await expect(popup.getByRole('status')).toContainText('Saved for');
   const [saved] = (await app.state()).jobs;
   expect(saved.recurrence).toMatchObject({
@@ -600,7 +600,7 @@ test('calendar selection stays on the chosen weekly start while preview and save
   await expect(popup.getByLabel('Start on or after')).toHaveValue('2035-06-25');
   await expect(cal.locator('[aria-pressed=true]')).toHaveAttribute('data-date', '2035-06-25');
   await expect(cal.locator('[data-date="2035-06-25"]')).toBeFocused();
-  await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
+  await popup.getByRole('button', { name: 'Snooze', exact: true }).click();
   await expect
     .poll(async () => (await app.state()).jobs[0]?.recurrence?.startDate)
     .toBe('2035-06-25');

@@ -201,3 +201,57 @@ test('a reviewed capture decision expires when the evidence changes', async ({ a
     tabs[1].id,
   ]);
 });
+
+test('Recovery observes every missing original without closing surviving tabs, then wakes the window once', async ({
+  app,
+}) => {
+  const urls = ['editor', 'reference', 'notes'].map((name) => 'https://example.com/' + name);
+  const original = await app.createWindow(urls);
+  const editor = app.context.pages().find((p) => p.url() === urls[0])!;
+  await editor.evaluate(() => {
+    document.body.innerHTML = '<textarea></textarea>';
+    document.querySelector('textarea')!.oninput = () => {
+      window.onbeforeunload = (e) => {
+        e.preventDefault();
+        e.returnValue = '';
+      };
+    };
+  });
+  await editor.locator('textarea').pressSequentially('Draft');
+  editor.once('dialog', (d) => d.dismiss());
+  await app.command({
+    type: 'capture',
+    request: {
+      scope: 'window',
+      windowId: original.id!,
+      requestId: 'window-with-draft',
+      wakeAt: Date.now() + 12000,
+    },
+  });
+  await expect.poll(async () => (await app.state()).jobs[0]?.status).toBe('recovery');
+  await app.stopWorker();
+  await app.context
+    .pages()
+    .find((p) => p.url() === urls[2])!
+    .close();
+  await expect
+    .poll(async () => (await app.state()).jobs[0].capture?.sources.map((s) => s.closed))
+    .toEqual([false, false, true]);
+  expect((await app.tabs()).filter((t) => t.windowId === original.id).map((t) => t.url)).toEqual(
+    urls.slice(0, 2),
+  );
+  await editor.evaluate(() => (window.onbeforeunload = null));
+  await app.page.evaluate((id) => chrome.windows.remove(id), original.id!);
+  // Wait for the scheduled alarm itself, including time still left before the deadline.
+  await expect
+    .poll(async () => (await app.state()).history.some((entry) => entry.action === 'woke'), {
+      timeout: 35000,
+    })
+    .toBe(true);
+  const final = await app.state();
+  expect(final.jobs).toHaveLength(0);
+  expect(final.history.filter((h) => h.action === 'woke')).toHaveLength(1);
+  const opened = (await app.tabs()).filter((t) => urls.includes(t.url ?? ''));
+  expect(opened.map((t) => t.url)).toEqual(urls);
+  expect(new Set(opened.map((t) => t.windowId)).size).toBe(1);
+});

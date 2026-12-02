@@ -144,7 +144,9 @@ export class Engine {
     const active = s.jobs.filter(
       (j) => (j.status === 'scheduled' && !j.wakeOnStartup) || j.status === 'restoring',
     );
-    const recoverySession = s.jobs.some(hasRecoveryDeliveries)
+    const recoverySession = s.jobs.some(
+      (j) => hasRecoveryDeliveries(j) || (j.status === 'recovery' && j.capture),
+    )
       ? await this.browser.session()
       : undefined;
     await this.browser.watchPending?.(
@@ -154,10 +156,8 @@ export class Engine {
             .filter((p) => awaitingDelivery(p) || p.preparingSince !== undefined)
             .map((p) => p.tabId!);
         if (j.status !== 'recovery') return [];
-        if (j.capture)
-          return j.capture.sources
-            .filter((source) => source.closeAttempt)
-            .map((source) => source.id);
+        if (j.capture && j.capture.session === recoverySession)
+          return j.capture.sources.filter((source) => !source.closed).map((source) => source.id);
         const occurrence = j.occurrence;
         return occurrence &&
           occurrence.windowId !== undefined &&
@@ -536,7 +536,7 @@ export class Engine {
           (j) =>
             j.status === 'restoring' ||
             j.status === 'capturing' ||
-            (j.status === 'recovery' && j.capture?.sources.some((source) => source.closeAttempt)),
+            (j.status === 'recovery' && j.capture),
         );
         const pending = s.jobs
           .filter(
@@ -569,20 +569,22 @@ export class Engine {
       }
       case 'pause':
       case 'activate': {
-        if ((c.type === 'activate' || !c.paused) && this.refreshDeadlines(s)) {
+        const status = c.type === 'pause' && c.paused ? 'paused' : 'scheduled';
+        if (status === 'scheduled' && this.refreshDeadlines(s)) {
           await this.save(s);
           assertReviewedView(s, c);
         }
         let session = s.browserStartup;
-        const jobs = this.select(s, c.ids);
-        if (c.type === 'activate' || !c.paused)
+        const jobs = this.select(s, c.ids).filter((job) => job.status !== status);
+        if (!jobs.length) break;
+        if (status === 'scheduled')
           await this.requireDestinationAccess(jobs.flatMap((job) => job.members));
         for (const j of jobs) {
           this.mutable(j);
-          if ((c.type === 'activate' || !c.paused) && !eligibleDeadline(j))
+          if (status === 'scheduled' && !eligibleDeadline(j))
             throw new Error('Edit the next wake or its cutoff before activating this schedule.');
           delete j.statusBeforeRestore;
-          j.status = c.type === 'pause' && c.paused ? 'paused' : 'scheduled';
+          j.status = status;
           if (j.wakeOnStartup) j.startupSession = session ??= await this.browser.session();
           j.revision++;
           j.updatedAt = this.now();
@@ -1209,10 +1211,7 @@ export class Engine {
         if (receiptPending) await this.save(s);
         throw error;
       }
-      if (decision === 'wait') {
-        if (receiptPending) await this.save(s);
-        return;
-      }
+      if (decision === 'wait') continue;
       if (typeof decision === 'object') {
         await this.recovery(s, j, decision.review);
         return;
@@ -1258,6 +1257,11 @@ export class Engine {
       source.closed = true;
       delete source.closeAttempt;
       receiptPending = true;
+    }
+    // Observation may confirm later siblings while an earlier source is still open.
+    if (capture.sources.some((source) => !source.closed)) {
+      if (receiptPending) await this.save(s);
+      return;
     }
     delete j.capture;
     j.status = 'scheduled';

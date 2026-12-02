@@ -147,7 +147,7 @@ test('the Undo picker distinguishes ordinary startup captures by their actual tr
     await p.goto('chrome-extension://' + app.id + '/popup.html');
     await p.getByText('Custom date or recurring snooze', { exact: true }).click();
     await p.getByLabel('Wake trigger').selectOption(trigger);
-    await p.getByRole('button', { name: 'Snooze with this schedule' }).click();
+    await p.getByRole('button', { name: 'Snooze', exact: true }).click();
     await expect(p.getByRole('status')).toContainText('Saved for');
     await p.close();
   }

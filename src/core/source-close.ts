@@ -54,7 +54,6 @@ export async function inspectSource(
   observing: boolean,
   explicitResume: boolean,
 ): Promise<'closed' | 'wait' | 'close' | { review: string }> {
-  if (observing && !source.closeAttempt) return 'wait';
   if (capture.session !== (await browser.session()))
     return observing
       ? 'wait'

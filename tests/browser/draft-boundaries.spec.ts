@@ -76,7 +76,7 @@ test('repeat modes preserve the chosen clock, and the annual preview distinguish
   await popup.getByRole('combobox', { name: 'Pattern' }).selectOption('yearly');
   const years = (await popup.locator('#schedule-preview').innerText()).match(/\b\d{4}\b/g);
   expect(new Set(years).size).toBe(2);
-  await popup.getByRole('button', { name: 'Snooze with this schedule' }).click();
+  await popup.getByRole('button', { name: 'Snooze', exact: true }).click();
   await expect.poll(async () => (await app.state()).jobs[0]?.recurrence?.time).toBe(morning);
 });
 

@@ -15,7 +15,11 @@ import { archiveHeader } from '../core/archive-stream';
 import { archivePort, recoveryPort, saveArchiveFile } from '../platform/archive-port';
 import { datasetGeneration, jobVersion, recoveryVersion, reviewedView } from '../core/view-command';
 import { readBrowserSession } from '../platform/browser';
-import { captureTarget, type CaptureBinding } from '../platform/capture-target';
+import {
+  captureTarget,
+  selectionForCapture,
+  type CaptureBinding,
+} from '../platform/capture-target';
 import { importDisplayZone, recurrenceKey, recoverySessionMessage } from '../core/model';
 import { sendCommand } from '../platform/command-port';
 import {
@@ -196,19 +200,27 @@ function select(options: [string, string][], value: string): HTMLSelectElement {
   return e;
 }
 let resultAction: HTMLButtonElement | undefined;
+let pendingWakeFeedback:
+  | { ids: Set<string>; seriesCount: number; generation: ReturnType<typeof datasetGeneration> }
+  | undefined;
+
 function feedback(message: string, error = false): void {
+  pendingWakeFeedback = undefined;
   if (message !== statusMessage || error) {
     resultAction?.remove();
     resultAction = undefined;
   }
   statusMessage = message;
+  status.classList.toggle('error', error);
+  renderStatus();
+}
+function renderStatus() {
   status.textContent = [
-    message || (hasDraft('Settings') ? 'Settings have unsaved changes.' : ''),
+    statusMessage || (hasDraft('Settings') ? 'Settings have unsaved changes.' : ''),
     maintenanceWarning,
   ]
     .filter(Boolean)
     .join(' ');
-  status.classList.toggle('error', error);
 }
 async function run(action: () => void | Promise<void>, b?: HTMLButtonElement): Promise<void> {
   if (b?.ariaBusy === 'true') return;
@@ -263,7 +275,7 @@ async function send(
   }
   if (!['state', 'export', 'backups', 'preview-import'].includes(command.type)) {
     maintenanceWarning = response.warning || '';
-    feedback(statusMessage, status.classList.contains('error'));
+    renderStatus();
   }
   if (wakeKey) pendingWakeRequests.delete(wakeKey);
   if (response.state) {
@@ -287,6 +299,7 @@ async function send(
       for (const id of selected.keys()) if (!valid.has(id)) selected.delete(id);
     }
     state = response.state;
+    if (pendingWakeFeedback) showWakeFeedback(pendingWakeFeedback, state);
     if (popup) {
       updateRecoveryLink();
       updateCaptureFeedback?.(state);
@@ -408,6 +421,38 @@ async function mutate(command: ReviewedCommand, message: string): Promise<void> 
   }
 }
 
+function showWakeFeedback(request: NonNullable<typeof pendingWakeFeedback>, snapshot: State) {
+  if (datasetGeneration(snapshot) !== request.generation) return feedback('');
+  const remaining = snapshot.jobs.filter((j) => request.ids.has(j.id));
+  if (remaining.some(needsRecovery))
+    return feedback(
+      'Some tabs need recovery. Their saved records remain available in Recovery.',
+      true,
+    );
+  if (remaining.some((j) => j.status === 'restoring')) {
+    feedback('Wake started. Chrome is still opening the saved tabs.');
+    pendingWakeFeedback = request;
+    return;
+  }
+  const paused = remaining.filter((j) => j.status === 'paused').length;
+  const ended = request.seriesCount - remaining.length;
+  if (request.ids.size === 1) {
+    if (ended) return feedback('Opened the final occurrence. This repeat schedule has ended.');
+    if (paused) return feedback('Opened now. This repeat schedule is still paused.');
+    if (remaining.length)
+      return feedback('Opened now. Next wake: ' + wakeLabel(remaining[0]) + '.');
+    return feedback('Snooze opened.');
+  }
+  const details = [
+    ended && `${ended} ended`,
+    paused && `${paused} paused`,
+    remaining.length > paused && `${remaining.length - paused} scheduled`,
+  ]
+    .filter(Boolean)
+    .join(', ');
+  feedback('Selected snoozes opened.' + (details ? ' Repeat schedules: ' + details + '.' : ''));
+}
+
 // Bind a control to the snapshot from which it was drawn, including across async confirmations.
 function viewCommands(view: State | undefined) {
   const bound = (c: Command): ReviewedCommand => ({ ...c, reviewed: reviewedView(view, c) });
@@ -415,35 +460,15 @@ function viewCommands(view: State | undefined) {
     send: (c: Command) => send(bound(c)),
     wake: async (c: Extract<Command, { type: 'wake' }>) => {
       const selected = new Set(c.ids);
-      const series =
-        view?.jobs.filter((j) => selected.has(j.id) && (j.recurrence || j.startupRecurring)) ?? [];
-      const response = await applyListAction(bound(c));
-      if (!response.state) throw new Error('Open Scheduled tabs to check the result.');
-      const remaining = response.state.jobs.filter((j) => selected.has(j.id));
-      if (remaining.some(needsRecovery))
-        return feedback(
-          'Some tabs need recovery. Their saved records remain available in Recovery.',
-          true,
-        );
-      if (remaining.some((j) => j.status === 'restoring'))
-        return feedback('Wake started. Chrome is still opening the saved tabs.');
-      const paused = remaining.filter((j) => j.status === 'paused').length;
-      const ended = series.length - remaining.length;
-      if (selected.size === 1) {
-        if (ended) return feedback('Opened the final occurrence. This repeat schedule has ended.');
-        if (paused) return feedback('Opened now. This repeat schedule is still paused.');
-        if (remaining.length)
-          return feedback('Opened now. Next wake: ' + wakeLabel(remaining[0]) + '.');
-        return feedback('Snooze opened.');
-      }
-      const details = [
-        ended && `${ended} ended`,
-        paused && `${paused} paused`,
-        remaining.length > paused && `${remaining.length - paused} scheduled`,
-      ]
-        .filter(Boolean)
-        .join(', ');
-      feedback('Selected snoozes opened.' + (details ? ' Repeat schedules: ' + details + '.' : ''));
+      const request = {
+        ids: selected,
+        seriesCount:
+          view?.jobs.filter((j) => selected.has(j.id) && (j.recurrence || j.startupRecurring))
+            .length ?? 0,
+        generation: datasetGeneration(view),
+      };
+      await applyListAction(bound(c));
+      showWakeFeedback(request, state);
     },
     mutate: (c: Exclude<Command, { type: 'wake' }>, message: string) => mutate(bound(c), message),
   };
@@ -970,9 +995,12 @@ async function renderPopup(): Promise<void> {
   const { send } = viewCommands(state);
   const [binding, commands] = await Promise.all([popupTarget(), chrome.commands.getAll()]);
   void updateToolbarTooltip(commands);
-  let scope: 'tab' | 'selected' | 'window' = 'tab';
+  const { tabs: selectedTabs } = await selectionForCapture(binding);
+  let scope: 'tab' | 'selected' | 'window' =
+    selectedTabs.length > 1 && selectedTabs.some((tab) => tab.id === binding.tabId)
+      ? 'selected'
+      : 'tab';
   const bundle = checkbox('Wake selected tabs together in a new window');
-  bundle.label.hidden = true;
   const main = node('main', '', 'popup');
   const manage = node('a', 'Scheduled tabs', 'button small');
   manage.href = chrome.runtime.getURL('dashboard.html');
@@ -1045,12 +1073,13 @@ async function renderPopup(): Promise<void> {
     scope,
   );
   scopePicker.setAttribute('aria-label', 'Tabs to snooze');
-  scopePicker.addEventListener('change', () => {
+  const updateScope = () => {
     scope = scopePicker.value as typeof scope;
     bundle.label.hidden = scope !== 'selected';
     context.hidden = scope !== 'tab' || !binding.title;
-  });
-  context.hidden = !binding.title;
+  };
+  scopePicker.addEventListener('change', updateScope);
+  updateScope();
   main.append(group('capture-context', scopePicker, context, bundle.label));
   let captureState: 'ready' | 'saving' | 'saved' = 'ready';
   const captureRequests = new Map<string, string>();
@@ -1170,7 +1199,7 @@ async function renderPopup(): Promise<void> {
           undefined,
           last,
         ),
-      'small primary repeat-last capture-submit',
+      'small repeat-last capture-submit',
     );
     try {
       wakeAt = repeatWakeAt(last, state.settings);
@@ -1188,6 +1217,7 @@ async function renderPopup(): Promise<void> {
       repeatLastButton.disabled = true;
       repeatLastButton.title = error instanceof Error ? error.message : 'Choose a new schedule.';
     }
+    repeatLastButton.prepend(shortcutIcon('repeat'));
     repeatLast = repeatLastButton;
     repeatDescription = repeatLastButton.title;
     actions.append(repeatLastButton);
@@ -1421,8 +1451,7 @@ async function renderPopup(): Promise<void> {
       quick.scrollTop += overflow.getBoundingClientRect().top - quick.getBoundingClientRect().top;
   });
   function revealDateFields(): void {
-    // Chrome sizes its toolbar bubble after the disclosure opens. Only scroll the portion
-    // of the one-time form actually covered by the pinned confirmation.
+    // Let Chrome resize its bubble before revealing the date fields on a short screen.
     requestAnimationFrame(() =>
       requestAnimationFrame(() => {
         if (
@@ -1432,20 +1461,18 @@ async function renderPopup(): Promise<void> {
           schedule.element.querySelector('.recurrence-fields:not([hidden])')
         )
           return;
-        const footerTop = footer.getBoundingClientRect().top;
-        const overlap = schedule.element.getBoundingClientRect().bottom + 6 - footerTop;
-        if (footerTop > 0 && overlap > 0) window.scrollBy(0, Math.ceil(overlap));
+        const overlap = schedule.element.getBoundingClientRect().bottom + 4 - window.innerHeight;
+        if (overlap > 0) window.scrollBy(0, Math.ceil(overlap));
       }),
     );
   }
   const confirmation = group('schedule-confirmation');
-  const footer = group('popup-footer', confirmation, status);
-  custom.append(node('summary', 'Custom date or recurring snooze'));
+  custom.append(node('summary', 'Custom date or recurring snooze'), confirmation);
   function ensureForm(): ReturnType<typeof scheduleForm> {
     if (schedule) return schedule;
     const form = node('form', '', 'stack');
     form.id = 'popup-schedule';
-    const submit = node('button', 'Snooze with this schedule', 'primary capture-submit');
+    const submit = node('button', 'Snooze', 'primary capture-submit');
     submit.type = 'submit';
     submit.setAttribute('form', form.id);
     let saving = false;
@@ -1505,7 +1532,7 @@ async function renderPopup(): Promise<void> {
   });
   calendar.element.append(quickDates);
   main.append(group('snooze-layout', quick, group('date-column', calendar.element, custom)), panel);
-  main.append(footer);
+  main.append(status);
   root.replaceChildren(main);
   updateRecoveryLink();
 }
@@ -1603,7 +1630,7 @@ function renderDashboard(): void {
   page.append(content, status);
   if (resultAction) page.append(resultAction);
   root.replaceChildren(page);
-  feedback(statusMessage, status.classList.contains('error'));
+  renderStatus();
 }
 
 function savedAddress(url: string): HTMLElement {
@@ -1758,18 +1785,23 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     const actions = group('row bulk-actions');
     actions.classList.toggle('inactive', !selected.size);
     bulk.replaceChildren(node('small', `${selected.size} selected`, 'selection-count'), actions);
+    const targets = snapshot.jobs.filter((j) => selected.has(j.id));
+    const activate = button(
+      'Activate',
+      () => mutate({ type: 'activate', ids }, 'Selected snoozes activated.'),
+      'small',
+    );
+    const pause = button(
+      'Pause',
+      () => mutate({ type: 'pause', ids, paused: true }, 'Selected snoozes paused.'),
+      'small',
+    );
+    activate.disabled = !targets.some((j) => j.status === 'paused');
+    pause.disabled = !targets.some((j) => j.status === 'scheduled');
     actions.append(
       button('Wake now', () => wake({ type: 'wake', ids }), 'small'),
-      button(
-        'Activate',
-        () => mutate({ type: 'activate', ids }, 'Selected snoozes activated.'),
-        'small',
-      ),
-      button(
-        'Pause',
-        () => mutate({ type: 'pause', ids, paused: true }, 'Selected snoozes paused.'),
-        'small',
-      ),
+      activate,
+      pause,
       button(
         'Delete',
         () =>

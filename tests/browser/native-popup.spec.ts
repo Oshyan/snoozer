@@ -65,13 +65,14 @@ test('Chrome sizes the real toolbar bubble for the title, repeat action and sche
       const rect = (element: Element) => element.getBoundingClientRect();
       const shortcuts = [...doc.querySelectorAll('.quick-column > .presets button[data-preset]')];
       const r = doc.createRange();
-      r.selectNodeContents(repeat);
+      r.selectNodeContents(repeat.lastChild!);
       const rows = new Set(Array.from(r.getClientRects(), (box) => Math.round(box.top)));
       return {
         width: view.innerWidth,
         height: view.innerHeight,
         fits: doc.documentElement.scrollWidth <= view.innerWidth,
         title: title.textContent,
+        scope: doc.querySelector<HTMLSelectElement>('[aria-label="Tabs to snooze"]')!.value,
         titleFits:
           title.scrollWidth <= title.clientWidth && title.scrollHeight <= title.clientHeight + 1,
         repeatRows: rows.size,
@@ -88,6 +89,7 @@ test('Chrome sizes the real toolbar bubble for the title, repeat action and sche
   await expect.poll(measure).toMatchObject({
     title,
     titleFits: true,
+    scope: 'tab',
     repeatRows: 1,
     repeatInHeader: true,
     customizeSharesHeadingRow: true,
@@ -190,8 +192,7 @@ test('selected tabs keep their destination control beside the scope in dark mode
   const selected = await app.page.evaluate(() => {
     const doc = chrome.extension.getViews({ type: 'popup' })[0].document;
     const scope = doc.querySelector<HTMLSelectElement>('select[aria-label="Tabs to snooze"]')!;
-    scope.value = 'selected';
-    scope.dispatchEvent(new Event('change', { bubbles: true }));
+    if (scope.value !== 'selected') throw new Error('Chrome highlighted two tabs');
     const checkbox = [...doc.querySelectorAll('label')].find(
       (label) =>
         label.querySelector('input[type="checkbox"]') && label.getBoundingClientRect().height > 0,
@@ -310,19 +311,32 @@ for (const desktop of ['wide', 'narrow'] as const) {
           const button = doc.querySelector<HTMLButtonElement>('button[type="submit"]');
           if (!button) return null;
           const rect = button.getBoundingClientRect();
+          const repeatLast = doc.querySelector<HTMLElement>('.repeat-last')!;
+          const preview = doc.getElementById('schedule-preview')!;
+          const distinctActions =
+            doc.querySelector('.custom-schedule summary')!.getBoundingClientRect().right <=
+              preview.getBoundingClientRect().left + 1 &&
+            preview.getBoundingClientRect().right <= rect.left &&
+            Math.abs(
+              rect.top +
+                rect.height / 2 -
+                (preview.getBoundingClientRect().top + preview.getBoundingClientRect().height / 2),
+            ) < 2 &&
+            view.getComputedStyle(button).backgroundColor !==
+              view.getComputedStyle(repeatLast).backgroundColor;
           const hit = doc.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
           const repeat = doc.querySelector<HTMLElement>('.custom-schedule .check')!;
           const rr = repeat.getBoundingClientRect();
-          const footer = doc.querySelector('.popup-footer')!.getBoundingClientRect();
           const fields = [...doc.querySelectorAll('.popup-schedule-fields label:not(.check)')]
             .map((el) => el.getBoundingClientRect())
             .filter((r) => r.height);
           return {
-            fieldsVisible: fields.every((r) => r.top >= 0 && r.bottom <= footer.top),
+            distinctActions,
+            fieldsVisible: fields.every((r) => r.top >= 0 && r.bottom <= view.innerHeight),
             repeatVisible:
               rr.top >= 0 &&
               rr.height > 0 &&
-              rr.bottom <= footer.top &&
+              rr.bottom <= view.innerHeight &&
               repeat.contains(doc.elementFromPoint(rr.left + 12, rr.top + rr.height / 2)),
             editorTop: doc.querySelector('.custom-schedule')!.getBoundingClientRect().top,
             rows: new Set(fields.map((r) => Math.round(r.bottom))).size,
@@ -339,9 +353,12 @@ for (const desktop of ['wide', 'narrow'] as const) {
           };
         });
       console.log('Date selection geometry', desktop, await geometry());
-      await expect
-        .poll(geometry)
-        .toMatchObject({ reachable: true, repeatVisible: true, fieldsVisible: true });
+      await expect.poll(geometry).toMatchObject({
+        reachable: true,
+        repeatVisible: true,
+        fieldsVisible: true,
+        distinctActions: true,
+      });
       if (desktop === 'wide') {
         await expect.poll(geometry).toMatchObject({ rows: 1 });
         const actual = (await geometry())!;

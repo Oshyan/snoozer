@@ -102,12 +102,17 @@ test('popup shortcut reference, calendar and compact schedule use logical keyboa
   const custom = p.locator('.custom-schedule summary');
   await custom.focus();
   await p.keyboard.press('Tab');
+  const submit = p.getByRole('button', { name: 'Snooze', exact: true });
+  await expect(submit).toBeFocused();
+  await p.keyboard.press('Tab');
   const repeat = p.getByLabel('Repeat this snooze');
   await expect(repeat).toBeFocused();
   await p.keyboard.press('Tab');
   await expect(p.getByLabel('Wake date', { exact: true })).toBeFocused();
   await p.keyboard.press('Shift+Tab');
   await expect(repeat).toBeFocused();
+  await p.keyboard.press('Shift+Tab');
+  await expect(submit).toBeFocused();
 });
 
 test('an expanded window keeps keyboard focus on the same member after a dashboard update', async ({

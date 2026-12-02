@@ -52,6 +52,31 @@ async function chooser(app: ExtensionHarness, tab: chrome.tabs.Tab) {
   return page;
 }
 
+for (const action of ['accept selection', 'choose this tab', 'target outside selection'] as const) {
+  test('chooser scope follows the invoking selection: ' + action, async ({ app }) => {
+    const urls = ['first', 'second', 'outside'].map((name) => 'https://example.com/' + name);
+    const win = await app.createWindow(urls);
+    const tabs = (await app.tabs())
+      .filter((t) => t.windowId === win.id)
+      .sort((a, b) => a.index - b.index);
+    await app.page.evaluate((id) => chrome.tabs.highlight({ windowId: id, tabs: [0, 1] }), win.id!);
+    const outside = action === 'target outside selection';
+    const target = tabs[outside ? 2 : 0];
+    const popup = await chooser(app, target);
+    const scope = popup.getByLabel('Tabs to snooze');
+    await expect(scope).toHaveValue(outside ? 'tab' : 'selected');
+    if (action === 'choose this tab') await scope.selectOption('tab');
+    await popup.locator('[data-preset="tomorrow"]').click();
+    const expected = action === 'accept selection' ? urls.slice(0, 2) : [target.url!];
+    await expect
+      .poll(async () => (await app.state()).jobs.flatMap((j) => j.members.map((m) => m.url)))
+      .toEqual(expected);
+    await expect
+      .poll(async () => (await app.tabs()).filter((t) => t.windowId === win.id).map((t) => t.url))
+      .toEqual(urls.filter((url) => !expected.includes(url)));
+  });
+}
+
 test('separate context choosers retain their own inactive tabs and cancel a missing target', async ({
   app,
 }) => {

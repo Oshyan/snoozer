@@ -22,6 +22,14 @@ export async function highlightedTabs(windowId: number): Promise<TabSelection> {
   };
 }
 
+export async function selectionForCapture(binding: CaptureBinding): Promise<TabSelection> {
+  const current = await highlightedTabs(binding.windowId);
+  const review = binding.displaced;
+  return review && current.tabs.length === 1 && current.tabs[0].id === review.editorId
+    ? review
+    : current;
+}
+
 export async function captureTarget(
   binding: CaptureBinding,
   scope: CaptureTarget['scope'],
@@ -34,14 +42,10 @@ export async function captureTarget(
     target.expectedUrl = binding.url;
   }
   if (scope === 'selected' || binding.displaced) {
-    const current = await highlightedTabs(binding.windowId);
-    const review = binding.displaced;
-    const selection =
-      review && current.tabs.length === 1 && current.tabs[0].id === review.editorId
-        ? review
-        : current;
+    const selection = await selectionForCapture(binding);
     if (scope === 'selected') target.selectedTabs = selection.tabs;
-    if (scope === 'selected' || selection === review) target.activeTabId = selection.activeTabId;
+    if (scope === 'selected' || selection === binding.displaced)
+      target.activeTabId = selection.activeTabId;
   }
   return target;
 }
