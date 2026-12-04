@@ -105,9 +105,13 @@ class FakeBrowser implements Browser {
   async birth(marker: string) {
     return this.births.get(marker);
   }
-  async createAnchor(kind: Job['kind'], url: string) {
+  async workingWindow(): Promise<number | null> {
+    return 1;
+  }
+  async createAnchor(kind: Job['kind'], url: string, workingWindowId: number | null) {
     if (this.createFail) throw new Error('create rejected');
-    const windowId = kind === 'window' ? 100 + ++this.windows : 1;
+    const windowId =
+      kind === 'window' || workingWindowId === null ? 100 + ++this.windows : workingWindowId;
     const tabId = this.add(url, windowId);
     this.births.set(url, { tabId, windowId });
     this.afterCreate?.();
@@ -245,13 +249,47 @@ describe('durable engine invariants', () => {
       return result === 'delivered' && args[3] !== 'https://example.com/20' ? 'pending' : result;
     };
     await engine.dispatch({ type: 'reconcile' });
-    expect(store.state.jobs.filter((j) => j.status === 'restoring')).toHaveLength(20);
+    expect(store.state.jobs.filter((j) => j.occurrence?.phase === 'restoring')).toHaveLength(20);
+    expect(store.state.jobs.filter((j) => j.occurrence?.phase === 'queued')).toHaveLength(1);
     await engine.dispatch({ type: 'reconcile' });
     expect(store.state.history.map((h) => h.job.id)).toEqual(['job20']);
     const writes = store.writes;
     await engine.dispatch({ type: 'reconcile' });
     expect(store.writes).toBe(writes);
     expect(browser.opens).toBe(21);
+  });
+  it.each(['worker', 'browser'])(
+    'keeps queued destinations valid across a %s restart',
+    async (restart) => {
+      const { store, browser, engine } = setup(Array.from({ length: 21 }, (_, i) => job(i)));
+      let focused = 7;
+      browser.workingWindow = async () => focused;
+      await engine.dispatch({ type: 'reconcile' });
+      expect(store.state.jobs.find((j) => j.id === 'job20')?.occurrence).toMatchObject({
+        phase: 'queued',
+        workingWindowId: 7,
+      });
+      focused = 9;
+      if (restart === 'browser') browser.sessionId = 'session-two';
+      const resumed = new Engine(store, browser, () => now);
+      expect((await resumed.dispatch({ type: 'reconcile' })).ok).toBe(true);
+      const returned = await browser.find('https://example.com/20');
+      expect(returned.map((tab) => tab.windowId)).toEqual([restart === 'worker' ? 7 : 9]);
+      expect(store.state.history).toHaveLength(21);
+    },
+  );
+  it('shares one replacement working window when independent tabs wake without a normal window', async () => {
+    const { browser, engine } = setup([job(0), job(1, { kind: 'window' }), job(2)]);
+    browser.workingWindow = async () => null;
+    expect((await engine.dispatch({ type: 'reconcile' })).ok).toBe(true);
+    const [first, bundle, last] = await Promise.all(
+      [0, 1, 2].map((i) => browser.find('https://example.com/' + i)),
+    );
+    expect(first).toHaveLength(1);
+    expect(last).toHaveLength(1);
+    expect(bundle).toHaveLength(1);
+    expect(last[0].windowId).toBe(first[0].windowId);
+    expect(bundle[0].windowId).not.toBe(first[0].windowId);
   });
   it('requires explicit overlap review for changed exports while exact replay stays inert', async () => {
     const { engine, store } = setup();

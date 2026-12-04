@@ -86,6 +86,9 @@ class BrowserFixture implements Browser {
   async birth(marker: string) {
     return this.births.get(marker);
   }
+  async workingWindow() {
+    return 1;
+  }
   async createAnchor(_kind: Job['kind'], url: string) {
     const birth = { windowId: 1, tabId: this.add(url) };
     this.births.set(url, birth);

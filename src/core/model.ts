@@ -93,6 +93,9 @@ export type Progress = {
 export type RecoveryNotice = { id: string; delivered: boolean };
 export type WakeFocus = 'background' | 'foreground' | 'as-captured';
 export type Occurrence = {
+  // A planned working window is not evidence of a successful tab creation.
+  // null means Chrome had no regular window. Older journals omit the field.
+  workingWindowId?: number | null;
   focus?: WakeFocus;
   notice?: RecoveryNotice;
   id: string;

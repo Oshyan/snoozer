@@ -13,6 +13,7 @@ import type { Command, Job, Response, State } from '../../src/core/model';
 import { emptyState } from '../../src/core/model';
 
 export const testBuild = resolve(process.env.SNOOZER_TEST_EXTENSION_DIR ?? 'dist');
+type Desktop = 'default' | 'wide' | 'narrow' | 'windowed';
 
 export class ExtensionHarness {
   context!: BrowserContext;
@@ -20,7 +21,7 @@ export class ExtensionHarness {
   id = '';
   constructor(
     readonly profile: string,
-    readonly desktop: 'default' | 'wide' | 'narrow' = 'default',
+    readonly desktop: Desktop = 'default',
     readonly observeHistory = false,
     readonly installedProfile = false,
     readonly extensionDirectory = testBuild,
@@ -32,7 +33,9 @@ export class ExtensionHarness {
       ...(this.observeHistory ? [resolve('tests/browser/fixtures/history-observer')] : []),
     ].join(',');
     // The constrained-display test needs a reproducible physical work area even on a wide monitor.
-    const headless = this.desktop === 'narrow' || process.env.SNOOZER_HEADED !== '1';
+    const headless =
+      this.desktop === 'narrow' ||
+      (this.desktop !== 'windowed' && process.env.SNOOZER_HEADED !== '1');
     const screenArgs =
       !headless || this.desktop === 'default'
         ? []
@@ -274,7 +277,7 @@ export function syntheticJob(index: number, overrides: Partial<Job> = {}): Job {
 
 export const test = base.extend<{
   app: ExtensionHarness;
-  desktop: 'default' | 'wide' | 'narrow';
+  desktop: Desktop;
   observeHistory: boolean;
   installedProfile: boolean;
 }>({

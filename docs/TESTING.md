@@ -1,5 +1,7 @@
 # Testing Snoozer
 
+Window-focus tests run in visible disposable Chrome so the desktop assigns keyboard focus to a single window. On Linux without a graphical session, use a virtual display and window manager as in CI (`xvfb-run -a sh -c 'openbox & npm run test:browser'`). The other tests continue to use their usual browser mode.
+
 ## Assessing release findings
 
 Record the user action, what was observed, how to recover, and what the test controlled. Rate likely exposure separately from the consequence. A forced delay can reliably demonstrate a wrong-tab close without telling us how often people change their selection during that delay. A deterministic error on every applicable import is more relevant to migration users than a rare sequence of device-zone changes is to most users.

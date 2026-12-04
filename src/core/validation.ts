@@ -251,6 +251,8 @@ export function validateJob(v: unknown): asserts v is Job {
       !validNotice(o.notice) ||
       !timestamp(o.scheduledAt) ||
       !bool(o.consume) ||
+      (o.workingWindowId !== undefined &&
+        (v.kind !== 'tab' || (o.workingWindowId !== null && !integer(o.workingWindowId)))) ||
       (o.focus !== undefined &&
         !['background', 'foreground', 'as-captured'].includes(String(o.focus))) ||
       (o.layoutApplied !== undefined && !bool(o.layoutApplied)) ||

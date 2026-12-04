@@ -28,9 +28,11 @@ export interface Browser {
   requestClose(id: number, windowId: number, url: string): Promise<{ closed: Promise<void> }>;
   birth?(marker: string): Promise<Destination | undefined>;
   forgetBirth?(marker: string): Promise<void>;
+  workingWindow(): Promise<number | null>;
   createAnchor(
     kind: Job['kind'],
     url: string,
+    workingWindowId: number | null,
     bounds?: Job['bounds'],
   ): Promise<{ windowId: number; tabId: number }>;
   createTab(windowId: number, url: string): Promise<number>;
@@ -179,13 +181,31 @@ export class ChromeBrowser implements Browser {
     // The durable journal now has the IDs. An unreclaimed receipt expires with this session.
     await chrome.storage.session.remove('birth:' + marker).catch(() => {});
   }
-  async createAnchor(kind: Job['kind'], url: string, bounds?: Job['bounds']) {
-    if (kind === 'tab') {
-      const windows = await chrome.windows.getAll({ windowTypes: ['normal'] });
-      const target =
-        windows.find((w) => w.focused && !w.incognito) ?? windows.find((w) => !w.incognito);
-      if (target?.id !== undefined)
-        return { windowId: target.id, tabId: await this.createTab(target.id, url) };
+  async workingWindow(): Promise<number | null> {
+    const last = await chrome.windows
+      .getLastFocused({ windowTypes: ['normal'] })
+      .catch(() => undefined);
+    if (last?.id !== undefined && !last.incognito) return last.id;
+    const windows = await chrome.windows.getAll({ windowTypes: ['normal'] });
+    return windows.find((w) => !w.incognito)?.id ?? null;
+  }
+  async createAnchor(
+    kind: Job['kind'],
+    url: string,
+    workingWindowId: number | null,
+    bounds?: Job['bounds'],
+  ) {
+    if (kind === 'tab' && workingWindowId !== null) {
+      try {
+        return { windowId: workingWindowId, tabId: await this.createTab(workingWindowId, url) };
+      } catch (error) {
+        // Only a missing window proves Chrome did not create this tab.
+        if (
+          !(error instanceof Error) ||
+          !/no window with id|invalid window id/i.test(error.message)
+        )
+          throw error;
+      }
     }
     const created = await this.observeCreation(url, undefined, () =>
       openPageWindow({ url, type: 'normal', focused: false }),

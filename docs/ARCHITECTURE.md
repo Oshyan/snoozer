@@ -5,6 +5,7 @@ Status: implemented development baseline; qualification results and limits are i
 ## Product contract
 
 - Snooze current tab, highlighted tabs, or entire eligible normal window. A window is one ordered job and always wakes into a new separate window, including one-member windows. Selected tabs may be stored as independent jobs or an explicit new-window bundle.
+- Before opening any due jobs, record Chrome's last focused regular window for independent tabs. A worker restart reuses that choice within the same browser session. Foreground wakes can then focus each destination in wake order without changing where later tabs open.
 - Presets: later today, tonight, tomorrow, weekend, next week, next month, someday; editable defaults and arbitrary date/time. Someday is a deliberate future date, never an invisible indefinite queue.
 - Hourly, daily, selected weekdays/weekly, multiple monthly dates, yearly, day-interval and browser-startup recurrence. Stable series IDs, named timezone (or explicit floating-local option), original civil time, month-end clamp, leap-day clamp, compatible DST disambiguation. One catch-up after downtime, then next future occurrence. Wake now preserves a future scheduled recurrence by default; an already-due occurrence is consumed once. Consume-next is also available explicitly. Paused series stay paused after early wake.
 - Browse, search, filter, edit title/URL/template, reschedule, pause/resume recurrence, early wake, delete/undo, history and re-snooze. Batch actions apply to complete jobs. Pending and failed jobs remain visible.

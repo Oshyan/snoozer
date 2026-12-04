@@ -170,7 +170,11 @@ export class Engine {
     await this.browser.alarm(
       active.length
         ? Math.min(
-            ...active.map((j) => (j.status === 'restoring' ? this.now() + 30_000 : j.wakeAt)),
+            ...active.map((j) =>
+              j.status === 'restoring'
+                ? this.now() + (j.occurrence?.phase === 'queued' ? 0 : 30_000)
+                : j.wakeAt,
+            ),
           )
         : undefined,
     );
@@ -506,6 +510,7 @@ export class Engine {
               c.consume === true || (job.status === 'scheduled' && job.wakeAt <= acceptedAt);
             this.queueWake(job, consume, session, 'as-captured');
           }
+          await this.planWorkingWindow(queued, session);
         }
         // One transaction accepts the entire selection before any destination can open.
         if (queued.length || claimed || advances.length) await this.save(s);
@@ -535,23 +540,33 @@ export class Engine {
         // In-flight sites can stay pending. They must never occupy the quota for new due work.
         const inFlight = s.jobs.filter(
           (j) =>
-            j.status === 'restoring' ||
+            (j.status === 'restoring' && j.occurrence?.phase !== 'queued') ||
             j.status === 'capturing' ||
             (j.status === 'recovery' && j.capture),
         );
-        const pending = s.jobs
-          .filter(
-            (j) =>
-              j.status === 'scheduled' &&
+        const queued = s.jobs.filter(
+          (j) =>
+            (j.status === 'restoring' && j.occurrence?.phase === 'queued') ||
+            (j.status === 'scheduled' &&
               (j.wakeOnStartup
                 ? Boolean(s.browserStartup && j.startupSession !== s.browserStartup)
-                : j.wakeAt <= this.now()),
-          )
-          .slice(0, 20);
+                : j.wakeAt <= this.now())),
+        );
+        // The first destination checkpoint saves all routes before Chrome can
+        // change focus. A later pass can safely open the next group of 20.
+        if (queued.length) {
+          const session = await this.browser.session();
+          const focus = s.settings.wakeInBackground ? 'background' : 'foreground';
+          for (const job of queued) {
+            if (job.status === 'scheduled') this.queueWake(job, true, session, focus);
+          }
+          await this.planWorkingWindow(queued, session);
+        }
         const conflicts = inFlight.some((job) => job.capture)
           ? sourceClaims(s.jobs, await this.browser.session()).conflicts
           : new Set<string>();
-        for (const job of [...pending, ...inFlight]) {
+        for (const job of queued.slice(0, 20)) await this.openDestination(s, job);
+        for (const job of inFlight) {
           if (conflicts.has(job.id)) {
             if (job.status !== 'recovery')
               await this.recovery(
@@ -562,14 +577,7 @@ export class Engine {
             continue;
           }
           if (job.capture) await this.finishCapture(s, job, closes);
-          else if (job.status === 'restoring') await this.resume(s, job);
-          else
-            await this.beginWake(
-              s,
-              job,
-              true,
-              s.settings.wakeInBackground ? 'background' : 'foreground',
-            );
+          else await this.resume(s, job);
         }
         await this.recordLateDeliveries(s);
         break;
@@ -843,15 +851,19 @@ export class Engine {
           if (interrupted) this.retireAnchor(s, interrupted);
           delete j.capture;
           delete j.error;
-          // beginWake atomically replaces the old occurrence before opening a destination.
+          // Save the replacement occurrence before opening its destination.
           // Older occurrences without returnStatus use the same default as finalize.
           j.status = interrupted ? (interrupted.returnStatus ?? 'scheduled') : 'paused';
-          await this.beginWake(
-            s,
+          const session = await this.browser.session();
+          this.queueWake(
             j,
             interrupted?.consume ?? true,
+            session,
             interrupted?.focus ?? 'background',
           );
+          if (interrupted?.session === session)
+            j.occurrence!.workingWindowId = interrupted.workingWindowId;
+          await this.resume(s, j);
         } else if (c.action === 'resume') {
           const reason = recoverySessionMessage(j, await this.browser.session());
           if (reason) {
@@ -1280,9 +1292,16 @@ export class Engine {
     delete j.error;
     await this.save(s);
   }
-  private async beginWake(s: State, j: Job, consume: boolean, focus: WakeFocus) {
-    this.queueWake(j, consume, await this.browser.session(), focus);
-    await this.openDestination(s, j);
+  private async planWorkingWindow(queued: Job[], session: string) {
+    let workingWindowId: number | null | undefined;
+    for (const job of queued) {
+      const o = job.occurrence!;
+      if (job.kind === 'tab' && (o.workingWindowId === undefined || o.session !== session)) {
+        if (workingWindowId === undefined) workingWindowId = await this.browser.workingWindow();
+        o.workingWindowId = workingWindowId;
+      }
+      o.session = session;
+    }
   }
   private queueWake(j: Job, consume: boolean, session: string, focus: WakeFocus) {
     const occurrenceId = id();
@@ -1326,7 +1345,12 @@ export class Engine {
     await this.save(s);
     let anchor;
     try {
-      anchor = await this.browser.createAnchor(j.kind, occurrence.anchor, j.bounds);
+      anchor = await this.browser.createAnchor(
+        j.kind,
+        occurrence.anchor,
+        occurrence.workingWindowId ?? null,
+        j.bounds,
+      );
     } catch (e) {
       await this.recovery(
         s,
@@ -1338,12 +1362,31 @@ export class Engine {
       );
       return;
     }
-    occurrence.windowId = anchor.windowId;
-    occurrence.anchorId = anchor.tabId;
+    this.recordDestination(s, j, anchor);
     occurrence.phase = 'restoring';
     await this.save(s);
     await this.browser.forgetBirth?.(occurrence.anchor);
     await this.resume(s, j);
+  }
+  private recordDestination(s: State, job: Job, anchor: { windowId: number; tabId: number }) {
+    const o = job.occurrence!;
+    o.windowId = anchor.windowId;
+    o.anchorId = anchor.tabId;
+    if (job.kind !== 'tab' || o.workingWindowId === anchor.windowId) return;
+    // If the working window was absent or closed, remaining tabs share the
+    // replacement. Record that choice together with the creation receipt.
+    for (const next of s.jobs) {
+      const q = next.occurrence;
+      if (
+        next.kind === 'tab' &&
+        next.status === 'restoring' &&
+        q?.phase === 'queued' &&
+        q.session === o.session &&
+        q.workingWindowId === o.workingWindowId
+      )
+        q.workingWindowId = anchor.windowId;
+    }
+    o.workingWindowId = anchor.windowId;
   }
   private async originalDestination(
     identity: Extract<CleanupEntry, { marker: string }>,
@@ -1424,7 +1467,7 @@ export class Engine {
     if (o.progress.every((p) => p.phase === 'manual-opened')) return this.finalize(s, j);
     // Queued proves creation never started. Opening still requires an anchor lookup.
     if (o.phase === 'queued') {
-      o.session = await this.browser.session();
+      await this.planWorkingWindow([j], await this.browser.session());
       await this.openDestination(s, j);
       return;
     }
@@ -1457,8 +1500,7 @@ export class Engine {
         );
         return;
       }
-      o.windowId = anchor.windowId;
-      o.anchorId = anchor.tabId;
+      this.recordDestination(s, j, anchor);
       if (sharedAnchor && first.phase === 'pending') {
         first.tabId = anchor.tabId;
         first.phase = 'created';
