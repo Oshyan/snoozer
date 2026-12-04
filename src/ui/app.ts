@@ -3367,6 +3367,10 @@ function renderSettings(content: HTMLElement): void {
     ],
     s.theme,
   );
+  const background = checkbox(
+    'Wake scheduled tabs and windows in the background',
+    s.wakeInBackground,
+  );
   const notifications = checkbox('Notify me when snoozes wake or need recovery', s.notifications),
     sound = checkbox('Play a wake sound once per minute when tabs open', s.sound);
   const preview = node('button', '▶ Play', 'small');
@@ -3417,6 +3421,7 @@ function renderSettings(content: HTMLElement): void {
     label('Appearance', theme),
     label('Toolbar badge', badge),
     group('stack compact', label('Recent history limit', history), retentionHint),
+    background.label,
     notifications.label,
     group('row wide', sound.label, preview),
   );
@@ -3439,6 +3444,7 @@ function renderSettings(content: HTMLElement): void {
     badge: badge.value as Settings['badge'],
     timezone: zone.value.trim(),
     theme: theme.value as Settings['theme'],
+    wakeInBackground: background.input.checked,
     notifications: notifications.input.checked,
     sound: sound.input.checked,
     historyLimit: history.valueAsNumber,

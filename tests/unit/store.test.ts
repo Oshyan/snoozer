@@ -49,18 +49,24 @@ beforeEach(() => {
   globalThis.indexedDB = new IDBFactory();
 });
 describe('IndexedDB persistence and explicit recovery', () => {
-  it('resolves a missing badge once when stored settings become active', async () => {
+  it('resolves legacy preferences on load and backup restore, preserving explicit choices', async () => {
     const db = new Database();
     const legacy = emptyState();
     Reflect.deleteProperty(legacy.settings, 'badge');
+    Reflect.deleteProperty(legacy.settings, 'wakeInBackground');
     await db.load();
     await rawWrite('current', legacy);
     const loaded = await db.load();
     expect(loaded.settings.badge).toBe(emptyState().settings.badge);
+    expect(loaded.settings.wakeInBackground).toBe(true);
+    loaded.settings.wakeInBackground = false;
     loaded.settings.badge = 'hidden';
     await db.save(loaded);
-    expect((await db.load()).settings.badge).toBe('hidden');
-    expect((await db.restore(0)).settings.badge).toBe('total');
+    expect((await db.load()).settings).toMatchObject({ badge: 'hidden', wakeInBackground: false });
+    expect((await db.restore(0)).settings).toMatchObject({
+      badge: 'total',
+      wakeInBackground: true,
+    });
   });
   it('commits complete snapshots and returns detached records', async () => {
     const db = new Database(),

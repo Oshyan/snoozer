@@ -140,6 +140,9 @@ describe('persisted state validation', () => {
     expect(() => validateSettings({ ...settings, groupMatchingSchedules: 'true' })).toThrow();
   });
   it('rejects invalid settings rather than silently defaulting', () => {
+    expect(() =>
+      validateSettings({ ...emptyState().settings, wakeInBackground: 'false' }),
+    ).toThrow();
     expect(() => validateSettings({ ...emptyState().settings, somedayDays: -10 })).toThrow();
     expect(() => validateSettings({ ...emptyState().settings, morning: '9am' })).toThrow();
   });

@@ -21,6 +21,7 @@ import {
   type Progress,
   type Response,
   type State,
+  type WakeFocus,
 } from './model';
 import {
   nextOccurrence,
@@ -503,7 +504,7 @@ export class Engine {
           for (const job of queued) {
             const consume =
               c.consume === true || (job.status === 'scheduled' && job.wakeAt <= acceptedAt);
-            this.queueWake(job, consume, session);
+            this.queueWake(job, consume, session, 'as-captured');
           }
         }
         // One transaction accepts the entire selection before any destination can open.
@@ -562,7 +563,13 @@ export class Engine {
           }
           if (job.capture) await this.finishCapture(s, job, closes);
           else if (job.status === 'restoring') await this.resume(s, job);
-          else await this.beginWake(s, job, true);
+          else
+            await this.beginWake(
+              s,
+              job,
+              true,
+              s.settings.wakeInBackground ? 'background' : 'foreground',
+            );
         }
         await this.recordLateDeliveries(s);
         break;
@@ -839,7 +846,12 @@ export class Engine {
           // beginWake atomically replaces the old occurrence before opening a destination.
           // Older occurrences without returnStatus use the same default as finalize.
           j.status = interrupted ? (interrupted.returnStatus ?? 'scheduled') : 'paused';
-          await this.beginWake(s, j, interrupted?.consume ?? true);
+          await this.beginWake(
+            s,
+            j,
+            interrupted?.consume ?? true,
+            interrupted?.focus ?? 'background',
+          );
         } else if (c.action === 'resume') {
           const reason = recoverySessionMessage(j, await this.browser.session());
           if (reason) {
@@ -1268,17 +1280,18 @@ export class Engine {
     delete j.error;
     await this.save(s);
   }
-  private async beginWake(s: State, j: Job, consume: boolean) {
-    this.queueWake(j, consume, await this.browser.session());
+  private async beginWake(s: State, j: Job, consume: boolean, focus: WakeFocus) {
+    this.queueWake(j, consume, await this.browser.session(), focus);
     await this.openDestination(s, j);
   }
-  private queueWake(j: Job, consume: boolean, session: string) {
+  private queueWake(j: Job, consume: boolean, session: string, focus: WakeFocus) {
     const occurrenceId = id();
     const returnStatus = j.status === 'paused' ? 'paused' : 'scheduled';
     j.status = 'restoring';
     const anchorMarker = this.browser.marker(occurrenceId + ':anchor');
     j.occurrence = {
       id: occurrenceId,
+      focus,
       scheduledAt: j.wakeAt,
       consume,
       returnStatus,

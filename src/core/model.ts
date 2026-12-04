@@ -91,7 +91,9 @@ export type Progress = {
   marker: string;
 };
 export type RecoveryNotice = { id: string; delivered: boolean };
+export type WakeFocus = 'background' | 'foreground' | 'as-captured';
 export type Occurrence = {
+  focus?: WakeFocus;
   notice?: RecoveryNotice;
   id: string;
   scheduledAt: number;
@@ -233,6 +235,7 @@ export type Settings = {
   timezone: string;
   theme: 'system' | 'light' | 'dark';
   groupMatchingSchedules?: boolean;
+  wakeInBackground: boolean;
   notifications: boolean;
   sound: boolean;
   historyLimit: number;
@@ -285,13 +288,21 @@ export function discardExpiredTrash(state: State, now: number): boolean {
   return true;
 }
 
-const defaultBadge = 'total';
-// Earlier archives and profiles can omit the badge preference. Resolve it when
-// saved data becomes active so every consumer sees the same setting.
-export type StoredSettings = Omit<Settings, 'badge'> & Partial<Pick<Settings, 'badge'>>;
+const legacyDefaults = { badge: 'total', wakeInBackground: true } as const;
+// Resolve missing preferences once when a stored profile or archive becomes active.
+type LegacyOptionalSetting = keyof typeof legacyDefaults;
+export type StoredSettings = Omit<Settings, LegacyOptionalSetting> &
+  Partial<Pick<Settings, LegacyOptionalSetting>>;
 export type StoredState = Omit<State, 'settings'> & { settings: StoredSettings };
 export function activeState(saved: StoredState): State {
-  return { ...saved, settings: { ...saved.settings, badge: saved.settings.badge ?? defaultBadge } };
+  return {
+    ...saved,
+    settings: {
+      ...saved.settings,
+      badge: saved.settings.badge ?? legacyDefaults.badge,
+      wakeInBackground: saved.settings.wakeInBackground ?? legacyDefaults.wakeInBackground,
+    },
+  };
 }
 
 export const defaultSettings = (): Settings => ({
@@ -306,6 +317,7 @@ export const defaultSettings = (): Settings => ({
   timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
   theme: 'system',
   groupMatchingSchedules: false,
+  ...legacyDefaults,
   notifications: true,
   sound: false,
   historyLimit: 300,
@@ -316,7 +328,6 @@ export const defaultSettings = (): Settings => ({
   nextWeekSameDay: true,
   nextMonthSameDay: true,
   somedayMaxDays: 90,
-  badge: defaultBadge,
 });
 export const emptyState = (): State => ({
   schema: 1,

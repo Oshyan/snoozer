@@ -337,7 +337,14 @@ export class ChromeBrowser implements Browser {
         groups.set(meta.id, entry);
       }
     });
-    let activate = job.members.findIndex((member) => member.active);
+    const focus = job.occurrence!.focus ?? 'background';
+    // Only a recreated window owns its tab selection. Existing windows keep
+    // theirs on background wakes, even when the saved tab used to be active.
+    let activate =
+      job.kind === 'tab' && focus === 'background'
+        ? -1
+        : job.members.findIndex((member) => member.active);
+    if (focus === 'foreground' && activate < 0) activate = 0;
     for (const { meta, ids: members } of groups.values()) {
       // Grouping can move tabs. Check the destination members and the original
       // group in the same window snapshot immediately before asking Chrome.
@@ -357,7 +364,11 @@ export class ChromeBrowser implements Browser {
           tabIds: remaining as [number, ...number[]],
         });
         // Activating a tab in a collapsed group would expand the user's group.
-        if (remaining.includes(ids[activate]) && (await chrome.tabGroups.get(groupId)).collapsed)
+        if (
+          focus !== 'foreground' &&
+          remaining.includes(ids[activate]) &&
+          (await chrome.tabGroups.get(groupId)).collapsed
+        )
           activate = -1;
         continue;
       }
@@ -372,8 +383,10 @@ export class ChromeBrowser implements Browser {
         collapsed: meta.collapsed,
       });
     }
-    if (activate >= 0 && (await this.tab(ids[activate]))?.windowId === windowId)
+    if (activate >= 0 && (await this.tab(ids[activate]))?.windowId === windowId) {
       await chrome.tabs.update(ids[activate], { active: true });
+      if (focus === 'foreground') await chrome.windows.update(windowId, { focused: true });
+    }
   }
   async sound() {
     const { lastWakeSoundMinute } = await chrome.storage.local.get('lastWakeSoundMinute');

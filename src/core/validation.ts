@@ -110,6 +110,7 @@ export function validateSettings(v: unknown): asserts v is StoredSettings {
     !integer(v.weekendDay, 0, 6) ||
     !integer(v.somedayDays, 1, 3660) ||
     !['system', 'light', 'dark'].includes(String(v.theme)) ||
+    (v.wakeInBackground !== undefined && !bool(v.wakeInBackground)) ||
     !bool(v.notifications) ||
     !bool(v.sound) ||
     !integer(v.historyLimit, 0, 10000)
@@ -250,6 +251,8 @@ export function validateJob(v: unknown): asserts v is Job {
       !validNotice(o.notice) ||
       !timestamp(o.scheduledAt) ||
       !bool(o.consume) ||
+      (o.focus !== undefined &&
+        !['background', 'foreground', 'as-captured'].includes(String(o.focus))) ||
       (o.layoutApplied !== undefined && !bool(o.layoutApplied)) ||
       !id(o.session) ||
       !['queued', 'opening', 'restoring', 'finalizing'].includes(String(o.phase)) ||

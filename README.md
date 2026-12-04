@@ -18,6 +18,7 @@ The biggest improvement for me over the other snoozers I’ve used is the little
 - **Visual snooze distance.** Color and bar length show at a glance whether a tab returns in hours, days, or months.
 - **Exact button previews.** See the wake time on the button, with the weekday and date for later days.
 - **Custom quick shortcuts.** Name your own delays, weekday picks, and recurring schedules. Choose their icons and order.
+- **Background wakes.** Keep typing when scheduled tabs or windows return. Turn off background wakes in Settings to switch to each snooze as it opens.
 - **Whole-window restore.** Get the window back in its own window, with tab order, pins, active tab, and Chrome groups preserved.
 - **Flexible multi-tab snoozing.** Wake selected tabs independently or bring them back together in one window.
 - **Reliable local wake times.** Daily snoozes set to device time follow you across time zones without the duplicate wakes we found in two popular snooze extensions.
