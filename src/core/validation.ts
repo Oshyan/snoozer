@@ -253,6 +253,8 @@ export function validateJob(v: unknown): asserts v is Job {
       !bool(o.consume) ||
       (o.workingWindowId !== undefined &&
         (v.kind !== 'tab' || (o.workingWindowId !== null && !integer(o.workingWindowId)))) ||
+      (o.wakeFocusedWindowId !== undefined &&
+        (v.kind !== 'tab' || !integer(o.wakeFocusedWindowId))) ||
       (o.focus !== undefined &&
         !['background', 'foreground', 'as-captured'].includes(String(o.focus))) ||
       (o.layoutApplied !== undefined && !bool(o.layoutApplied)) ||

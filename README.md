@@ -34,7 +34,7 @@ The biggest improvement for me over the other snoozers I’ve used is the little
 - Repeat hourly, daily, weekly, monthly, yearly, or every N days.
 - Select multiple weekdays or multiple dates in a month.
 - Follow device time or keep a recurring snooze in a named time zone.
-- Wake tabs at the next browser startup or every startup.
+- Wake tabs at the next browser startup or every startup. Automatic wakes give Chrome two minutes to restore your session. **Wake now** is available immediately.
 - Catch up a missed recurring snooze once when Chrome returns.
 - Search by title or URL, and wake, pause, activate, or delete snoozes in batches.
 - Undo recent deletions, re-snooze from history, or restore a backup.

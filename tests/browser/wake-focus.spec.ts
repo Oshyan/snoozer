@@ -8,6 +8,56 @@ const singleUrl = 'https://example.com/article';
 const savedWindow = ['https://example.com/outline', 'https://example.com/chapter'];
 
 for (const background of [true, false]) {
+  test(
+    'a switch while a saved window opens routes the next independent tab to the new working window, background=' +
+      background,
+    async ({ app }) => {
+      await app.command({ type: 'settings', patch: { wakeInBackground: background } });
+      const first = await app.createWindow([notesUrl, singleUrl]);
+      const other = await app.createWindow(['https://example.com/other-work']);
+      const bundle = await app.createWindow(savedWindow);
+      const originals = await app.tabs();
+      const selectedUrl = originals.find((t) => t.windowId === bundle.id && t.active)!.url;
+      const tab = originals.find((t) => t.url === singleUrl)!;
+      const wakeAt = Date.now() + 4000;
+      for (const request of [
+        { scope: 'window' as const, windowId: bundle.id! },
+        { scope: 'tab' as const, windowId: first.id!, tabId: tab.id! },
+      ])
+        await app.command({
+          type: 'capture',
+          request: { ...request, wakeAt, requestId: crypto.randomUUID() },
+        });
+      await app.page.evaluate(
+        async ({ before, after }) => {
+          await chrome.windows.update(before, { focused: true });
+          // Switch via Chrome as soon as the restored window appears, while its pages open.
+          const onCreated = () => {
+            chrome.windows.onCreated.removeListener(onCreated);
+            void chrome.windows.update(after, { focused: true });
+          };
+          chrome.windows.onCreated.addListener(onCreated);
+        },
+        { before: first.id!, after: other.id! },
+      );
+      await expect
+        .poll(async () => (await app.state()).history.filter((h) => h.action === 'woke').length)
+        .toBe(2);
+      const tabs = await app.tabs();
+      expect(tabs.filter((t) => t.url === singleUrl).map((t) => t.windowId)).toEqual([other.id]);
+      const restored = tabs.find((t) => t.url === selectedUrl)!;
+      expect(restored.active).toBe(true);
+      expect(tabs.filter((t) => t.windowId === restored.windowId).map((t) => t.url)).toEqual(
+        savedWindow,
+      );
+      expect(await app.page.evaluate(async () => (await chrome.windows.getLastFocused()).id)).toBe(
+        other.id,
+      );
+    },
+  );
+}
+
+for (const background of [true, false]) {
   for (const windowFirst of [true, false]) {
     test(`${windowFirst ? 'Window then tab' : 'Tab then window'}: scheduled wakes ${background ? 'preserve typing' : 'focus each destination in wake order'}`, async ({
       app,
@@ -57,6 +107,10 @@ for (const background of [true, false]) {
       );
 
       await notes.bringToFront();
+      await app.page.evaluate(
+        (id) => chrome.windows.update(id, { focused: true }),
+        editor.windowId,
+      );
       await notes.getByLabel('Notes').click();
       await app.page.evaluate(
         ({ id, windowId }) => {

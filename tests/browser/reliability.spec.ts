@@ -495,11 +495,15 @@ test('restored window retains feasible captured geometry', async ({ app }) => {
 });
 
 test.describe('persistently installed extension', () => {
-  test.use({ installedProfile: true });
+  test.use({ installedProfile: true, desktop: 'windowed' });
 
   test('startup snoozes distinguish worker reactivation from a full browser session', async ({
     app,
   }) => {
+    test.setTimeout(340_000);
+    await app.command({ type: 'settings', patch: { wakeInBackground: false } });
+    const overdue = await app.captureWindow(['https://example.com/overdue-window']);
+    const manual = await app.captureWindow(['https://example.com/manual']);
     const jobs: Job[] = [];
     for (const recurring of [false, true]) {
       const win = await app.createWindow([
@@ -508,8 +512,9 @@ test.describe('persistently installed extension', () => {
       await app.command({
         type: 'capture',
         request: {
-          scope: 'window',
+          scope: recurring ? 'window' : 'tab',
           windowId: win.id!,
+          tabId: (await app.tabs()).find((tab) => tab.windowId === win.id)!.id,
           wakeAt: Date.now() + 86_400_000,
           wakeOnStartup: true,
           startupRecurring: recurring,
@@ -540,25 +545,73 @@ test.describe('persistently installed extension', () => {
     app.page = await app.context.newPage();
     await app.page.goto(`chrome-extension://${app.id}/dashboard.html`);
     await app.command({ type: 'reconcile' });
-    expect((await app.state()).jobs).toHaveLength(2);
+    expect((await app.state()).jobs).toHaveLength(4);
     expect((await app.state()).history).toHaveLength(0);
-    await app.restartBrowser();
+    const due = Date.now() + 3000;
+    await app.command({ type: 'edit', id: overdue.id, patch: { wakeAt: due } });
+    await app.context.close();
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, due - Date.now()) + 100));
+    const launched = Date.now();
+    await app.launch();
+    const graceEnds = (await app.page.evaluate(() => chrome.alarms.get('due')))!.scheduledTime;
+    expect(graceEnds).toBeGreaterThanOrEqual(launched + 120_000);
+    await app.stopWorker();
+    await app.command({ type: 'reconcile' });
+    expect((await app.state()).history).toHaveLength(0);
+    expect((await app.page.evaluate(() => chrome.alarms.get('due')))!.scheduledTime).toBe(
+      graceEnds,
+    );
+    await app.page
+      .locator('[data-job-id="' + manual.id + '"]')
+      .getByRole('button', { name: 'Wake now', exact: true })
+      .click();
+    await expect.poll(async () => (await app.state()).history.length).toBe(1);
+    const working = (await app.tabs()).find((tab) => tab.url === app.page.url())!.windowId;
+    // Observe Chrome directly, so polling cannot wake Snoozer before its own alarm.
+    const births = app.page.evaluate(
+      () =>
+        new Promise<number[]>((resolve) => {
+          const times: number[] = [];
+          const observe = () => {
+            times.push(Date.now());
+            if (times.length === 3) {
+              chrome.tabs.onCreated.removeListener(observe);
+              resolve(times);
+            }
+          };
+          chrome.tabs.onCreated.addListener(observe);
+        }),
+    );
+    await app.suspendWorker();
+    const wakeUrls = [overdue, ...jobs].map((job) => job.members[0].url);
     await expect
       .poll(
-        async () => (await app.state()).history.filter((entry) => entry.action === 'woke').length,
+        async () => (await app.tabs()).filter((tab) => wakeUrls.includes(tab.url ?? '')).length,
+        { timeout: 145_000, intervals: [1000] },
       )
-      .toBe(2);
+      .toBe(3);
+    expect(Math.min(...(await births))).toBeGreaterThanOrEqual(graceEnds);
+    await expect.poll(async () => (await app.state()).history.length).toBe(4);
     let state = await app.state();
+    expect(
+      state.history
+        .filter((entry) => entry.job.id !== manual.id)
+        .every((entry) => entry.at >= graceEnds),
+    ).toBe(true);
+    const reopened = await app.tabs();
+    expect(reopened.find((tab) => tab.url === jobs[0].members[0].url)?.windowId).toBe(working);
+    expect(reopened.find((tab) => tab.url === overdue.members[0].url)?.windowId).not.toBe(working);
     expect(state.jobs.some((job) => job.id === jobs[0].id)).toBe(false);
     expect(state.jobs.find((job) => job.id === jobs[1].id)?.startupRecurring).toBe(true);
     await app.stopWorker();
-    expect((await app.state()).history.filter((entry) => entry.action === 'woke')).toHaveLength(2);
+    expect((await app.state()).history.filter((entry) => entry.action === 'woke')).toHaveLength(4);
     await app.restartBrowser();
     await expect
       .poll(
         async () => (await app.state()).history.filter((entry) => entry.action === 'woke').length,
+        { timeout: 145_000, intervals: [1000] },
       )
-      .toBe(3);
+      .toBe(5);
     state = await app.state();
     expect(state.jobs).toHaveLength(1);
     expect(state.jobs[0].id).toBe(jobs[1].id);

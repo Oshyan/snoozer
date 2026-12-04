@@ -18,6 +18,7 @@ import {
   type Job,
   type LastSchedule,
   type Member,
+  type Occurrence,
   type Progress,
   type Response,
   type State,
@@ -63,6 +64,15 @@ const hasRecoveryDeliveries = (j: Job) =>
   j.status === 'recovery' &&
   j.occurrence?.windowId !== undefined &&
   j.occurrence.progress.some(awaitingDelivery);
+// Both alarm repair and dispatch use the same earliest allowed opening time.
+function nextOpening(job: Job, state: State, wakeAfter: number, now: number): number | undefined {
+  if (job.status === 'restoring' && job.occurrence?.phase === 'queued')
+    return job.occurrence.focus === 'as-captured' ? now : Math.max(wakeAfter, now);
+  if (job.status !== 'scheduled') return;
+  if (!job.wakeOnStartup) return Math.max(wakeAfter, job.wakeAt);
+  if (state.browserStartup && job.startupSession !== state.browserStartup)
+    return Math.max(wakeAfter, now);
+}
 export class Engine {
   private tail: Promise<unknown> = Promise.resolve();
   private completionSerial = 0;
@@ -82,6 +92,7 @@ export class Engine {
     private store: Store,
     private browser: Browser,
     private now: () => number = Date.now,
+    private automaticWakesAfter: () => Promise<number> = async () => 0,
   ) {}
   private readonly activeCloses = new Set<string>();
   private write<T>(operation: () => Promise<T>): Promise<T> {
@@ -142,9 +153,15 @@ export class Engine {
     await this.store.save(s);
   }
   private async alarms(s: State) {
-    const active = s.jobs.filter(
-      (j) => (j.status === 'scheduled' && !j.wakeOnStartup) || j.status === 'restoring',
-    );
+    const wakeAfter = await this.automaticWakesAfter();
+    const now = this.now();
+    let nextAlarm: number | undefined;
+    for (const job of s.jobs) {
+      const at =
+        nextOpening(job, s, wakeAfter, now) ??
+        (job.status === 'restoring' ? now + 30_000 : undefined);
+      if (at !== undefined) nextAlarm = Math.min(nextAlarm ?? at, at);
+    }
     const recoverySession = s.jobs.some(
       (j) => hasRecoveryDeliveries(j) || (j.status === 'recovery' && j.capture),
     )
@@ -167,17 +184,7 @@ export class Engine {
           : [];
       }),
     );
-    await this.browser.alarm(
-      active.length
-        ? Math.min(
-            ...active.map((j) =>
-              j.status === 'restoring'
-                ? this.now() + (j.occurrence?.phase === 'queued' ? 0 : 30_000)
-                : j.wakeAt,
-            ),
-          )
-        : undefined,
-    );
+    await this.browser.alarm(nextAlarm);
   }
   private refreshDeadlines(s: State): boolean {
     let changed = false;
@@ -544,14 +551,9 @@ export class Engine {
             j.status === 'capturing' ||
             (j.status === 'recovery' && j.capture),
         );
-        const queued = s.jobs.filter(
-          (j) =>
-            (j.status === 'restoring' && j.occurrence?.phase === 'queued') ||
-            (j.status === 'scheduled' &&
-              (j.wakeOnStartup
-                ? Boolean(s.browserStartup && j.startupSession !== s.browserStartup)
-                : j.wakeAt <= this.now())),
-        );
+        const wakeAfter = await this.automaticWakesAfter();
+        const now = this.now();
+        const queued = s.jobs.filter((j) => (nextOpening(j, s, wakeAfter, now) ?? Infinity) <= now);
         // The first destination checkpoint saves all routes before Chrome can
         // change focus. A later pass can safely open the next group of 20.
         if (queued.length) {
@@ -1299,6 +1301,7 @@ export class Engine {
       if (job.kind === 'tab' && (o.workingWindowId === undefined || o.session !== session)) {
         if (workingWindowId === undefined) workingWindowId = await this.browser.workingWindow();
         o.workingWindowId = workingWindowId;
+        delete o.wakeFocusedWindowId;
       }
       o.session = session;
     }
@@ -1339,6 +1342,12 @@ export class Engine {
       );
       return;
     }
+    let workingWindowId: number | null = null;
+    if (j.kind === 'tab') {
+      workingWindowId = this.resolveWorkingWindow(occurrence, await this.browser.workingWindow());
+      occurrence.workingWindowId = workingWindowId;
+      delete occurrence.wakeFocusedWindowId;
+    }
     const first = occurrence.progress.findIndex((p) => !memberDelivered(p));
     if (first > 0) occurrence.anchorMember = first;
     occurrence.phase = 'opening';
@@ -1348,7 +1357,7 @@ export class Engine {
       anchor = await this.browser.createAnchor(
         j.kind,
         occurrence.anchor,
-        occurrence.workingWindowId ?? null,
+        workingWindowId,
         j.bounds,
       );
     } catch (e) {
@@ -1367,6 +1376,11 @@ export class Engine {
     await this.save(s);
     await this.browser.forgetBirth?.(occurrence.anchor);
     await this.resume(s, j);
+  }
+  private resolveWorkingWindow(o: Occurrence, current: number | null) {
+    return current !== null && current !== o.wakeFocusedWindowId
+      ? current
+      : (o.workingWindowId ?? null);
   }
   private recordDestination(s: State, job: Job, anchor: { windowId: number; tabId: number }) {
     const o = job.occurrence!;
@@ -1635,7 +1649,16 @@ export class Engine {
         // Manually opened pages may be outside the automatic destination.
         const members = j.members.filter((_, i) => o.progress[i].phase !== 'manual-opened');
         const ids = o.progress.filter((p) => p.phase !== 'manual-opened').map((p) => p.tabId!);
-        if (ids.length) await this.browser.finish({ ...j, members }, ids);
+        const focus = ids.length ? await this.browser.finish({ ...j, members }, ids) : undefined;
+        if (focus) {
+          for (const next of s.jobs) {
+            const queued = next.occurrence;
+            if (next.kind !== 'tab' || queued?.phase !== 'queued' || queued.session !== o.session)
+              continue;
+            queued.workingWindowId = this.resolveWorkingWindow(queued, focus.from);
+            queued.wakeFocusedWindowId = focus.to;
+          }
+        }
       } catch (e) {
         j.error = 'Pages opened, but some window details could not be restored: ' + errorText(e);
       }

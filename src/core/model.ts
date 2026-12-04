@@ -96,6 +96,8 @@ export type Occurrence = {
   // A planned working window is not evidence of a successful tab creation.
   // null means Chrome had no regular window. Older journals omit the field.
   workingWindowId?: number | null;
+  // Only used while queued: Snoozer's last foreground wake in this batch.
+  wakeFocusedWindowId?: number;
   focus?: WakeFocus;
   notice?: RecoveryNotice;
   id: string;

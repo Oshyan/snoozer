@@ -16,7 +16,27 @@ import { ChromeBrowser } from './platform/browser';
 import { captureTarget, highlightedTabs, type DisplacedSelection } from './platform/capture-target';
 import { updateToolbarTooltip } from './ui/command-tooltip';
 const database = new Database();
-const engine = new Engine(database, new ChromeBrowser(() => scheduleNavigationCheck()));
+// A cold worker can receive a due alarm before Chrome dispatches onStartup.
+// Establish the hold before serving any event. Session storage survives worker sleep.
+const startupDeadline = Date.now() + 2 * 60_000;
+const graceKey = 'automaticWakesAfter';
+let wakeAfter = chrome.storage.session.get(graceKey).then(async (saved) => {
+  if (typeof saved[graceKey] === 'number') return saved[graceKey] as number;
+  await chrome.storage.session.set({ [graceKey]: startupDeadline });
+  return startupDeadline;
+});
+function setWakeAfter(value: number) {
+  wakeAfter = wakeAfter.then(async (previous) => {
+    if (previous !== value) await chrome.storage.session.set({ [graceKey]: value });
+    return value;
+  });
+}
+const engine = new Engine(
+  database,
+  new ChromeBrowser(() => scheduleNavigationCheck()),
+  Date.now,
+  () => wakeAfter,
+);
 let broadcastRevision = -1;
 let broadcastGeneration: string | undefined;
 const signal = async () => {
@@ -243,10 +263,14 @@ chrome.tabGroups.onRemoved.addListener((group) => {
   void chrome.storage.session.remove('group-source:' + group.id);
 });
 chrome.alarms.onAlarm.addListener(reconcile);
-chrome.runtime.onStartup.addListener(
-  () => void engine.dispatch({ type: 'reconcile', browserStarted: true }).then(signal),
-);
-chrome.runtime.onInstalled.addListener(() => {
+let profileStarting = false;
+chrome.runtime.onStartup.addListener(() => {
+  profileStarting = true;
+  setWakeAfter(startupDeadline);
+  void engine.dispatch({ type: 'reconcile', browserStarted: true }).then(signal);
+});
+chrome.runtime.onInstalled.addListener(({ reason }) => {
+  if (reason === 'install' || (reason === 'update' && !profileStarting)) setWakeAfter(0);
   void chrome.contextMenus.removeAll().then(() => {
     chrome.contextMenus.create({
       id: 'snooze',

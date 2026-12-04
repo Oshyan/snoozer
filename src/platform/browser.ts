@@ -46,7 +46,7 @@ export interface Browser {
   ): Promise<NavigationState>;
   watchPending?(ids: number[]): Promise<void>;
   find(url: string): Promise<chrome.tabs.Tab[]>;
-  finish(job: Job, ids: number[]): Promise<void>;
+  finish(job: Job, ids: number[]): Promise<void | { from: number | null; to: number }>;
   sound?(): Promise<void>;
   retireRecoveryNotices(active: ReadonlySet<string>): Promise<void>;
   openReviewedPage(url: string, active: boolean, windowId?: number): Promise<string | undefined>;
@@ -404,8 +404,12 @@ export class ChromeBrowser implements Browser {
       });
     }
     if (activate >= 0 && (await this.tab(ids[activate]))?.windowId === windowId) {
+      const from = focus === 'foreground' ? await this.workingWindow() : null;
       await chrome.tabs.update(ids[activate], { active: true });
-      if (focus === 'foreground') await chrome.windows.update(windowId, { focused: true });
+      if (focus === 'foreground') {
+        await chrome.windows.update(windowId, { focused: true });
+        return { from, to: windowId };
+      }
     }
   }
   async sound() {

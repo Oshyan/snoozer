@@ -193,6 +193,39 @@ const capture = (tabId: number, scope: 'tab' | 'window' = 'tab') => ({
   request: { scope, windowId: 1, tabId, wakeAt: now + 10000, requestId: 'capture-one' },
 });
 describe('durable engine invariants', () => {
+  it('early alarms, startup and worker reactivation share a deadline; explicit wakes remain available', async () => {
+    const { store, browser } = setup([job(1), job(2, { wakeOnStartup: true }), job(3)]);
+    const deadline = now + 120_000;
+    let clock = now;
+    const worker = () =>
+      new Engine(
+        store,
+        browser,
+        () => clock,
+        async () => deadline,
+      );
+    const first = worker();
+    for (const browserStarted of [false, true]) {
+      await first.dispatch({ type: 'reconcile', browserStarted });
+      expect(browser.opens).toBe(0);
+      expect(browser.alarmAt).toBe(deadline);
+    }
+    clock = deadline - 1;
+    const resumed = worker();
+    await resumed.dispatch({ type: 'reconcile' });
+    await resumed.dispatch({ type: 'wake', ids: ['job3'] });
+    expect(browser.opens).toBe(1);
+    expect(browser.alarmAt).toBe(deadline);
+    clock = deadline;
+    await resumed.dispatch({ type: 'reconcile' });
+    await resumed.dispatch({ type: 'reconcile' });
+    expect(browser.opens).toBe(3);
+    expect(store.state.history.map((entry) => entry.job.id).sort()).toEqual([
+      'job1',
+      'job2',
+      'job3',
+    ]);
+  });
   it('rejects unknown target scopes before saving or closing any source', async () => {
     const { store, browser, engine } = setup();
     const first = browser.add('https://example.com/first');
@@ -259,7 +292,7 @@ describe('durable engine invariants', () => {
     expect(browser.opens).toBe(21);
   });
   it.each(['worker', 'browser'])(
-    'keeps queued destinations valid across a %s restart',
+    'follows a switch to another working window across a %s restart',
     async (restart) => {
       const { store, browser, engine } = setup(Array.from({ length: 21 }, (_, i) => job(i)));
       let focused = 7;
@@ -274,7 +307,7 @@ describe('durable engine invariants', () => {
       const resumed = new Engine(store, browser, () => now);
       expect((await resumed.dispatch({ type: 'reconcile' })).ok).toBe(true);
       const returned = await browser.find('https://example.com/20');
-      expect(returned.map((tab) => tab.windowId)).toEqual([restart === 'worker' ? 7 : 9]);
+      expect(returned.map((tab) => tab.windowId)).toEqual([9]);
       expect(store.state.history).toHaveLength(21);
     },
   );
