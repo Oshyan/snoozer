@@ -1,3 +1,4 @@
+import { actionPending } from './action-scope';
 import { openPageTab } from '../platform/page-access';
 
 // Each open extension document owns its unsaved input. Closing it releases the draft.
@@ -203,6 +204,12 @@ export function installDraftGuard() {
             ? target
             : target.closest<HTMLElement>(controls);
         if (!control || control.matches('nav [aria-current="page"], :disabled')) return;
+        // A second action must not open a discard prompt for a draft being saved.
+        if ((control instanceof HTMLButtonElement || type === 'submit') && actionPending(control)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          return;
+        }
         const open = pageOpenActions.get(control);
         const link = control instanceof HTMLAnchorElement;
         if (type === 'auxclick' && ((event as MouseEvent).button !== 1 || (!open && !link))) return;

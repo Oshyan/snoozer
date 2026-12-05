@@ -30,7 +30,7 @@ No. All executable code is packaged with the extension. Imported JSON is parsed 
 
 ## Data usage
 
-Disclose Web history for saved URLs, page titles, and wake history, and Website content for the page titles used as labels. The extension reads tab metadata and does not scrape page bodies. Imported files may contain extra fields retained locally for recovery. Snoozer has no analytics, advertising, external data recipients, or account system. Opening a saved web address makes an ordinary browser request to that destination.
+The developer collects no user data. Leave all data collection categories unchecked. Snoozer stores the URLs, titles, and schedules you choose in your Chrome profile and processes imports there. It sends no telemetry. When a tab wakes, Chrome visits the saved address as it normally would.
 
 The proposed publisher declarations cover these practices. Snooze data is used only for scheduling, restoration, import, and recovery. It is not sold, transferred to data brokers, used for advertising, or used to determine creditworthiness or lending eligibility. Review the dashboard declarations before attesting.
 

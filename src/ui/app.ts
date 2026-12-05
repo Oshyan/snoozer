@@ -1,3 +1,4 @@
+import { actionPending, beginAction, scopeActions } from './action-scope';
 import { DraftClock, showClockValue } from './draft-clock';
 import { focusFirstControl, preserveListFocus, returnFocusOnEditorClose } from './list-focus';
 import { playWakeSound } from './wake-sound';
@@ -223,7 +224,8 @@ function renderStatus() {
     .join(' ');
 }
 async function run(action: () => void | Promise<void>, b?: HTMLButtonElement): Promise<void> {
-  if (b?.ariaBusy === 'true') return;
+  if (b && (b.ariaBusy === 'true' || actionPending(b))) return;
+  const release = b && beginAction(b);
   if (b) {
     b.ariaBusy = 'true';
   }
@@ -232,6 +234,7 @@ async function run(action: () => void | Promise<void>, b?: HTMLButtonElement): P
   } catch (error) {
     feedback(error instanceof Error ? error.message : String(error), true);
   } finally {
+    release?.();
     if (b) {
       b.removeAttribute('aria-busy');
     }
@@ -1783,6 +1786,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     selectAll.input.checked = visible.length > 0 && visibleSelected === visible.length;
     selectAll.input.indeterminate = visibleSelected > 0 && visibleSelected < visible.length;
     const actions = group('row bulk-actions');
+    scopeActions(actions, ids);
     actions.classList.toggle('inactive', !selected.size);
     bulk.replaceChildren(node('small', `${selected.size} selected`, 'selection-count'), actions);
     const targets = snapshot.jobs.filter((j) => selected.has(j.id));
@@ -1817,6 +1821,7 @@ function renderPending(content: HTMLElement, recovery: boolean, snapshot = state
     const { mutate, wake } = viewCommands(snapshot);
     const row = node('article', '', 'job');
     row.dataset.jobId = job.id;
+    scopeActions(row, [job.id]);
     const check = input('checkbox');
     check.checked = selected.has(job.id);
     check.setAttribute('aria-label', `Select ${job.title}`);
@@ -2214,6 +2219,7 @@ function openEditor(content: HTMLElement, title: string): HTMLFormElement {
 function editJob(job: Job, content: HTMLElement, view: State): void {
   const { send, wake } = viewCommands(view);
   const form = openEditor(content, 'Edit snooze');
+  scopeActions(form, [job.id]);
   const title = input('text', job.title);
   const originalTitle = title.value;
   title.required = true;
@@ -2391,6 +2397,7 @@ function recoveryMemberList(job: Job, view: State, session?: string): HTMLElemen
 
 async function recoveryEditor(listed: Job, content: HTMLElement, view: State): Promise<void> {
   const form = openEditor(content, 'Review interrupted snooze');
+  scopeActions(form, [listed.id]);
   const [current, session] = await Promise.all([send({ type: 'state' }), readBrowserSession()]);
   if (!form.isConnected) return;
   const latest = current.state!;
@@ -2837,6 +2844,7 @@ function preservedRecords(records: State['quarantine'], pageSize: number) {
 }
 
 function renderData(content: HTMLElement): void {
+  scopeActions(content, ['import-and-backups']);
   content.append(
     node('h1', 'Import & backups'),
     node(
