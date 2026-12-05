@@ -352,6 +352,7 @@ test('a corrected preview retires its earlier error and repeated snapshot review
     'not valid JSON',
   );
   await page.getByRole('button', { name: 'Import paused' }).click();
+  await expect(page.getByRole('status')).toContainText('Imported paused.');
   await page.getByRole('button', { name: 'Show local backups' }).click();
   const review = page.getByRole('button', { name: 'Review restore' }).first();
   await review.click();

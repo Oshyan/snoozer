@@ -222,6 +222,7 @@ test('Wake now reports the saved series outcome for a due last date and an early
   await expect(last.getByRole('button', { name: 'Activate', exact: true })).toBeVisible();
   await new Promise((done) => setTimeout(done, Math.max(0, due - Date.now() + 50)));
   await last.getByRole('button', { name: 'Activate', exact: true }).click();
+  await expect(app.page.getByRole('status')).toHaveText('Snooze activated.');
   await last.getByRole('button', { name: 'Wake now', exact: true }).click();
   await expect(app.page.getByRole('status')).toContainText('final occurrence');
   const state = await app.state();
