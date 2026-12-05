@@ -1,15 +1,13 @@
-import { readExportText } from './core/archive';
-import { readStreamedArchive, archiveParts, recoveryParts } from './core/archive-stream';
+import {
+  readStreamedArchive,
+  readLegacyArchiveText,
+  archiveParts,
+  recoveryParts,
+} from './core/archive-stream';
 import { archivePort, recoveryPort, serveArchive } from './platform/archive-port';
 import { commandPort, serveCommand } from './platform/command-port';
 import { Engine } from './core/engine';
-import {
-  ARCHIVE_FILE_LIMIT,
-  ARCHIVE_LIMIT_MESSAGE,
-  needsRecovery,
-  type Response,
-  type Command,
-} from './core/model';
+import { needsRecovery, type Response, type Command } from './core/model';
 import { presetTime, calendarDayBounds } from './core/recurrence';
 import { Database } from './platform/store';
 import { ChromeBrowser } from './platform/browser';
@@ -110,13 +108,13 @@ async function dispatchMessage(command: Command): Promise<Response> {
   try {
     const response = await fetch('blob:' + chrome.runtime.getURL(command.token));
     if (!response.ok || !response.body) throw new Error('Choose the backup file again.');
-    let source: { text: string } | { archiveState: unknown };
+    let source: { text: string } | { readVerifiedState: () => unknown };
     if (command.streamed) {
-      source = { archiveState: await readStreamedArchive(response.body) };
+      const state = await readStreamedArchive(response.body);
+      // Only the worker can supply a function. Runtime messages cannot supply pre-parsed state.
+      source = { readVerifiedState: () => state };
     } else {
-      const blob = await response.blob();
-      if (blob.size > ARCHIVE_FILE_LIMIT) throw new Error(ARCHIVE_LIMIT_MESSAGE);
-      source = { text: await readExportText(blob) };
+      source = { text: await readLegacyArchiveText(response.body) };
     }
     const result = await engine.dispatch({
       type: 'restore-archive',

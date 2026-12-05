@@ -292,7 +292,9 @@ export class Engine {
     }
     if (c.type === 'restore-archive') {
       const state =
-        'archiveState' in c ? prepareNativeState(c.archiveState) : parseNativeRestore(c.text);
+        'readVerifiedState' in c
+          ? prepareNativeState(c.readVerifiedState())
+          : parseNativeRestore(c.text);
       state.revision++;
       await this.store.save(state, true, c.reviewed);
       this.completed.clear();

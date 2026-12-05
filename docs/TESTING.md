@@ -82,13 +82,13 @@ Two-dashboard tests replace a backup while an editor is open, resolve one recurr
 
 Window recovery tests delay the first of two pinned members, restart the worker, and compare every restored tab's order and pin state. A separate case closes a delivered tab while another still has its blank placeholder. The sibling must finish in its original window and the recurring job must record one wake. Capture, navigation and cleanup tests also move tabs between windows or duplicate a placeholder before Snoozer acts.
 
-The dashboard backup regression starts with 129 MiB of synthetic source data, then deletes the snooze so both history and trash retain a copy. It downloads the resulting backup, restores that file through the picker and checks both complete copies in IndexedDB after a worker restart.
+The dashboard backup tests round-trip over 30 MiB of synthetic History and Trash data and verify both copies after a worker restart. Oversized files and excessive record counts are rejected through the restore form for both archive formats. The tests compare the current data and rollback snapshot list before and after rejection.
 
 ## Release candidate 0.1.34
 
 Formatting, type checking, the production build, all 233 unit tests, and all 109 browser tests passed. Browser verification used disposable Chrome for Testing profiles.
 
-The release regressions cover context-menu and keyboard targeting, stale import previews, and a 65 MiB backup restored, reopened, and exported with its original data. The targeting tests deliver Chrome’s event arguments to the registered handlers in a disposable build and verify the resulting tabs and windows.
+The release regressions cover context-menu and keyboard targeting, stale import previews, and a backup with 4 MiB of original import data restored, reopened, and exported with its original data. The targeting tests deliver Chrome’s event arguments to the registered handlers in a disposable build and verify the resulting tabs and windows.
 
 Dashboard tests cover two editors consuming the same displayed occurrence, conflicting Settings saves that affect a linked wake, and activating, deleting, and undoing 1,001 matching schedules across a worker restart. The monthly import regression renames a snooze after its first wake and checks the next date and time against a different simulated device zone.
 

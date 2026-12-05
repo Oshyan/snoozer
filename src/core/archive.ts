@@ -1,4 +1,4 @@
-import { ARCHIVE_FILE_LIMIT } from './model';
+import { ARCHIVE_FILE_LIMIT, ARCHIVE_LIMIT_MESSAGE } from './model';
 import { record } from './validation';
 export const MAX_METADATA_DEPTH = 256;
 
@@ -11,7 +11,7 @@ export async function readExportText(file: Blob): Promise<string> {
   }
 }
 
-// Bound bytes for legacy files and individual streamed fields. Most JSON is small
+// Most JSON is small
 // enough to fit even at three UTF-8 bytes per UTF-16 code unit.
 export function fitsArchive(text: string, limit = ARCHIVE_FILE_LIMIT): boolean {
   if (text.length > limit) return false;
@@ -35,6 +35,47 @@ export function fitsArchive(text: string, limit = ARCHIVE_FILE_LIMIT): boolean {
   return true;
 }
 
+// Bound both wire size and the work of materializing many small JSON entries.
+export class ArchiveBudget {
+  private bytes = 0;
+  private structure = 0;
+  private depth = 0;
+  private quoted = false;
+  private escaped = false;
+
+  addBytes(size: number) {
+    this.bytes += size;
+    if (this.bytes > ARCHIVE_FILE_LIMIT) throw new Error(ARCHIVE_LIMIT_MESSAGE);
+  }
+
+  scan(text: string) {
+    for (const ch of text) {
+      if (this.quoted) {
+        if (this.escaped) this.escaped = false;
+        else if (ch === '\\') this.escaped = true;
+        else if (ch === '"') this.quoted = false;
+      } else if (ch === '"') this.quoted = true;
+      else if (ch === ']' || ch === '}') this.depth--;
+      else if (ch === '[' || ch === '{' || ch === ',' || ch === ':') {
+        // Allow the archive envelope, state, history and journal wrappers around metadata.
+        if ((ch === '[' || ch === '{') && ++this.depth > MAX_METADATA_DEPTH + 12)
+          throw new Error('Backup metadata is too deeply nested.');
+        if (++this.structure > 2_000_000)
+          throw new Error('This backup contains too many JSON entries.');
+      }
+    }
+  }
+}
+
+export function parseExportJson(text: string, invalidJson: string): unknown {
+  new ArchiveBudget().scan(text);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(invalidJson);
+  }
+}
+
 function checkDepth(value: unknown, depth = 0): void {
   if (depth > MAX_METADATA_DEPTH) throw new Error('Backup metadata is too deeply nested.');
   if (!value || typeof value !== 'object') return;
@@ -51,6 +92,33 @@ function checkJobDepth(job: unknown) {
         else checkDepth(entry);
       }
     } else checkDepth(value);
+  }
+}
+
+// One combined allowance for records, saved tab members and request references,
+// including copies held by History and Trash. Apply only at the full-backup boundary.
+export function checkArchiveCollections(state: Record<string, unknown>): void {
+  let count = 0;
+  function charge(n: number) {
+    count += n;
+    if (count > 250_000)
+      throw new Error('This backup contains too many saved records or tab references.');
+  }
+  for (const value of Object.values(state)) if (Array.isArray(value)) charge(value.length);
+  for (const key of ['jobs', 'history', 'trash']) {
+    const rows = state[key];
+    if (!Array.isArray(rows)) continue;
+    for (const row of rows) {
+      const job = key === 'jobs' ? row : record(row) && row.job;
+      if (record(job) && Array.isArray(job.members)) charge(job.members.length);
+    }
+  }
+  if (record(state.requests)) {
+    for (const key in state.requests) {
+      if (!Object.hasOwn(state.requests, key)) continue;
+      const refs = state.requests[key];
+      charge(1 + (Array.isArray(refs) ? refs.length : 0));
+    }
   }
 }
 

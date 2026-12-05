@@ -19,7 +19,12 @@ import {
   recurrenceKey,
   recordedError,
 } from './model';
-import { checkNativeStateDepth, fitsArchive } from './archive';
+import {
+  parseExportJson,
+  checkArchiveCollections,
+  checkNativeStateDepth,
+  fitsArchive,
+} from './archive';
 import { MAX_JOB_MEMBERS, isJobStatus, record, validateJob, validateState } from './validation';
 import {
   inferredDeadlineBases,
@@ -192,17 +197,13 @@ function member(raw: unknown, id: string): Member {
 type Source = { raw: unknown; format: string; timestamp?: number };
 export async function parseImport(input: string, timezone: string): Promise<ImportPreview> {
   validateTimezone(timezone);
-  if (typeof input !== 'string' || new TextEncoder().encode(input).byteLength > IMPORT_FILE_LIMIT)
+  if (typeof input !== 'string' || !fitsArchive(input, IMPORT_FILE_LIMIT))
     throw new Error('Import files must be at most 16 MiB.');
-  let root: unknown;
-  try {
-    root = JSON.parse(input);
-  } catch {
-    throw new Error('This file is not valid JSON.');
-  }
+  const root = parseExportJson(input, 'This file is not valid JSON.');
   if (record(root) && root.format === 'snoozer') {
     if (root.version !== 1 || !record(root.state))
       throw new Error('Unsupported Snoozer export version or shape.');
+    checkArchiveCollections(root.state);
     checkNativeStateDepth(root.state);
   } else safeShape(root);
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
@@ -460,12 +461,7 @@ export async function parseImport(input: string, timezone: string): Promise<Impo
  */
 export function parseNativeRestore(input: string): State {
   if (typeof input !== 'string' || !fitsArchive(input)) throw new Error(ARCHIVE_LIMIT_MESSAGE);
-  let root: unknown;
-  try {
-    root = JSON.parse(input);
-  } catch {
-    throw new Error('This backup is not valid JSON.');
-  }
+  const root = parseExportJson(input, 'This backup is not valid JSON.');
   if (!record(root) || root.format !== 'snoozer' || root.version !== 1)
     throw new Error('Choose a complete version 1 Snoozer backup.');
   return prepareNativeState(root.state);
@@ -473,6 +469,7 @@ export function parseNativeRestore(input: string): State {
 
 export function prepareNativeState(state: unknown): State {
   if (!record(state)) throw new Error('Choose a complete Snoozer backup.');
+  checkArchiveCollections(state);
   checkNativeStateDepth(state);
   validateState(state);
   return pauseRestoredState(state);

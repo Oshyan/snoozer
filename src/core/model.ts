@@ -1,9 +1,7 @@
 export const MAX_JOBS = 50_000;
 export const IMPORT_FILE_LIMIT = 16 * 1024 * 1024;
-// Older unframed files and individual JSON values must fit in a Chrome string.
-export const ARCHIVE_FILE_LIMIT = 500 * 1024 * 1024;
-export const ARCHIVE_LIMIT_MESSAGE =
-  'An older single-document Snoozer backup must fit in 500 MiB of UTF-8 JSON.';
+export const ARCHIVE_FILE_LIMIT = 32 * 1024 * 1024;
+export const ARCHIVE_LIMIT_MESSAGE = 'A complete Snoozer backup can be at most 32 MiB.';
 export type Recurrence = {
   frequency: 'hourly' | 'daily' | 'weekly' | 'monthly' | 'yearly' | 'interval';
   time: string;
@@ -459,7 +457,7 @@ type CommandBody =
   | { type: 'backups' }
   | { type: 'restore-backup'; index: number; token?: string }
   | { type: 'restore-archive'; text: string }
-  | { type: 'restore-archive'; archiveState: unknown }
+  | { type: 'restore-archive'; readVerifiedState: () => unknown }
   | { type: 'restore-archive-file'; token: string; streamed?: boolean };
 export type Response =
   | { ok: true; state?: State; data?: unknown; warning?: string }

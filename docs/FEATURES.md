@@ -17,6 +17,7 @@ Snoozer combines the snooze-specific capabilities observed in Snooooze, Delayo, 
 | Data portability                                 | Native full export/restore; additive paused imports from all four references; raw source metadata and unsupported records retained; exact replay is idempotent and changed-file overlap is reviewed explicitly. |
 | Recovery                                         | Strict IndexedDB transactions; current, previous and spaced snapshots; capture/restore/cleanup journals; conservative cross-session reconciliation; raw corruption export.                                      |
 | Privacy and efficiency                           | No runtime network service, account or analytics; native DOM/CSS, strict TypeScript and native Temporal; no third-party runtime JavaScript library.                                                             |
+| Security review                                  | OpenAI Daybreak completed a repository-wide static security scan of 0.1.63 on December 4, 2026. See the [scope and findings](../SECURITY.md).                                                                   |
 
 ## Snoozing selected tabs together
 

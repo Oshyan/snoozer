@@ -1,6 +1,6 @@
 # Snoozer privacy policy
 
-Snoozer saves the information it needs to reopen tabs and windows when you ask. It keeps this information in the Chrome profile where you use the extension. Snoozer has no account, analytics, advertising, or developer-operated server. The developer does not receive, sell, or share your snooze data.
+Snoozer saves the information it needs to reopen tabs and windows when you ask. It keeps this information in the Chrome profile where you use the extension. Snoozer sends no telemetry. The developer collects no usage statistics, browsing activity, or snooze data. Snoozer has no account, analytics, advertising, or developer-operated server.
 
 ## What Snoozer reads and saves
 
@@ -19,3 +19,7 @@ Imports are processed on your device. Snoozer can retain original records from a
 ## Your controls
 
 Open **Scheduled tabs** to review, edit, or delete snoozes. **Settings** lets you adjust wake-history retention. Deleted or older records can remain in undo history or local recovery snapshots. Removing Snoozer from the profile removes its extension storage. Separately saved exports remain wherever you saved them and can be deleted there.
+
+## Verify this in the source
+
+The [source for version 0.1.63](https://github.com/Oshyan/snoozer/tree/32e7aeb0831674b6e59f5389e943f93206837188) includes the extension’s permissions in `scripts/build.mjs`, the navigation observer in `src/platform/wake-navigation.ts`, and local database writes in `src/platform/store.ts`. Anyone can check these paths once the repository is public.

@@ -1,7 +1,12 @@
 // This is ordinary native v1 JSON. Newlines frame complete values or structural
 // tokens so a large file can be restored without materializing its entire text.
-import { ARCHIVE_FILE_LIMIT, type State } from './model';
-import { checkNativeStateDepth, MAX_METADATA_DEPTH } from './archive';
+import type { State } from './model';
+import {
+  ArchiveBudget,
+  checkArchiveCollections,
+  checkNativeStateDepth,
+  MAX_METADATA_DEPTH,
+} from './archive';
 
 export const archiveHeader = '{"format":"snoozer","version":1,"stream":"records-v1","state":';
 const partSize = 256 * 1024;
@@ -47,7 +52,7 @@ function* quoted(text: string): Generator<string> {
       end--;
     const escaped = JSON.stringify(text.slice(start, end)).slice(1, -1);
     bytes += encoder.encode(escaped).length;
-    if (bytes > ARCHIVE_FILE_LIMIT) throw new Error(scalarError);
+    if (bytes > 500 * 1024 * 1024) throw new Error(scalarError);
     yield escaped;
     start = end;
   }
@@ -127,43 +132,71 @@ export function* archiveParts(state: State, options: ArchiveOptions = {}): Gener
   const size = options.partSize ?? partSize;
   if (!Number.isInteger(size) || size < 4 || size > partSize)
     throw new Error('Invalid backup transfer size.');
+  checkArchiveCollections(state);
   checkNativeStateDepth(state);
-  yield* chunks(framed(state), size);
+  const budget = new ArchiveBudget();
+  const encoder = new TextEncoder();
+  for (const part of chunks(framed(state), size)) {
+    budget.addBytes(encoder.encode(part).byteLength);
+    budget.scan(part);
+    yield part;
+  }
 }
 
-async function* lines(bytes: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+async function* archiveBytes(bytes: ReadableStream<Uint8Array>, budget: ArchiveBudget) {
   const reader = bytes.getReader();
-  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-  let parts: string[] = [];
-  let length = 0;
+
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      for (let from = 0; from < value.byteLength;) {
-        const newline = value.indexOf(10, from);
-        const end = newline < 0 ? value.byteLength : newline;
-        length += end - from;
-        // One extra byte allows the colon after a maximal quoted property name.
-        if (length > ARCHIVE_FILE_LIMIT + 1) throw new Error(scalarError);
-        if (end > from) parts.push(decoder.decode(value.subarray(from, end), { stream: true }));
-        if (newline === -1) break;
-        parts.push(decoder.decode());
-        yield parts.join('');
-        parts = [];
-        length = 0;
-        from = end + 1;
-      }
+      budget.addBytes(value.byteLength);
+      yield value;
     }
-    const tail = decoder.decode();
-    if (tail) parts.push(tail);
-    if (parts.length) yield parts.join('');
   } finally {
     try {
       await reader.cancel();
     } finally {
       reader.releaseLock();
     }
+  }
+}
+
+export async function readLegacyArchiveText(bytes: ReadableStream<Uint8Array>) {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const parts: string[] = [];
+  for await (const chunk of archiveBytes(bytes, new ArchiveBudget())) {
+    parts.push(decoder.decode(chunk, { stream: true }));
+  }
+  parts.push(decoder.decode());
+  return parts.join('');
+}
+
+async function* lines(bytes: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  const budget = new ArchiveBudget();
+  let parts: string[] = [];
+  for await (const value of archiveBytes(bytes, budget)) {
+    for (let from = 0; from < value.byteLength;) {
+      const newline = value.indexOf(10, from);
+      const end = newline < 0 ? value.byteLength : newline;
+
+      if (end > from) parts.push(decoder.decode(value.subarray(from, end), { stream: true }));
+      if (newline === -1) break;
+      parts.push(decoder.decode());
+      const line = parts.join('');
+      budget.scan(line);
+      yield line;
+      parts = [];
+      from = end + 1;
+    }
+  }
+  const tail = decoder.decode();
+  if (tail) parts.push(tail);
+  if (parts.length) {
+    const line = parts.join('');
+    budget.scan(line);
+    yield line;
   }
 }
 

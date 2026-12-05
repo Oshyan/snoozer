@@ -16,23 +16,27 @@ Snooze tabs on a repeat schedule or bring a whole window back with its tab order
 
 ## Detailed description
 
-Point to “Next week” and Snoozer’s mini-calendar lights up the day your tab will return. Have a different day in mind? Click it on the calendar, choose a time, and snooze.
+Snooze a tab for Friday and get back to what you were doing. Point to a shortcut and the mini-calendar highlights the day your tab will return. If you already know the date, click it on the calendar and pick a time.
 
-Each shortcut shows its wake time. A colored bar gives you a quick sense of how far away that is. Create shortcuts like “Friday reading” or “In three days,” choose their icons, and put your favorites first.
+I built Snoozer because I use tab snoozing regularly. I wanted a quick way to put pages aside, trust them to come back, and get a whole window back the way I left it. Snoozing is the whole point of the extension.
 
-Snooze a tab, a link, selected tabs, or a whole window. A snoozed window comes back in its own window with the tab order, pins, active tab, and Chrome groups preserved.
+- Make your own shortcuts. Give “Friday reading” a time, an icon, and a spot near the top. Each button shows its wake time. Color and bar length help you tell hours from weeks at a glance.
+- Bring back a tab, a link, selected tabs, or a whole window. A saved window returns in its own window with its tab order, pins, selection, and groups. Scheduled wakes open in the background by default so you can finish what you’re doing.
+- Set repeat schedules. Bring your notes back every Monday at nine, on selected dates each month, or when Chrome starts. Open a recurring tab early and keep its next scheduled wake.
+- Pick up after an interruption. Snoozer saves before it closes tabs and tracks each page as it reopens. If it can’t confirm what happened, Recovery shows you which pages need a decision. Each release goes through unit tests and browser checks.
+- Bring your existing snoozes. Preview exports from Tab Snooze Continued, Delayo, Snooooze, or Snoozz Local, then activate the schedules you want. Export a Snoozer backup to keep or restore later.
 
-Bring your planning notes back every Monday, on selected dates each month, or when Chrome next starts. Open a recurring tab early for an extra visit and keep its next scheduled wake.
+Snoozer keeps your snoozes in your Chrome profile and sends no telemetry. I actively maintain it. Natural-language scheduling, such as “next Friday at three,” is on the roadmap.
 
-Switching from another snoozer? Preview an export from Tab Snooze Continued, Delayo, Snooooze, or Snoozz Local. Check the wake times and supported repeat schedules before activating them.
+## Add once the source is public
 
-Snoozer saves tab titles, addresses, and schedules in your Chrome profile. It catches up when Chrome reopens. If a restore is interrupted and Snoozer can’t tell whether a tab opened, Recovery lets you inspect it before trying again.
+Snoozer is free and open source under the MIT license. Install it here from the Chrome Web Store, or read the same source and build it yourself on GitHub. [Source on GitHub](https://github.com/Oshyan/snoozer).
 
 ## Listing assets
 
 1. [A custom shortcut highlights its wake day on the mini-calendar](screenshots/01-calendar.png)
-2. [A snoozed window with its three example tabs](screenshots/02-window.png)
-3. [A weekday schedule and its next two wakes](screenshots/03-recurring.png)
-4. [Previewing an imported repeat schedule](screenshots/04-import.png)
+2. [A whole-window snooze with three example tabs and a pin](screenshots/02-window.png)
+3. [A weekday schedule, wake preview, and Snooze button](screenshots/03-recurring.png)
+4. [Previewing imported tabs and a daily repeat schedule](screenshots/04-import.png)
 
-The [store icon](../../public/icons/128.png) and [small promotional tile](promo-tile.png) accompany the screenshots. See the [privacy policy](../../PRIVACY.md) and [reviewer fields](reviewer-fields.md).
+See the [store icon](../../public/icons/128.png), [small promotional tile](promo-tile.png), [public privacy policy](https://gist.github.com/Oshyan/e85146049bd819a6813fe41916abdde2), and [reviewer fields](reviewer-fields.md).

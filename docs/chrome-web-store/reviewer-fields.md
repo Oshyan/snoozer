@@ -6,7 +6,7 @@ Save tabs or windows you choose and reopen them at a one-time or recurring wake 
 
 ## Permission justifications
 
-**storage**. Keep a random identifier in Chrome’s session storage so recovery can tell a worker restart from a new browser session before reusing tab or window IDs. The context-menu chooser briefly uses session storage to identify the selected tab and window. While tabs are being restored, session storage holds their browser IDs, their original requested addresses and whether Chrome confirmed those requests. This allows a redirect to finish across a service worker restart. Saved snoozes are held in IndexedDB.
+**storage**. Store the startup grace deadline and Chrome group identifiers in session storage. Store the last wake-sound minute locally to avoid replaying the chime for simultaneous wakes. Keep a random identifier in Chrome’s session storage so recovery can tell a worker restart from a new browser session before reusing tab or window IDs. The context-menu chooser briefly uses session storage to identify the selected tab and window. While tabs are being restored, session storage holds their browser IDs, their original requested addresses and whether Chrome confirmed those requests. This allows a redirect to finish across a service worker restart. Saved snoozes are held in IndexedDB.
 
 **tabs**. Read the titles and addresses of the tabs you select, including the members of a selected window. During an interrupted wake, inspect open tabs for Snoozer’s own restore markers so the extension can identify work already completed.
 
@@ -36,4 +36,8 @@ The proposed publisher declarations cover these practices. Snooze data is used o
 
 ## Reviewer test instructions
 
-No sign-in or test account is needed. Open the popup and hover or keyboard-focus Next week. Verify that the mini-calendar highlights the date on the shortcut. Click a future day and check the prefilled wake date, then close the popup to discard the draft. In a separate Chrome window, open two example pages, pin one, and choose Whole window in Snoozer. Pick Tomorrow. Open Scheduled tabs, find the Window entry, and choose Wake now. Check that the two pages reopen in a separate window in their saved order with the first tab pinned. To inspect recurrence, open Custom date or recurring snooze, enable Repeat this snooze, and choose selected weekdays.
+No sign-in or test account is needed. Open the popup and hover or keyboard-focus Next week. Verify that the mini-calendar highlights the date on the shortcut. Click a future day and check the prefilled wake date, then close the popup to discard the draft. In a separate Chrome window, open two example pages, pin one, and choose Whole window in Snoozer. Pick Tomorrow. Open Scheduled tabs, find the Window entry, and choose Wake now. Check that the two pages reopen in a separate window in their saved order with the first tab pinned. To inspect recurrence, open Custom date or recurring snooze, enable Repeat this snooze, and choose selected weekdays. Scheduled wakes open in the background by default. Turn that option off in Settings to bring returning pages forward. After a full browser restart, automatic wakes wait two minutes while Chrome restores its own session. Wake now works immediately.
+
+## Privacy policy URL
+
+[Public Snoozer privacy policy](https://gist.github.com/Oshyan/e85146049bd819a6813fe41916abdde2).

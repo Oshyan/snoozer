@@ -2786,7 +2786,7 @@ function archiveFileForm(view: State | undefined): HTMLFormElement {
         throw new Error('Choose the archive and confirm this file first.');
       const streamed =
         (await chosen.slice(0, archiveHeader.length + 1).text()) === archiveHeader + '\n';
-      if (!streamed && chosen.size > ARCHIVE_FILE_LIMIT) throw new Error(ARCHIVE_LIMIT_MESSAGE);
+      if (chosen.size > ARCHIVE_FILE_LIMIT) throw new Error(ARCHIVE_LIMIT_MESSAGE);
       const url = URL.createObjectURL(chosen);
       try {
         await send({

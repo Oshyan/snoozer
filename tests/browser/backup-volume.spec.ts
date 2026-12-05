@@ -4,14 +4,14 @@ import { join } from 'node:path';
 import { emptyState } from '../../src/core/model';
 import { expect, syntheticJob, test } from './harness';
 
-// Exercise the old ceiling in the real dashboard, transport, file picker and
+// Exercise a near-limit backup in the real dashboard, transport, file picker and
 // IndexedDB transaction. Only small verification summaries cross Playwright.
-test('a 129 MiB source retained by both history and trash round trips in a streamed backup', async ({
+test('a 15 MiB source retained by both history and trash round trips in a streamed backup', async ({
   app,
 }) => {
   test.setTimeout(180000);
   const folder = await mkdtemp(join(tmpdir(), 'snoozer-volume-archive-'));
-  const size = 129 * 1024 * 1024;
+  const size = 15 * 1024 * 1024;
   const { page } = app;
   const restore = async (file: string) => {
     await page.getByRole('button', { name: 'Import & backups', exact: true }).click();
@@ -43,8 +43,7 @@ test('a 129 MiB source retained by both history and trash round trips in a strea
     const file = await app.saveBackupFile('Export everything', 'Backup file saved');
     expect((await stat(file)).size).toBeGreaterThan(2 * size);
     await restore(file);
-    // The dashboard restarts the worker over its production command port. A
-    // one-shot state message would itself exceed Chrome's 64 MiB message cap.
+    // Restart the worker and check the stored bytes independently of the dashboard view.
     const cdp = await app.context.newCDPSession(page);
     await cdp.send('ServiceWorker.enable');
     await cdp.send('ServiceWorker.stopAllWorkers');

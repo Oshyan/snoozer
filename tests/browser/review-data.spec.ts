@@ -16,7 +16,10 @@ test('older history can be re-snoozed and lowering retention takes effect on sav
     action: 'woke',
     job: syntheticJob(i, { status: 'paused' }),
   }));
-  await app.command({ type: 'restore-archive', archiveState: archive });
+  await app.command({
+    type: 'restore-archive',
+    text: JSON.stringify({ format: 'snoozer', version: 1, state: archive }),
+  });
   const page = app.page;
   await page.reload();
   await page.getByRole('button', { name: 'History', exact: true }).click();
@@ -51,7 +54,7 @@ test('older history can be re-snoozed and lowering retention takes effect on sav
   ]);
 });
 
-test('a restored archive above the message limit can be reopened and exported losslessly', async ({
+test('a restored snooze and its archived import data survive reopening and export', async ({
   app,
 }, info) => {
   const archive = emptyState();
@@ -60,7 +63,7 @@ test('a restored archive above the message limit can be reopened and exported lo
     {
       source: 'Example archive',
       reason: 'Original import data',
-      raw: 'x'.repeat(65 * 1024 * 1024),
+      raw: 'x'.repeat(4 * 1024 * 1024),
     },
   ];
   const path = info.outputPath('backup.json');

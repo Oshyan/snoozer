@@ -1,8 +1,9 @@
 import { expect, it, vi } from 'vitest';
 import { archiveHeader, archiveParts, readStreamedArchive } from '../../src/core/archive-stream';
-import { emptyState } from '../../src/core/model';
+import { ARCHIVE_FILE_LIMIT, ARCHIVE_LIMIT_MESSAGE, emptyState } from '../../src/core/model';
 import { MAX_METADATA_DEPTH } from '../../src/core/archive';
-import { prepareNativeState } from '../../src/core/migration';
+import { parseImport, parseNativeRestore, prepareNativeState } from '../../src/core/migration';
+import { readLegacyArchiveText } from '../../src/core/archive-stream';
 import { readArchive, serveArchive } from '../../src/platform/archive-port';
 
 function sample() {
@@ -32,6 +33,62 @@ function fragments(text: string, width: number) {
     },
   });
 }
+
+it('enforces the complete UTF-8 size before accepting, exporting or restoring a backup', async () => {
+  const base = [...archiveParts(emptyState())].join('');
+  const padding = ' '.repeat(ARCHIVE_FILE_LIMIT - new Blob([base]).size);
+  const near = new Blob([base.replace('\n', '\n' + padding)]);
+  // Trailing spaces on the inline state are ordinary JSON whitespace.
+  expect(await readStreamedArchive(near.stream())).toEqual(JSON.parse(base).state);
+  const over = new Blob([near, ' ']);
+  for (const read of [readStreamedArchive, readLegacyArchiveText])
+    await expect(read(over.stream())).rejects.toThrow(ARCHIVE_LIMIT_MESSAGE);
+  expect(() => parseNativeRestore(base + padding + ' ')).toThrow(ARCHIVE_LIMIT_MESSAGE);
+  const state = emptyState();
+  state.quarantine.push({
+    source: 'Example',
+    reason: 'Saved text',
+    raw: 'é'.repeat(ARCHIVE_FILE_LIMIT / 2),
+  });
+  expect(() => Array.from(archiveParts(state))).toThrow(ARCHIVE_LIMIT_MESSAGE);
+});
+
+it('bounds nested JSON work across representations while treating punctuation inside strings as data', async () => {
+  const state = emptyState();
+  state.quarantine.push({
+    source: 'Example',
+    reason: 'Opaque metadata',
+    raw: ','.repeat(2_000_001),
+  });
+  const accepted = new Blob([...archiveParts(state)]);
+  expect(await readStreamedArchive(accepted.stream())).toEqual(state);
+  const dense = '[' + '0,'.repeat(2_000_000) + '0]';
+  const text = JSON.stringify(state).replace(JSON.stringify(state.quarantine[0].raw), () => dense);
+  const plain = '{"format":"snoozer","version":1,"state":' + text + '}';
+  const framed = archiveHeader + '\n' + text + '\n}\n';
+  expect(() => parseNativeRestore(plain)).toThrow('too many JSON entries');
+  await expect(readStreamedArchive(new Blob([framed]).stream())).rejects.toThrow(
+    'too many JSON entries',
+  );
+});
+
+it('counts records and tab references together across collections on restore and export', () => {
+  const state = emptyState();
+  state.requests = { example: Array(130_000).fill('id') };
+  state.imports = Array.from({ length: 120_000 }, (_, i) => String(i));
+  expect(() => prepareNativeState(state)).toThrow('too many saved records');
+  expect(() => Array.from(archiveParts(state))).toThrow('too many saved records');
+});
+
+it('applies nesting limits before parsing compact JSON in either file format', async () => {
+  const nested = '['.repeat(300) + 'null' + ']'.repeat(300);
+  expect(() =>
+    parseNativeRestore('{"format":"snoozer","version":1,"state":' + nested + '}'),
+  ).toThrow('too deeply nested');
+  await expect(parseImport(nested, 'UTC')).rejects.toThrow('too deeply nested');
+  const compact = new Blob([archiveHeader, '\n', nested, '\n}\n']);
+  await expect(readStreamedArchive(compact.stream())).rejects.toThrow('too deeply nested');
+});
 
 function ports() {
   type Listener = (message: unknown) => unknown;

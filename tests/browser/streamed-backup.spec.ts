@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { expect, syntheticJob, test } from './harness';
-import { archiveParts } from '../../src/core/archive-stream';
-import { emptyState } from '../../src/core/model';
+import { archiveHeader, archiveParts } from '../../src/core/archive-stream';
+import { ARCHIVE_FILE_LIMIT, ARCHIVE_LIMIT_MESSAGE, emptyState } from '../../src/core/model';
 
 test('a streamed complete backup restores atomically through the dashboard file picker', async ({
   app,
@@ -39,6 +39,25 @@ test('a streamed complete backup restores atomically through the dashboard file 
       buffer: Buffer.from(contents),
     });
   };
+  const before = await app.state();
+  const backups = (await app.command({ type: 'backups' })).data;
+  const valid = JSON.stringify({ format: 'snoozer', version: 1, state: archive });
+  const many = emptyState();
+  many.requests = { example: Array(250_001).fill('saved') };
+  const dense = JSON.stringify(many);
+  for (const [contents, expected] of [
+    [valid.padEnd(ARCHIVE_FILE_LIMIT + 1), ARCHIVE_LIMIT_MESSAGE],
+    [text.padEnd(ARCHIVE_FILE_LIMIT + 1), ARCHIVE_LIMIT_MESSAGE],
+    [archiveHeader + '\n' + dense + '\n}\n', 'too many saved records'],
+    [JSON.stringify({ format: 'snoozer', version: 1, state: many }), 'too many saved records'],
+  ]) {
+    await choose(contents);
+    await consent.check();
+    await restore.click();
+    await expect(app.page.getByRole('status')).toContainText(expected);
+    expect(await app.state()).toEqual(before);
+    expect((await app.command({ type: 'backups' })).data).toEqual(backups);
+  }
   await choose(text.slice(0, -3));
   await consent.check();
   await restore.click();
