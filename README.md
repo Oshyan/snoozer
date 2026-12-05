@@ -23,7 +23,7 @@ The biggest improvement for me over the other snoozers I’ve used is the little
 - **Flexible multi-tab snoozing.** Wake selected tabs independently or bring them back together in one window.
 - **Reliable local wake times.** Daily snoozes set to device time follow you across time zones without the duplicate wakes we found in two popular snooze extensions.
 - **Recovery after interruption.** Snoozer saves before closing tabs, resumes known progress, and flags uncertain restores before opening another copy.
-- **Security review.** OpenAI Daybreak scanned the full 0.1.63 source repository. See the [scope and findings](SECURITY.md).
+- **Security review.** OpenAI Daybreak scanned the full 0.1.63 source repository. See the [scope and findings](SECURITY.md), which were addressed prior to publishing this repo.
 - **Migration with repeat schedules.** Preview imports from four other snoozers and activate supported schedules when ready.
 - **Two ways to wake early.** Open a recurring tab for an extra visit or explicitly use up its next occurrence.
 - **Display-only grouping.** Collapse matching schedules into one row while the tabs continue to wake independently.
