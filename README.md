@@ -4,15 +4,17 @@ A simple Chrome extension for snoozing tabs and windows, with repeat schedules, 
 
 ## Why I built this
 
-I wanted a simple tab snoozer that did everything I needed, was well-maintained, and was built on good foundations. I tried several. None quite got there.
+I’ve used tab snoozers for years. After switching extensions a few times, I had a pretty good idea of how I wanted one to work.
 
 Some of the problems were pretty basic: a snoozed tab that never woke up, or an entire window restored as a pile of tabs in whatever window happened to be open. If I snooze a window, I want that window back. And if I put a tab out of sight until later, I need to trust that it will actually return.
 
 So I built Snoozer. Individual tabs, whole windows, and repeat schedules, backed by unit and browser tests, recovery, and backups. Importing existing snoozes, including their repeat schedules, was a requirement from the start. Switching tools shouldn't mean rebuilding everything by hand.
 
-The biggest improvement for me over the other snoozers I’ve used is the little calendar in the popup. I can point at “Next week” and see exactly which day it means, or just click the day I want.
+My favorite part is the little calendar in the popup. I can point at “Next week” and see exactly which day it means, or just click the day I want. I plan to maintain Snoozer as long as I use it.
 
-## Snoozer’s strongest differentiators
+If you’re looking for a tab snoozer, I’ve put together a [comparison of the options](https://github.com/Oshyan/snoozer/wiki/Comparing-Chrome-tab-snoozers), including which ones are free, which have public source, and what happens when a whole window wakes.
+
+## What I Wanted in a Tab Snoozer
 
 - **Quick-pick mini-calendar.** Hover or focus a shortcut to see its wake day. Click a date to set the time.
 - **Visual snooze distance.** Color and bar length show at a glance whether a tab returns in hours, days, or months.

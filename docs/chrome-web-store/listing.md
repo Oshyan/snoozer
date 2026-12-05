@@ -16,7 +16,7 @@ Snooze tabs on a repeat schedule or bring a whole window back with its tab order
 
 ## Detailed description
 
-[Read the submitted Chrome Web Store description](description.txt).
+[Read the description prepared for the next Chrome Web Store update](description.txt).
 
 ## Listing assets
 
