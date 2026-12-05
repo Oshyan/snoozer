@@ -1,0 +1,14 @@
+Yes, it's yet another tab snooze (or "tab wake") extension. There have been dozens before. Why this one, why now? I've relied on this kind of extension daily for a decade, yet I kept having to migrate to new ones with each only being supported for a few years and seldom having a migration path between them. I built Snoozer to be the ultimate tab snooze extension, focused *only* on snoozing, with robust features, thoughtful UI, recovery, import/export, and more. It supports single, multi-tab, and whole window snoozing, recurring snoozes, and much more. I plan to support it at least as long as I need this functionality (for the foreseeable future), but it's also open source so even if I stop maintaining it you can easily fork it and keep going! 
+
+Snooze a tab for Friday and get back to what you were doing. Point to a shortcut and the mini-calendar highlights the day your tab will return. If you already know the date, click it on the calendar and pick a time.
+
+• Make your own shortcuts. Give “Friday reading” a time, an icon, and a spot near the top. Each button shows its wake time. Color and bar length help you tell hours from weeks at a glance.
+• Bring back a tab, a link, selected tabs, or a whole window. A saved window returns in its own window with its tab order, pins, selection, and groups. Scheduled wakes open in the background by default so you can finish what you’re doing.
+• Set repeat schedules. Bring your notes back every Monday at nine, on selected dates each month, or when Chrome starts. Open a recurring tab early and keep its next scheduled wake.
+• Pick up after an interruption. Snoozer saves before it closes tabs and tracks each page as it reopens. If it can’t confirm what happened, Recovery shows you which pages need a decision. Each release goes through unit tests and browser checks.
+• Bring your existing snoozes. Preview exports from Tab Snooze Continued, Delayo, Snooooze, or Snoozz Local, then activate the schedules you want. Export a Snoozer backup to keep or restore later.
+
+Snoozer keeps your snoozes in your Chrome profile and sends no telemetry. I actively maintain it. Natural-language scheduling, such as “next Friday at three,” is on the roadmap.
+
+Snoozer is free and open source under the MIT license. Install it here from the Chrome Web Store, or read the same source and build it yourself on GitHub.
+https://github.com/Oshyan/snoozer
